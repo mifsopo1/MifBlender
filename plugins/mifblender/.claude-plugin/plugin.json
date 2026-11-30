@@ -10,5 +10,6 @@
   "homepage": "https://mifshowcase.store/mifblender",
   "repository": "https://github.com/mifsopo1/MifBlender",
   "license": "LicenseRef-MifBlender",
+  "icon": "./.claude-plugin/icon.png",
   "keywords": ["blender", "3d", "modeling", "rendering", "animation", "mcp"]
 }

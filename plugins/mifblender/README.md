@@ -27,17 +27,20 @@ The full guide is the [repository README](https://github.com/mifsopo1/MifBlender
 
 ## What it runs and sends
 
-The server runs on your computer and talks only to the MifBlender add-on in your Blender, on `127.0.0.1` (port 8792 by
-default), using a private token kept in `~/.mifbridge/blender_token`. Neither the server nor the add-on makes any network
-call of its own. `uvx` downloads the package from the Python Package Index the first time it starts. The `run_python` tool
-runs Python inside Blender, and can be switched off in the add-on's preferences. The `bl_gen_*` tools send a prompt only to
-a ComfyUI you run yourself, and do nothing without one.
+The server runs on your computer. It talks to the MifBlender add-on in your Blender on `127.0.0.1` (port 8792 by
+default), using a private token kept in `~/.mifbridge/blender_token`. The add-on listens on `127.0.0.1` only.
 
-Two optional tool packs, held back by default, can reach outside services, and only with your own key, read from a file:
-cloud 3D generation sends a prompt to the provider you name in `MIF_GEN3D_PROVIDERS` (it sends nothing until you name
-one), and the Roblox tools can call Roblox's web APIs (`apis.roblox.com`, `inventory.roblox.com`), for example to upload an
-asset when you ask for one.
-Nothing else leaves your computer.
+- **Download:** `uvx` fetches the `mifblender-mcp` package from the Python Package Index the first time the server starts.
+- **Python in Blender:** the `run_python` tool runs Python inside Blender. It can be switched off in the add-on's
+  preferences (untick **Allow run_python**).
+- **Generative tools:** the `bl_gen_*` tools send a prompt only to a ComfyUI that you run yourself, and do nothing without
+  one. `MIF_GENERATIVE=off` switches them off.
+- **Cloud 3D generation (optional pack):** sends a prompt to a provider only after you name one in
+  `MIF_GEN3D_PROVIDERS` and supply your own key in a file.
+- **Roblox tools (optional pack):** when you use them, they can upload an asset to `apis.roblox.com` with your own key,
+  read from a file, and read a creator's public inventory from `inventory.roblox.com`.
+
+Nothing else is sent from your computer.
 
 ## License
 

@@ -19,7 +19,7 @@ MifBlender's MCP server talks to the MifBlender add-on inside a running Blender,
 
 ## Check which tools are answering
 
-Every MifBlender tool starts with `bl_`, plus `find_tools`, `mif_call` and `run_python`.
+Every MifBlender tool name starts with `bl_`, except `find_tools`, `mif_call` and `run_python`.
 If the only Blender tool on offer is a generic one, such as `execute_blender_code`, that is a different
 Blender connector, not MifBlender. Say so instead of using it as if it were MifBlender.
 If `mifblender` appears twice (once from this plugin, once from an earlier `claude mcp add`), the user can
