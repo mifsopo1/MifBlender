@@ -1,3 +1,4 @@
+# Copyright 2026 Mifsopo. All Rights Reserved.
 """Roblox lane 4: UI (batch 8), physics, constraints and navigation (batch 9), camera and input (batch 12).
 
 the internal notes sections 5.5, 5.6 and 5.12 are the plan; the internal notes "UI, physics, camera and input" is what was built. Every tool here

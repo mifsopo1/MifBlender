@@ -1979,21 +1979,34 @@ def op_join_objects(params):
     counts each as a removal - joining 29 parts at once was refused by the 25-change cap and had to be batched. The
     Unreal plugin's merge_static_mesh_actors counts the same way: the merged mesh and its actor, plus each piece only
     when keepInputs false destroys it. kept names the sources still there. Mesh targets only.
+
+    ONE SELECTOR FOR MANY (2026-11-26): pattern (a case-sensitive glob over object names) or collection (every object in it
+    and its children) in place of objects - set_object_visibility's selector, so one call joins a whole collection. The
+    target is left out of what they match, objects not of the target's kind (MESH, or ARMATURE) are skipped and named
+    (skippedNotJoinable), and a match with nothing to join is refused. The reply adds selector, matched and the key given.
+    faceRanges (2026-11-26): where each part's faces landed in the joined mesh - the target first, then each source by
+    its own name (a copy under its source's) - as a face count and [start, end) runs, read off an INT face attribute put
+    on every part before the join and removed after it (_tag_join_sources / _read_join_ranges), since join() does not
+    say in which order it appends them.
     """
     # previewId is the change cap's commit (cap.PREVIEWABLE): server.py hands {previewId} alone to cap.take_commit, which
     # swaps in the stored request before this runs, so the op never reads it - it is listed so the declared contract
     # (describe_op, parity_check) matches what a caller sends, as every other previewed op lists it.
-    reject_unknown(params, ("target", "objects", "sources", "renameSuffix", "keepSources", "visible", "previewId"),
-                   "join_objects")
+    reject_unknown(params, ("target", "objects", "sources", "pattern", "collection", "renameSuffix", "keepSources",
+                            "visible", "previewId"), "join_objects")
     _require_object_mode("join_objects")
     keep = take_bool(params, "keepSources", default=False)
     visible = take_bool(params, "visible", default=False)
     probe = get_object(take(params, "target", required=True))
+    params, selected = join_selection(params, probe)
     if probe.type == "ARMATURE":
         if keep:
             raise MifOpError("keepSources joins copies of MESH sources; an armature join renames and repoints bones, so "
                              "it consumes its sources. NOTHING was changed.")
-        return _join_armatures(probe, params)
+        out = _join_armatures(probe, params)
+        if selected is not None:
+            out.update(selected)
+        return out
     if params.get("renameSuffix") is not None:
         raise MifOpError("renameSuffix is for joining armatures. NOTHING was changed.")
     target = get_object(take(params, "target", required=True), want_mesh=True)
@@ -2044,6 +2057,9 @@ def op_join_objects(params):
         copy_names = [d.name for d in joining]
         copy_meshes = [d.data for d in joining]
 
+    # EACH SOURCE'S FACES ARE TAGGED BEFORE THE JOIN (2026-11-26): join() appends them in an order it does not report,
+    # so a face attribute holding each part's number is read back after it - measured, not assumed from the list order.
+    tagged = _tag_join_sources([target] + list(joining))
     snapshot = selection_snapshot()
     try:
         bpy.ops.object.select_all(action="DESELECT")
@@ -2053,12 +2069,14 @@ def op_join_objects(params):
         view_layer.objects.active = target
         result = bpy.ops.object.join()
         if "FINISHED" not in result:
+            _read_join_ranges(target, [], tagged)       # clears the tags
             if copy_names:
                 remove_objects([o for o in (bpy.data.objects.get(n) for n in copy_names) if o is not None])
             raise MifOpError("bpy.ops.object.join() returned %s rather than FINISHED - nothing was "
                              "merged. NOTHING usable was produced." % set(result))
     finally:
         selection_restore(snapshot)
+    face_ranges = _read_join_ranges(target, [target.name] + list(names), tagged)
 
     present = set(bpy.data.objects.keys())
     if keep:
@@ -2108,13 +2126,92 @@ def op_join_objects(params):
         "slotNote": ("join MERGES the material slot lists and remaps every face's slot index, so "
                      "the result's slot ORDER is not either input's order. Slot order is what "
                      "lines up against Unreal's material array - check it before export."),
+        # where each part's faces landed in the joined mesh: [start, end) runs, read off a tag put on before the join
+        "faceRanges": face_ranges,
         "sourceModifiersDropped": dropped_mods or None,
         "modifierWarning": ("the join kept '%s''s modifier stack and dropped every source's: %s. Their geometry "
                             "joined without them - re-add on the target what it still needs (a Smooth by Angle, "
                             "a Weighted Normal), or apply them on the sources before joining."
                             % (target.name, "; ".join("%s: %s" % (k, ", ".join(v)) for k, v in dropped_mods.items())))
         if dropped_mods else None,
+        **(selected or {}),
     }
+
+
+def join_selection(params, target):
+    """join_objects' sources by set_object_visibility's selector (2026-11-26): objects / sources (names), or pattern (a
+    case-sensitive glob over object names) or collection (every object in it and its children) - one of them. A pattern or
+    collection takes the target out of what it matched and keeps the objects of the target's kind (MESH, or ARMATURE for
+    an armature target), naming the rest in skippedNotJoinable; one that leaves nothing to join is refused. Returns
+    (params with objects set to the names, the reply's selector fields or None for a plain list). The change cap counts
+    the same names (cap._count_join_objects)."""
+    given = [k for k in ("objects", "sources", "pattern", "collection") if params.get(k) is not None]
+    if len(given) > 1:
+        raise MifOpError("pass one of objects, pattern or collection - %s were given. NOTHING was changed."
+                         % ", ".join(given))
+    if not given or given[0] in ("objects", "sources"):
+        return params, None
+    from .ops_scene import visibility_selection             # noqa: PLC0415 - set_object_visibility's own selector
+    sel = given[0]
+    matched, _sel = visibility_selection({sel: params[sel]})
+    kind = "ARMATURE" if getattr(target, "type", None) == "ARMATURE" else "MESH"
+    names, skipped = [], []
+    for o in matched:
+        if o.name == getattr(target, "name", None):
+            continue
+        (names if o.type == kind else skipped).append(o.name if o.type == kind else "%s (%s)" % (o.name, o.type))
+    if not names:
+        raise MifOpError("%s %r matched %d object(s) and none is a %s to join into '%s' besides the target (%s). NOTHING "
+                         "was changed." % (sel, params[sel], len(matched), kind, getattr(target, "name", target),
+                                           ", ".join(skipped[:20]) or "only the target"))
+    out = {k: v for k, v in params.items() if k != sel}
+    out["objects"] = names
+    return out, {"selector": sel, sel: params[sel], "matched": len(matched), "skippedNotJoinable": skipped or None}
+_JOIN_TAG = "mif_join_part"
+
+
+def _tag_join_sources(objs):
+    """A FACE INT attribute on each mesh to be joined holding its part number (0 the target). Returns the meshes tagged,
+    for _read_join_ranges to clear. A mesh shared by two of them is tagged once, with the first one's number."""
+    tagged = []
+    for k, o in enumerate(objs):
+        me = o.data
+        if me in tagged:
+            continue
+        old = me.attributes.get(_JOIN_TAG)
+        if old is not None:
+            me.attributes.remove(old)
+        at = me.attributes.new(_JOIN_TAG, "INT", "FACE")
+        at.data.foreach_set("value", [k] * len(me.polygons))
+        tagged.append(me)
+    return tagged
+
+
+def _read_join_ranges(target, labels, tagged):
+    """[{object, faces, ranges [[start, end), ...]}] per part, read off the tag on the joined mesh; the tag is then
+    removed from it and from every source mesh still alive."""
+    me = target.data
+    at = me.attributes.get(_JOIN_TAG)
+    rows = None
+    if at is not None and at.domain == "FACE":
+        vals = [0] * len(me.polygons)
+        at.data.foreach_get("value", vals)
+        runs = {}
+        start = 0
+        for i in range(1, len(vals) + 1):
+            if i == len(vals) or vals[i] != vals[start]:
+                runs.setdefault(vals[start], []).append([start, i])
+                start = i
+        rows = [{"object": labels[k] if 0 <= k < len(labels) else None, "part": k,
+                 "faces": sum(b - a for a, b in runs[k]), "ranges": runs[k]} for k in sorted(runs)]
+    for m in tagged + [me]:
+        try:
+            a = m.attributes.get(_JOIN_TAG)
+            if a is not None:
+                m.attributes.remove(a)
+        except ReferenceError:
+            pass                                     # a consumed source's mesh, freed with it
+    return rows
 
 
 def _join_armatures(target, params):
@@ -2513,7 +2610,8 @@ _CURVE_KEYS = {"name", "location", "rotation", "points", "splineType", "cyclic",
                "bevelObject", "taperObject"}
 _SETCURVE_KEYS = {"object", "name", "objects", "collection", "bevelMode", "bevelObject", "taperObject",
                   "taperRadiusMode", "fillMode", "resolutionU", "bevelResolution", "bevelDepth", "extrude", "offset",
-                  "triangles"}
+                  "triangles", "usePath", "pathDuration", "evalTime", "usePathFollow", "usePathClamp", "useStretch",
+                  "useDeformBounds", "useRadius"}
 # (key, Curve attribute, kind): kind "enum" is checked against this build's own list, "object" names a CURVE object.
 _CURVE_DATA = (
     ("bevelMode", "bevel_mode", "enum"),
@@ -2526,6 +2624,16 @@ _CURVE_DATA = (
     ("bevelDepth", "bevel_depth", float),
     ("extrude", "extrude", float),
     ("offset", "offset", float),
+    # THE PATH SETTINGS (2026-11-29): what a Follow Path constraint and a Curve modifier read off the curve - nothing
+    # typed wrote them, so a path animated over the default 100 frames whatever the shot's length.
+    ("usePath", "use_path", bool),
+    ("pathDuration", "path_duration", "frames"),
+    ("evalTime", "eval_time", float),
+    ("usePathFollow", "use_path_follow", bool),
+    ("usePathClamp", "use_path_clamp", bool),
+    ("useStretch", "use_stretch", bool),
+    ("useDeformBounds", "use_deform_bounds", bool),
+    ("useRadius", "use_radius", bool),
 )
 _TEXT_KEYS = {"name", "location", "rotation", "body", "size", "extrude", "align", "alignY",
               "collection", "bevelDepth", "font"}
@@ -3471,6 +3579,13 @@ def _curve_plan(params, targets, tail):
             val = take_int(params, key)
             if not 1 <= val <= 64:
                 raise MifOpError("%s must be 1-64, got %d. %s" % (key, val, tail))
+        elif kind is bool:
+            val = take_bool(params, key)
+        elif kind == "frames":
+            val = take_int(params, key)
+            prop = bpy.types.Curve.bl_rna.properties[attr]
+            if not prop.hard_min <= val <= prop.hard_max:
+                raise MifOpError("%s must be %d-%d frames, got %d. %s" % (key, prop.hard_min, prop.hard_max, val, tail))
         else:
             val = take_float(params, key)
         plan.append((attr, val))
@@ -3483,7 +3598,7 @@ def _curve_row(cu):
         if hasattr(cu, attr):
             v = getattr(cu, attr)
             row[key] = (v.name if v is not None else None) if kind == "object" else (
-                round(float(v), 6) if kind is float else v)
+                round(float(v), 6) if kind is float else (bool(v) if kind is bool else v))
     return row
 
 
@@ -3507,7 +3622,9 @@ def op_set_curve(params):
     The curve counterpart of set_camera and set_light. One of object, objects [...] or collection (every CURVE object
     in it). bevelMode ROUND | OBJECT | PROFILE, bevelObject and taperObject (a CURVE object's name; null clears it),
     taperRadiusMode, fillMode (enum names from this Blender's own lists), resolutionU and bevelResolution (1-64),
-    bevelDepth, extrude, offset. Every value is checked before anything is written, and a pointer to an object that
+    bevelDepth, extrude, offset; and the path settings a Follow Path constraint or a Curve modifier reads: usePath,
+    pathDuration (frames the path takes), evalTime (the position along it, in those frames - key it to animate),
+    usePathFollow, usePathClamp, useStretch, useDeformBounds, useRadius. Every value is checked before anything is written, and a pointer to an object that
     does not exist, is not a curve, or is one of the curves being set is refused. Reply: each curve's values before and
     after; triangles true adds the evaluated triangle count before and after (what converting to a mesh would give).
     """
@@ -4136,7 +4253,7 @@ def _lattice_fit(params):
 # reject_unknown ACCEPTED it and nothing happened - the same declared-and-ignored mistake as
 # set_material_texture's "slot" a few hours earlier, caught by the same audit. A caller
 # passing it now gets a refusal naming what this op does take.
-_TEXTURE_KEYS = {"name", "type", "image", "intensity", "contrast",
+_TEXTURE_KEYS = {"name", "type", "image", "intensity", "contrast", "reuse",
                  # an image FILE loaded as the datablock (2026-10-04), and the colour space it is read in
                  "file", "colorspace",
                  # (2026-11-15) any writable property of the texture's type: a CLOUDS texture's noise_scale and
@@ -5009,6 +5126,64 @@ _META_NOTES = {
     "points": "a metaball is made of elements, not points: elements [{type, co, radius, stiffness, ...}].",
     "material": "assign it with set_material_slots once the object exists.",
 }
+# A CHAIN ELEMENT (2026-11-26) is laid out as BALLs along its points, `spacing` x the local radius apart. Found building
+# sdf_union: a creature's metaball chains rendered as beads unless spaced at 0.3 radius or less (measured 5.0.1: four
+# balls of radius 1 one radius apart came out 1.14 thick at the joins, ten at 0.3 apart 1.39 thick and smooth).
+_META_CHAIN_KEYS = {"type", "points", "radius", "radii", "spacing", "stiffness", "negative", "smoothPath"}
+_META_CHAIN_SPACING = 0.3
+_META_MAX_ELEMENTS = 1000
+# Blender's floor for resolution and renderResolution (MetaBall RNA hard_min, 0.005 on 3.6-5.0), and how many cells
+# across its radius an element needs to polygonize as itself: on 5.0.1 at 0.005 a radius-0.003 ball made NOTHING, a
+# radius-0.01 one 24 vertices, a radius-0.03 one 192.
+_META_RES_FLOOR = 0.005
+_META_MIN_CELLS = 4.0
+
+
+def _meta_chain(el, i, tail):
+    """A CHAIN element's BALL rows: along its points (a Catmull-Rom through them by default, as sdf_union's chains),
+    one ball every spacing x the local radius, the radius interpolated between the points' radii."""
+    from mathutils import Vector                                # noqa: PLC0415
+    extra = set(el) - _META_CHAIN_KEYS
+    if extra:
+        raise MifOpError("elements[%d] is a CHAIN, which takes %s; unknown %s. %s"
+                         % (i, sorted(_META_CHAIN_KEYS), sorted(extra), tail))
+    pts = el.get("points")
+    if not isinstance(pts, list) or len(pts) < 2 or not all(isinstance(p, (list, tuple)) and len(p) == 3 for p in pts):
+        raise MifOpError("elements[%d].points is 2 or more [x, y, z] (the object's space), got %r. %s" % (i, pts, tail))
+    pts = [Vector(finite_floats(list(p), "elements[%d].points" % i)) for p in pts]
+    if (el.get("radii") is None) == (el.get("radius") is None):
+        raise MifOpError("elements[%d] (CHAIN) takes radii (one per point) OR radius. %s" % (i, tail))
+    rad = finite_floats(list(el["radii"]), "elements[%d].radii" % i) if el.get("radii") is not None         else [finite_float(el["radius"], "elements[%d].radius" % i)] * len(pts)
+    if len(rad) != len(pts) or any(not 0.0 < r <= 1e6 for r in rad):
+        raise MifOpError("elements[%d]: one radius above 0 per point (%d points, %d radii). %s"
+                         % (i, len(pts), len(rad), tail))
+    spacing = finite_float(el.get("spacing", _META_CHAIN_SPACING), "elements[%d].spacing" % i)
+    if not 0.05 <= spacing <= 2.0:
+        raise MifOpError("elements[%d].spacing is 0.05 to 2 (x the radius; beads show above about 0.3), got %g. %s"
+                         % (i, spacing, tail))
+    stiff = finite_float(el.get("stiffness", 2.0), "elements[%d].stiffness" % i)
+    if not 0.0 <= stiff <= 10.0:
+        raise MifOpError("elements[%d].stiffness is 0 to 10, got %g. %s" % (i, stiff, tail))
+    neg = take_bool(el, "negative", default=False)
+    if take_bool(el, "smoothPath", default=True):
+        pts, rad = _sdf_catmull(pts, rad, 8)
+    rows = []
+    for k in range(len(pts) - 1):
+        a, b, ra, rb = pts[k], pts[k + 1], rad[k], rad[k + 1]
+        seg = (b - a).length
+        t = 0.0
+        while t < seg:
+            f = t / seg
+            r = ra + (rb - ra) * f
+            rows.append({"type": "BALL", "co": list(a.lerp(b, f)), "radius": r, "stiffness": stiff, "negative": neg,
+                         "chain": i})
+            t += max(spacing * r, 1e-9)
+            if len(rows) > _META_MAX_ELEMENTS:
+                raise MifOpError("elements[%d] (CHAIN) lays out more than %d balls at spacing %g - raise spacing or the "
+                                 "radius, or split the chain. %s" % (i, _META_MAX_ELEMENTS, spacing, tail))
+    rows.append({"type": "BALL", "co": list(pts[-1]), "radius": rad[-1], "stiffness": stiff, "negative": neg,
+                 "chain": i})
+    return rows
 
 
 def _meta_elements(params, tail):
@@ -5025,14 +5200,20 @@ def _meta_elements(params, tail):
     for i, el in enumerate(raw):
         if not isinstance(el, dict):
             raise MifOpError("elements[%d] is an object {type, co, radius, ...}, got %r. %s" % (i, el, tail))
+        if str(el.get("type") or "").upper() == "CHAIN":
+            out.extend(_meta_chain(el, i, tail))
+            if len(out) > _META_MAX_ELEMENTS:
+                raise MifOpError("the elements come to more than %d with the chains laid out. %s"
+                                 % (_META_MAX_ELEMENTS, tail))
+            continue
         extra = set(el) - _META_ELEMENT_KEYS
         if extra:
             raise MifOpError("elements[%d] takes %s; unknown %s. %s" % (i, sorted(_META_ELEMENT_KEYS), sorted(extra),
                                                                          tail))
         etype = str(el.get("type") or "BALL").upper()
         if etype not in types:
-            raise MifOpError("elements[%d].type is one of %s (this build's), got %r. %s" % (i, ", ".join(types), etype,
-                                                                                           tail))
+            raise MifOpError("elements[%d].type is one of %s (this build's) or CHAIN, got %r. %s"
+                             % (i, ", ".join(types), etype, tail))
         row = {"type": etype}
         co = el.get("co", [0.0, 0.0, 0.0])
         if not isinstance(co, (list, tuple)) or len(co) != 3:
@@ -5091,6 +5272,67 @@ def _meta_family(obj):
     return {"family": base, "members": [n for _, n in members], "basis": members[0][1] if members else obj.name}
 
 
+def _meta_bounds(obj):
+    """{local {min, max, size}, world {min, max, size}} of a metaball's polygonized surface, or None when it is empty or
+    cannot be evaluated here."""
+    try:
+        ev = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+        me = ev.to_mesh()
+    except Exception:  # noqa: BLE001 - a reporting field must not break the op
+        return None
+    try:
+        loc = [v.co.copy() for v in me.vertices]
+    finally:
+        ev.to_mesh_clear()
+    if not loc:
+        return None
+    mw = obj.matrix_world
+    out = {}
+    for space, pts in (("local", loc), ("world", [mw @ p for p in loc])):
+        lo = [min(p[k] for p in pts) for k in range(3)]
+        hi = [max(p[k] for p in pts) for k in range(3)]
+        out[space] = {"min": rnd(lo), "max": rnd(hi), "size": rnd([hi[k] - lo[k] for k in range(3)])}
+    return out
+
+
+def _meta_chain_rows(elements):
+    """One row per CHAIN element as laid out: its index in the request, how many balls, their first and last."""
+    rows = {}
+    for n, e in enumerate(elements):
+        if "chain" in e:
+            r = rows.setdefault(e["chain"], {"element": e["chain"], "balls": 0, "firstIndex": n})
+            r["balls"] += 1
+            r["lastIndex"] = n
+    return list(rows.values())
+
+
+def _meta_resolution_advice(elements, mb, ev):
+    """None, or what to do when the smallest element is under _META_MIN_CELLS cells across its radius at the viewport or
+    render resolution - and, at Blender's floor, build at 10x and scale the object down."""
+    radii = [e["radius"] for e in elements if not e.get("negative")]
+    if not radii:
+        return None
+    small = min(radii)
+    res = max(mb.resolution, mb.render_resolution)
+    cells = small / res
+    empty = ev is not None and ev.get("faces") == 0
+    if cells >= _META_MIN_CELLS and not empty:
+        return None
+    want = small / _META_MIN_CELLS
+    at_floor = want < _META_RES_FLOOR
+    advice = ("the smallest element's radius %g is %.2f cells of the %g resolution (%s), under the %g it needs to "
+              "polygonize as itself%s. " % (small, cells, res, "viewport" if res == mb.resolution else "render",
+                                            _META_MIN_CELLS, " - it made NO surface" if empty else ""))
+    if at_floor:
+        advice += ("A resolution of %g would be needed, under Blender's floor of %g: build at 10x - every co, radius "
+                   "and size x10 and resolution %g - and scale the object 0.1 (or apply it after)."
+                   % (want, _META_RES_FLOOR, max(_META_RES_FLOOR, want * 10)))
+    else:
+        advice += "Set resolution and renderResolution to %g or finer." % want
+    return {"smallestRadius": round(small, 6), "cellsAcross": round(cells, 3), "resolution": round(res, 6),
+            "floor": _META_RES_FLOOR, "atBlendersFloor": at_floor, "buildAt10x": at_floor, "advice": advice}
+
+
 def op_create_metaball(params):
     """A META object - a metaball with its elements, never an empty one.
 
@@ -5106,7 +5348,12 @@ def op_create_metaball(params):
       renderResolution (m)       render polygonization size, 0.005-10000
       threshold (0-5)            the influence the surface is drawn at
       updateMethod               this build's Metaball.update_method value (UPDATE_ALWAYS, HALFRES, FAST, NEVER)
-    Reply: the elements read back, the family and its basis, and the faces and vertices it evaluates to.
+    A CHAIN element {type CHAIN, points [[x, y, z], ...] (2 or more), radius | radii (one per point), spacing (x the
+    radius, default 0.3 - beads show above it), stiffness, negative, smoothPath (default true: a Catmull-Rom through the
+    points)} is laid out as BALLs along its points (chains in the reply); 1000 elements at most, chains laid out.
+    Reply: the elements read back, the family and its basis, the faces and vertices it evaluates to, evaluatedBounds
+    (the polygonized surface's local and world bounds - not the radii) and resolutionAdvice when the smallest element is
+    under 4 cells across its radius - at Blender's 0.005 floor, build at 10x and scale the object 0.1.
     """
     reject_unknown(params, _META_KEYS, "create_metaball", _META_NOTES)
     tail = "NOTHING was created."
@@ -5123,7 +5370,10 @@ def op_create_metaball(params):
         if params.get(key) is not None:
             v = finite_float(params[key], key)
             if not lo <= v <= hi:
-                raise MifOpError("%s is %g to %g, got %g. %s" % (key, lo, hi, v, tail))
+                raise MifOpError("%s is %g to %g, got %g.%s %s"
+                                 % (key, lo, hi, v, (" %g is under Blender's floor: build at 10x - every co, radius and "
+                                                     "size x10, %s %g - and scale the object 0.1." % (v, key, v * 10))
+                                    if v < lo and key != "threshold" else "", tail))
             settings[attr] = v
     if params.get("updateMethod") is not None:
         methods = [i.identifier for i in bpy.types.MetaBall.bl_rna.properties["update_method"].enum_items]
@@ -5166,6 +5416,11 @@ def op_create_metaball(params):
         "family": fam["family"], "familyMembers": fam["members"], "basis": fam["basis"],
         "isBasis": fam["basis"] == obj.name, "evaluated": ev,
         "isEmpty": (ev["faces"] == 0) if ev is not None else None,
+        # THE CONVERTED SURFACE'S BOUNDS - the basis's polygonized mesh, which is not the elements' radii: a radius-2
+        # ball draws about 2.23 across at the default threshold and stiffness (5.0.1)
+        "evaluatedBounds": _meta_bounds(bpy.data.objects[fam["basis"]]) if fam["basis"] in bpy.data.objects else None,
+        "chains": _meta_chain_rows(elements) or None,
+        "resolutionAdvice": _meta_resolution_advice(elements, mb, ev),
     })
     if fam["basis"] != obj.name:
         out["familyNote"] = ("'%s' is in the family '%s', whose basis '%s' polygonizes every member: these elements "
@@ -5367,11 +5622,22 @@ def op_create_texture(params):
       settings (dict)    any writable property of the type, by its Blender name - noise_scale, noise_depth,
                          noise_basis, noise_type on CLOUDS - checked against the type's own properties before the
                          texture exists, each written by its declared type and read back in settingsApplied
+      reuse (bool)       (2026-11-29) EDIT the texture of that name when there is one, instead of making a numbered
+                         copy: its settings, image, intensity and contrast written and read back (reused: true). Its
+                         type is kept - a `type` that differs is refused - and a refused setting puts the earlier
+                         ones back. Nothing edited an existing legacy texture before this.
     """
     reject_unknown(params, _TEXTURE_KEYS, "create_texture")
     name = str(take(params, "name", default="Texture", kind=str))
     path = take(params, "file", default=None, kind=str)
-    kind = str(take(params, "type", default="IMAGE" if path is not None else "CLOUDS", kind=str)).upper()
+    reuse = take_bool(params, "reuse", default=False)
+    existing = bpy.data.textures.get(name) if reuse else None
+    if existing is not None and params.get("type") is not None             and str(params.get("type")).upper() != str(existing.type):
+        raise MifOpError("reuse edits '%s', a %s texture, and type %r asks for another kind - a texture keeps its type "
+                         "here. Give another name to make a new one. NOTHING was created."
+                         % (existing.name, existing.type, params.get("type")))
+    kind = str(take(params, "type", default=(str(existing.type) if existing is not None else
+                                             "IMAGE" if path is not None else "CLOUDS"), kind=str)).upper()
     valid = [i.identifier for i in bpy.types.Texture.bl_rna.properties["type"].enum_items]
     match = [v for v in valid if v.upper() == kind]
     if not match:
@@ -5442,18 +5708,28 @@ def op_create_texture(params):
         if unknown:
             raise MifOpError("a %s texture has no writable %s. It has: %s. NOTHING was created."
                              % (kind, ", ".join(unknown), ", ".join(sorted(writable))))
-    tex = bpy.data.textures.new(name, type=kind)
+    tex = existing if existing is not None else bpy.data.textures.new(name, type=kind)
     applied = {}
     if settings:
+        undo = []
         try:
             for k, v in settings.items():
+                old = getattr(tex, k)
+                undo.append((k, old if not hasattr(old, "__len__") or isinstance(old, str) else list(old)))
                 write_rna_property(tex, k, v, "NOTHING was created.", "texture '%s' (%s)" % (tex.name, kind), kind,
                                    ())
                 got = getattr(tex, k)
                 applied[k] = round(got, 6) if isinstance(got, float) else (list(got) if hasattr(got, "__len__")
                                                                            and not isinstance(got, str) else got)
         except MifOpError:
-            bpy.data.textures.remove(tex)
+            if existing is None:
+                bpy.data.textures.remove(tex)
+            else:
+                for k, old in reversed(undo):
+                    try:
+                        setattr(tex, k, old)
+                    except (TypeError, ValueError, AttributeError):
+                        pass
             raise
     if img is not None:
         tex.image = img
@@ -5467,6 +5743,7 @@ def op_create_texture(params):
         "texture": tex.name,
         "requestedName": name,
         "nameWasSuffixed": tex.name != name,
+        "reused": existing is not None,
         "type": str(tex.type),
         "image": tex.image.name if getattr(tex, "image", None) else None,
         "imageFile": (bpy.path.abspath(tex.image.filepath) if path is not None and tex.image.filepath else None),

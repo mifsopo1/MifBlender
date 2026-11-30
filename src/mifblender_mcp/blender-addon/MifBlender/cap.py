@@ -162,6 +162,14 @@ def _count_join_objects(params):
     # as the Unreal plugin's merge_static_mesh_actors counts since R81: the mesh and its actor, plus each piece only when
     # keepInputs false destroys it). keepSources joins copies and leaves every source, so it is the target alone.
     keys = ["object:" + n for n in _names(params.get("target"))]
+    target = bpy.data.objects.get(params.get("target")) if isinstance(params.get("target"), str) else None
+    if target is not None and (params.get("pattern") is not None or params.get("collection") is not None):
+        # A PATTERN OR COLLECTION counts what the op will join: the op's own selector (ops_create.join_selection)
+        from .ops_create import join_selection
+        try:
+            params, _sel = join_selection(params, target)
+        except MifOpError:
+            return keys                     # the op refuses it before anything is written
     if params.get("keepSources") is not True:
         keys += ["object:" + n for n in _names(params.get("objects")) + _names(params.get("sources"))]
     return keys

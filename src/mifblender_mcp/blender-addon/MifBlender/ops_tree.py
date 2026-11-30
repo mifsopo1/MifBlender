@@ -51,7 +51,8 @@ BUILD_TREE_PARAMS = (
     "leafClusters", "leavesPerCluster", "output", "textureFolder", "textureSize", "lods", "triangleBudget", "stump",
 )
 _STUMP_KEYS = {"height", "radius", "flare", "flareHeight", "roots", "cut", "segments", "sink"}
-_ROOT_KEYS = {"count", "spread", "divePoint", "archHeight", "thickness", "seed"}
+_ROOT_KEYS = {"count", "spread", "divePoint", "archHeight", "thickness", "seed", "style", "lift", "sides"}
+_ROOT_STYLES = ("LOBES", "ARCH")
 _CUT_KEYS = {"kind", "angle", "direction", "notchStep", "hinge", "hingeHeight", "breakHeight"}
 _CUT_KINDS = ("SAW", "NOTCH", "BROKEN")
 # build_tree keys a stump reads; the rest shape a whole tree and are refused with stump
@@ -1216,9 +1217,19 @@ def _stump_spec(params):
     seed = rt.get("seed", params.get("seed", 1))
     if isinstance(seed, bool) or not isinstance(seed, int):
         raise MifOpError("stump.roots.seed is a whole number. %s" % tail)
-    out["roots"] = {"count": count, "spread": spread, "seed": seed,
+    style = str(rt.get("style", "LOBES")).upper()
+    if style not in _ROOT_STYLES:
+        raise MifOpError("stump.roots.style is LOBES (buttresses grown out of the trunk's rings) or ARCH (each root a "
+                         "tube of its own that leaves the trunk and arches over the ground), got %r. %s"
+                         % (rt.get("style"), tail))
+    for key in ("lift", "sides"):
+        if rt.get(key) is not None and style != "ARCH":
+            raise MifOpError("stump.roots.%s is read by style ARCH only; style is %s. %s" % (key, style, tail))
+    out["roots"] = {"count": count, "spread": spread, "seed": seed, "style": style,
                     "archHeight": num(rt, "archHeight", 1.1 * radius, 0.01, 20.0, "stump.roots.archHeight (m)"),
-                    "thickness": num(rt, "thickness", 0.5 * radius, 0.005, 20.0, "stump.roots.thickness (m)")}
+                    "thickness": num(rt, "thickness", 0.5 * radius, 0.005, 20.0, "stump.roots.thickness (m)"),
+                    "lift": num(rt, "lift", 0.6 * radius, 0.0, 20.0, "stump.roots.lift (m, the arch's rise)"),
+                    "sides": int(num(rt, "sides", 12, 6, 64, "stump.roots.sides"))}
     ct = sp.get("cut", {})
     if not isinstance(ct, dict) or set(ct) - _CUT_KEYS:
         raise MifOpError("stump.cut is {%s}, got %r. %s" % (", ".join(sorted(_CUT_KEYS)), ct, tail))
@@ -1277,10 +1288,72 @@ def _stump_top(cut, x, y, rtop, nz):
     return cut["breakHeight"] * min(1.0, 0.75 * a * a + 0.5 * b ** 3)
 
 
+def _arch_root(verts, faces, mats, uvs, ang, spread, h0, rs, base, sink, k):
+    """ARCH: one root as a closed tube of its own, appended to verts / faces. It starts inside the trunk at h0, leaves
+    the wall, rises `lift` over the straight line from there to where it dives into the ground at `spread`, and ends
+    below the ground cap - so its middle stands over the ground with air under it. Its radius tapers from half the
+    thickness at the trunk to a quarter at the tip. Returns the root's reply row."""
+    c, s_ = math.cos(ang), math.sin(ang)
+    r0, r1 = 0.5 * rs["thickness"], 0.25 * rs["thickness"]
+    rho0 = 0.5 * base(h0)
+    z1 = -sink - r1
+    n_st, sides = 24, rs["sides"]
+
+    def at(t):
+        return rho0 + (spread - rho0) * t, h0 + (z1 - h0) * t + rs["lift"] * math.sin(math.pi * t)
+    pts = [at(i / (n_st - 1)) for i in range(n_st)]
+    radii = [r0 + (r1 - r0) * i / (n_st - 1) for i in range(n_st)]
+    side = (-s_, c, 0.0)                       # horizontal, square to the root's vertical plane
+    first = len(verts)
+    along = [0.0]
+    for i in range(1, n_st):
+        along.append(along[-1] + math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]))
+    length = along[-1]
+    circ = 2.0 * math.pi * r0
+    clear = None
+    for i, (rho, z) in enumerate(pts):
+        a = pts[max(0, i - 1)]
+        b = pts[min(n_st - 1, i + 1)]
+        tr, tz = b[0] - a[0], b[1] - a[1]
+        tl = math.hypot(tr, tz) or 1.0
+        tr, tz = tr / tl, tz / tl
+        up = (-tz * c, -tz * s_, tr)           # in the root's plane, square to the path
+        if base(max(z, 0.0)) + radii[i] < rho < spread - 2.0 * radii[i]:
+            low = z - radii[i] * abs(up[2])    # the tube's lowest point at this station, out of the trunk
+            clear = low if clear is None else max(clear, low)
+        for j in range(sides):
+            th = 2.0 * math.pi * j / sides
+            cs, sn = math.cos(th) * radii[i], math.sin(th) * radii[i]
+            verts.append((rho * c + side[0] * cs + up[0] * sn, rho * s_ + side[1] * cs + up[1] * sn,
+                          z + up[2] * sn))
+        if i:
+            a0, b0 = first + (i - 1) * sides, first + i * sides
+            for j in range(sides):
+                j1 = (j + 1) % sides
+                faces.append([a0 + j, a0 + j1, b0 + j1, b0 + j])
+                mats.append(0)
+                u0, u1 = 6.0 + k + circ * j / sides, 6.0 + k + circ * (j + 1) / sides
+                uvs.append([(u0, along[i - 1]), (u1, along[i - 1]), (u1, along[i]), (u0, along[i])])
+    for ring_start, flip, (rho, z) in ((first, True, pts[0]), (first + (n_st - 1) * sides, False, pts[-1])):
+        mid = len(verts)
+        verts.append((rho * c, rho * s_, z))
+        for j in range(sides):
+            j1 = (j + 1) % sides
+            tri = [ring_start + j, ring_start + j1, mid]
+            faces.append(list(reversed(tri)) if flip else tri)
+            mats.append(0)
+            uvs.append([(6.0 + k + 0.5, 0.0)] * 3)
+    peak = max(pts, key=lambda q: q[1] if q[0] > base(max(q[1], 0.0)) else -1e9)
+    return {"style": "ARCH", "lengthM": round(length, 4), "radiusM": [round(r0, 4), round(r1, 4)],
+            "leavesTrunkAtZ": round(h0, 4), "peakZ": round(peak[1], 4),
+            "clearanceM": round(clear, 4) if clear is not None else None, "tipZ": round(z1, 4)}
+
+
 def _build_stump(params, started):
     """build_tree stump (2026-11-25): a tree stump - flared trunk, buttress roots and a cut - as ONE closed manifold
     mesh: rings round the axis whose radius rises into a lobe at each root, from a flat ground-plane cap `sink` below
-    z 0 up to the cut. Slot 0 bark (wall and ground cap), slot 1 wood (the cut face)."""
+    z 0 up to the cut. Slot 0 bark (wall and ground cap), slot 1 wood (the cut face). roots style ARCH (2026-11-26):
+    no lobes; each root is a closed tube of its own (_arch_root) joined to the trunk as a loose part."""
     from mathutils import Vector, noise as mnoise   # noqa: PLC0415
     import bmesh                                     # noqa: PLC0415
     tail = "NOTHING was created."
@@ -1307,10 +1380,12 @@ def _build_stump(params, started):
     def base(z):
         return R * (1.0 + (f - 1.0) * math.exp(-max(z, 0.0) / fh))
 
+    arch_style = rs["style"] == "ARCH"
+
     def radius_at(th, z):
         b = base(z)
         r = b
-        for ang, spread, arch in roots:
+        for ang, spread, arch in (() if rs["style"] == "ARCH" else roots):
             zz = max(z, 0.0)
             if zz >= arch or spread <= b:
                 continue
@@ -1383,6 +1458,10 @@ def _build_stump(params, started):
             uvs.append([(uv_off + 0.5 + 0.5 * verts[i][0] / span, 0.5 + 0.5 * verts[i][1] / span) for i in faces[-1]])
     cap(top, lambda x, y: H + _stump_top(cut, x, y, rtop, nz), 1, False, 2.0)
     cap(rows[0], lambda x, y: zs[0], 0, True, 4.0)
+    arch_rows = []
+    if arch_style:
+        for k, (ang, spread, h0) in enumerate(roots):
+            arch_rows.append(_arch_root(verts, faces, mats, uvs, ang, spread, h0, rs, base, sink, k))
     bm = bmesh.new()
     try:
         bv = [bm.verts.new(v) for v in verts]
@@ -1423,8 +1502,10 @@ def _build_stump(params, started):
     out.update({
         "stump": {"radius": R, "height": H, "flare": f, "flareHeight": fh, "sink": sink, "segments": segs,
                   "rings": len(rows), "reachM": round(reach, 4),
-                  "roots": [{"angleDeg": round(math.degrees(a), 2), "spread": round(s_, 4), "archHeight": round(h_, 4)}
-                            for a, s_, h_ in roots],
+                  "roots": [dict({"angleDeg": round(math.degrees(a), 2), "spread": round(s_, 4),
+                                  "archHeight": round(h_, 4)}, **(arch_rows[i] if arch_style else {}))
+                            for i, (a, s_, h_) in enumerate(roots)],
+                  "rootStyle": rs["style"],
                   "cut": {k: (round(v, 6) if isinstance(v, float) else v) for k, v in cut.items()},
                   "topZ": [round(min(verts[i][2] for i in top), 5), round(max(verts[i][2] for i in top), 5)]},
         "closedCheck": {"boundaryEdges": boundary, "nonManifoldEdges": nonman, "volumeM3": round(vol, 6),
@@ -1481,7 +1562,9 @@ def op_build_tree(params):
       stump (true or dict)  (2026-11-25) a stump instead of a tree: {height (the cut, m), radius, flare (base radius
                             over the trunk's, default 1.35), flareHeight, sink (the ground cap below z 0), segments,
                             roots {count (0-16, default 5), spread (alias divePoint: where a root dives into the ground,
-                            from the axis), archHeight, thickness, seed}, cut {kind SAW (angle) | NOTCH (direction,
+                            from the axis), archHeight, thickness, seed, style LOBES | ARCH (2026-11-26: each root a
+                            closed tube of its own that leaves the trunk at archHeight, rises lift (default 0.6 x
+                            radius) and dives below the ground cap at spread - air under its middle), lift, sides}, cut {kind SAW (angle) | NOTCH (direction,
                             notchStep, hinge, hingeHeight: a felling notch with its hinge) | BROKEN (breakHeight)}} -
                             ONE closed manifold mesh, buttress roots as lobes of the trunk's rings, slot 0 bark, slot 1
                             wood on the cut; refused with any key that shapes a whole tree, and with output gameReady

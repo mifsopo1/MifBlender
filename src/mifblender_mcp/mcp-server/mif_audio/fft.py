@@ -1,3 +1,4 @@
+# Copyright 2026 Mifsopo. All Rights Reserved.
 """One pure-Python FFT for every mif_audio module that needs a spectrum - the MCP server declares no numpy.
 
   fft / ifft      iterative radix-2 Cooley-Tukey on a list of complex numbers, length a power of two; ifft is

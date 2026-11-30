@@ -1,3 +1,4 @@
+# Copyright 2026 Mifsopo. All Rights Reserved.
 """Avatar bodies built in Studio from parts the person made: the R15 rig, each part's BodyPartR15, Roblox's own budgets.
 
     rbx_layered_clothing_build

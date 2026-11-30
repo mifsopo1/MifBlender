@@ -1,3 +1,4 @@
+# Copyright 2026 Mifsopo. All Rights Reserved.
 """The daemon the Roblox Studio plugin long-polls.
 
 A Studio plugin cannot listen on a socket; it can make HTTP requests to 127.0.0.1 once the person allows it. So this

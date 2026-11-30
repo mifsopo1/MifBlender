@@ -496,7 +496,7 @@ def op_hair_to_cards(params):
 _BTS_KEYS = ("object", "types", "folder", "pattern", "width", "height", "samples", "margin", "uvLayer", "source",
              "extrusion", "maxRayDistance", "cage", "packOrm", "outOfProcess", "jobId", "greenChannel", "memoryLimitGB",
              "bakedMaterial", "assignBaked", "singleSlot", "computeBackend", "wait", "aoAgainst", "include",
-             "pieces", "explode", "match", "fixNormals", "checkIslands")
+             "pieces", "explode", "match", "fixNormals", "checkIslands", "litAgainst")
 _BTS_SUFFIX = {"AO": "AO", "NORMAL": "N", "DIFFUSE": "BC", "BASE_COLOR": "BC", "ROUGHNESS": "R", "METALLIC": "M",
                "EMIT": "E",
                "CURVATURE": "Curv", "ALPHA": "A", "MATERIAL_ID": "ID", "HEIGHT": "H", "POSITION": "Pos",
@@ -518,6 +518,9 @@ if spec.get("computeBackend"):
 for req in spec["bakes"]:
     _t0 = __import__("time").time()
     try:
+        if req.get("emitScale"):
+            from MifBlender import ops_gamebake
+            ops_gamebake._scale_emission(**req["emitScale"])
         r = ops_material.op_bake_texture(req["params"])
         rows.append({"type": req["type"], "ok": True, "file": r.get("savedTo"), "signature": r.get("savedSignature"),
                      "seconds": round(__import__("time").time() - _t0, 2), "idlePieces": r.get("idlePieces"),
@@ -769,6 +772,8 @@ def _bake_set_status(job_id):
             # THE BAKED MATERIAL IS MADE HERE, in this Blender, on the first status call that sees the child finish -
             # the child baked a copy of the session and its materials die with it
             if job.get("bakedResult") is None:
+                from . import ops_undo                         # noqa: PLC0415
+                ops_undo.poll_writes("bake_texture_set")      # this poll writes: it keeps its undo step
                 try:
                     job["bakedResult"] = _wire_baked_material(job["baked"], job["files"],
                                                               (res.get("orm") or {}).get("file")
@@ -799,7 +804,9 @@ def op_bake_texture_set(params):
                                    suffixes BC, N, AO, R, M, E, ... ) - PNG, EXR for HEIGHT and POSITION
       width, height, samples, margin, uvLayer, source, extrusion, maxRayDistance, cage, greenChannel   once for every map,
                                    as bake_texture takes them; include too, and aoAgainst for the AO map
-                                   (SOURCES, the default with a source: every other geometry object hidden for it)
+                                   (SOURCES, the default with a source: every other geometry object hidden for it),
+                                   litAgainst for the lit maps (COMBINED, DIFFUSE, GLOSSY, SHADOW: SOURCES, the default
+                                   with a source, takes every other geometry object out of the light rays; SCENE keeps them)
       packOrm (bool)               also write T_{object}_ORM from the AO, ROUGHNESS and METALLIC maps (constants for a map
                                    not baked: occlusion 1, roughness 0.5, metallic 0)
       outOfProcess (bool)          default true: the session is saved as a copy to a temp .blend and a second Blender bakes
@@ -807,7 +814,8 @@ def op_bake_texture_set(params):
                                    false bakes here, now
       jobId (str)                  alone: the job's status - maps done, each file and its pixel signature, the ORM
       bakedMaterial (str)          also make a material of that name with the baked maps wired into its Principled
-                                   inputs (BASE_COLOR / DIFFUSE to base color, ROUGHNESS, METALLIC, NORMAL, EMIT, ALPHA) -
+                                   inputs (BASE_COLOR / DIFFUSE to base color, ROUGHNESS, METALLIC, NORMAL, EMIT, ALPHA;
+                                   EMIT's Emission Strength from the sources, bakedMaterial.emission says how) -
                                    what export_material_textures and the send to Unreal carry; a procedural material is
                                    carried as nothing. Out of process it is made by the status call that sees the job
                                    finish. assignBaked (bool) also puts it on the object. It reads the UV layer the bake
@@ -827,6 +835,9 @@ def op_bake_texture_set(params):
                                    the same slot - its bake is one more Blender's memory on the same machine.
     BASE_COLOR is the albedo: a DIFFUSE bake is the diffuse color pass, base color x (1 - metallic), so a worn metal's
     bare edges come out black in it - bake BASE_COLOR for a metal.
+    HIDDEN OBJECTS ARE REFUSED BEFORE THE SESSION COPY: the object, every source, each piece's low, high and cage, a
+    match NAME's pairs and the cage - a selected one hidden from render or in the viewport, any of them outside the view
+    layer - each named with the call that shows it (set_object_visibility / set_collection_visibility).
     """
     reject_unknown(params, _BTS_KEYS, "bake_texture_set")
     tail = "NOTHING was baked."
@@ -870,19 +881,37 @@ def op_bake_texture_set(params):
         backend = checked[1]
     # A HIDDEN TARGET OR SOURCE IS REFUSED HERE, before the session copy (FOUND 2026-11-18): the job started anyway, every
     # map failed in the child after a minute and the status read ok
+    # EVERY OBJECT THE CHILD SELECTS OR LOOKS UP: the source, each piece's low, high
+    # and cage, a match NAME's pairs and the cage were checked only in the child, once per map, after the copy and the
+    # launch. A match NAME's pairs are read from this scene now, as _parse_match will read them below.
     from .ops_material import bake_visibility_problems         # noqa: PLC0415
     raw_src = params.get("source")
     src_names = [raw_src] if isinstance(raw_src, str) else (raw_src if isinstance(raw_src, list) else [])
+    cage_names = [params["cage"]] if isinstance(params.get("cage"), str) else []
     probs = bake_visibility_problems(obj, "target")
-    for row in params.get("pieces") if isinstance(params.get("pieces"), list) else []:
+    rows_ = list(params.get("pieces")) if isinstance(params.get("pieces"), list) else []
+    match_ = params.get("match")
+    if isinstance(match_, dict) and str(match_.get("by", "")).upper() == "NAME":
+        lt_, ht_ = match_.get("lowTag"), match_.get("highTag")
+        if isinstance(lt_, str) and lt_ and isinstance(ht_, str) and ht_:
+            rows_ += [{"object": o_.name, "source": o_.name.replace(lt_, ht_, 1)} for o_ in bpy.context.scene.objects
+                      if o_.type == "MESH" and lt_ in o_.name]
+    low_names = []
+    for row in rows_:
         if isinstance(row, dict):
-            src_names = src_names + ([row["object"]] if isinstance(row.get("object"), str) else []) + (
-                [row["source"]] if isinstance(row.get("source"), str) else
-                [s for s in row.get("source") or [] if isinstance(s, str)])
-    for n in src_names:
-        so = bpy.data.objects.get(n) if isinstance(n, str) else None
-        if so is not None:
-            probs += bake_visibility_problems(so, "source")
+            low_names += [row["object"]] if isinstance(row.get("object"), str) else []
+            src_names = src_names + ([row["source"]] if isinstance(row.get("source"), str) else
+                                     [s for s in row.get("source") or [] if isinstance(s, str)])
+            cage_names += [row["cage"]] if isinstance(row.get("cage"), str) else []
+    for names_, role_ in ((low_names, "target"), (src_names, "source")):
+        for n in dict.fromkeys(n for n in names_ if isinstance(n, str)):
+            so = bpy.data.objects.get(n)
+            if so is not None and so is not obj:
+                probs += bake_visibility_problems(so, role_)
+    for n in dict.fromkeys(cage_names):
+        co = bpy.data.objects.get(n)
+        if co is not None:
+            probs += bake_visibility_problems(co, "cage", selects=False)
     if probs:
         raise MifOpError("a bake cannot use a hidden object: %s. %s" % ("; ".join(probs), tail))
     # PER-PART PAIRING (1.4, FOUND 2026-11-18): a mech of ~110 interpenetrating parts baked as one low and one high with
@@ -902,6 +931,10 @@ def op_bake_texture_set(params):
     if params.get("explode") is not None and pieces_in is None and match is None:
         raise MifOpError("explode moves the pieces apart for the bake - pass pieces or match too. %s" % tail)
     baked = _baked_plan(params, obj, types, tail)
+    if baked is not None and "EMIT" in types:
+        # THE BAKED MATERIAL'S EMISSION STRENGTH, read from what emits in the bake (FOUND 2026-11-29 from use): it was
+        # left at the new Principled's 0 on 4.0+, so the parts that glowed in the source rendered dark
+        baked["emission"] = _emission_plan(src_names or [obj.name])
     folder = _folder(params, tail)
     pattern = take(params, "pattern", default="T_{object}_{suffix}", kind=str)
     shared = {k: params[k] for k in ("width", "height", "samples", "margin", "uvLayer", "source", "extrusion",
@@ -911,6 +944,10 @@ def op_bake_texture_set(params):
     if params.get("aoAgainst") is not None and ("AO" not in types or not (shared.get("source") or pieces_in or match)):
         raise MifOpError("aoAgainst chooses what the AO map's rays may hit in a high-to-low bake - pass AO in types and "
                          "a source. %s" % tail)
+    lit_types = [t for t in types if t in ("COMBINED", "DIFFUSE", "GLOSSY", "TRANSMISSION", "SHADOW")]
+    if params.get("litAgainst") is not None and (not lit_types or not (shared.get("source") or pieces_in or match)):
+        raise MifOpError("litAgainst chooses what a lit map's light rays may hit in a high-to-low bake - pass COMBINED, "
+                         "DIFFUSE, GLOSSY or SHADOW in types and a source. %s" % tail)
     bakes = []
     for t in types:
         ext = ".exr" if t in ("HEIGHT", "POSITION") else ".png"
@@ -923,6 +960,8 @@ def op_bake_texture_set(params):
             p["object"] = obj.name
         if t == "AO" and params.get("aoAgainst") is not None:
             p["aoAgainst"] = params["aoAgainst"]
+        if t in lit_types and params.get("litAgainst") is not None:
+            p["litAgainst"] = params["litAgainst"]
         # EVERY MAP'S ISLANDS ARE CHECKED (1.4): whole islands came back at the background and the set answered ok
         p["checkIslands"] = take_bool(params, "checkIslands", default=True)
         fix_n = take_bool(params, "fixNormals", default=False)
@@ -934,7 +973,10 @@ def op_bake_texture_set(params):
             p["float"] = True
         if t == "HEIGHT" and not shared.get("source"):
             raise MifOpError("a HEIGHT map measures a high poly - pass source. %s" % tail)
-        bakes.append({"type": t, "params": p})
+        entry = {"type": t, "params": p}
+        if t == "EMIT" and baked is not None and baked["emission"].get("factor") is not None:
+            entry["emitScale"] = {"materials": baked["emission"]["materials"], "factor": baked["emission"]["factor"]}
+        bakes.append(entry)
     orm = None
     if take_bool(params, "packOrm", default=False):
         files = {b["type"]: b["params"]["filepath"] for b in bakes}
@@ -985,7 +1027,11 @@ def op_bake_texture_set(params):
             for b in bakes:
                 progress("baking", b["type"])
                 t0 = time.time()
-                r = op_bake_texture(b["params"])
+                held_e = _scale_emission(**b["emitScale"]) if b.get("emitScale") else None
+                try:
+                    r = op_bake_texture(b["params"])
+                finally:
+                    _restore_emission(held_e)
                 rows.append({"type": b["type"], "ok": True, "file": r.get("savedTo"),
                              "signature": r.get("savedSignature"), "seconds": round(time.time() - t0, 2),
                              "warnings": r.get("warnings"), "islandCoverage": r.get("islandCoverage"),
@@ -1122,6 +1168,91 @@ _BAKED_INPUT = {"BASE_COLOR": "baseColor", "DIFFUSE": "baseColor", "ROUGHNESS": 
                 "NORMAL": "normal", "EMIT": "emissive", "ALPHA": "alpha"}
 
 
+def _emission_inputs(mat):
+    """(constant strength inputs, linked count) of the parts of mat that emit: each Principled BSDF whose emission color
+    is not black, and each Emission shader. A strength a link drives has no constant to read and is only counted."""
+    consts, linked = [], 0
+    if mat is None or not mat.use_nodes or mat.node_tree is None:
+        return consts, linked
+    for n in mat.node_tree.nodes:
+        if n.type == "BSDF_PRINCIPLED":
+            col = n.inputs.get("Emission Color") or n.inputs.get("Emission")
+            if col is None or (not col.is_linked and max(list(col.default_value)[:3]) <= 0.0):
+                continue
+            sock = n.inputs.get("Emission Strength")
+        elif n.type == "EMISSION":
+            sock = n.inputs.get("Strength")
+        else:
+            continue
+        if sock is None:
+            continue
+        if sock.is_linked:
+            linked += 1
+        else:
+            consts.append((n, sock))
+    return consts, linked
+
+
+def _emission_plan(names):
+    """The baked material's Emission Strength, from the materials of `names` (the bake's sources, or the object itself).
+
+    MEASURED 2026-11-29 (4.4.0, a self-bake): a Cycles EMIT bake writes emission color x strength - a source of color
+    (0.5, 0.25, 0.125) at strength 0.5 baked to (0.25, 0.125, 0.0625) - and an 8-bit PNG clips it at 1. So with every
+    source strength at most 1 the map already holds the strength and 1.0 gives it back. Over 1, every emitting source's
+    strength is divided by the largest one, K, for the EMIT bake alone (restored after), so the map holds color x
+    strength / K under the clip, and the material gets K."""
+    mats = []
+    for n in names:
+        ob = bpy.data.objects.get(n)
+        for sl in (getattr(ob, "material_slots", None) or ()):
+            if sl.material is not None and sl.material.name not in mats:
+                mats.append(sl.material.name)
+    strengths, linked, emitting = {}, [], []
+    for m in mats:
+        consts, n_linked = _emission_inputs(bpy.data.materials.get(m))
+        if consts or n_linked:
+            emitting.append(m)
+        if consts:
+            strengths[m] = [round(float(s.default_value), 6) for _n, s in consts]
+        if n_linked:
+            linked.append(m)
+    top = max((v for vs in strengths.values() for v in vs), default=0.0)
+    if top > 1.0:
+        return {"strength": top, "factor": 1.0 / top, "materials": emitting, "sourceStrengths": strengths or None,
+                "linked": linked,
+                "from": ("the largest source strength, %g: the EMIT bake ran with every emitting source's strength "
+                         "divided by it, so the map holds emission color x strength / %g under an 8-bit file's clip"
+                         % (top, top))}
+    return {"strength": 1.0, "factor": None, "materials": emitting, "sourceStrengths": strengths or None,
+            "linked": linked,
+            "from": ("1.0: an EMIT bake writes emission color x strength, and every source strength is at most 1, so "
+                     "the map already holds it" if strengths else
+                     "1.0: no source strength is a constant (none emits, or a link drives it), and the map holds "
+                     "what the bake measured")}
+
+
+def _scale_emission(materials, factor):
+    """Multiply the emission strength of every emitting part of these materials by factor -> what _restore_emission
+    puts back. Used for an EMIT bake that feeds a baked material (_emission_plan)."""
+    held = []
+    for m in materials:
+        mat = bpy.data.materials.get(m)
+        for node, sock in _emission_inputs(mat)[0]:
+            held.append((m, node.name, sock.identifier, float(sock.default_value)))
+            sock.default_value = float(sock.default_value) * factor
+    return held
+
+
+def _restore_emission(held):
+    """Put back what _scale_emission changed, looked up by name (the bake adds nodes to these trees in between)."""
+    for m, node_name, ident, value in held or ():
+        mat = bpy.data.materials.get(m)
+        node = mat.node_tree.nodes.get(node_name) if mat is not None and mat.node_tree is not None else None
+        sock = next((s for s in node.inputs if s.identifier == ident), None) if node is not None else None
+        if sock is not None:
+            sock.default_value = value
+
+
 def _baked_plan(params, obj, types, tail):
     name = take(params, "bakedMaterial", default=None, kind=str)
     assign = take_bool(params, "assignBaked", default=False)
@@ -1250,11 +1381,19 @@ def _wire_baked_material(plan, files, orm_file=None):
             r = op_set_material_texture(call)
             wired[which] = {"map": t, "file": fp, "image": r.get("image"), "colorSpace": r.get("colorSpace")}
         orm_row = _wire_orm(mat, orm_file, plan) if orm_file else None
+        emission_row = None
+        if "emissive" in wired and plan.get("emission"):
+            from .ops_material import _principled_of               # noqa: PLC0415
+            em = plan["emission"]
+            sock = _principled_of(mat).inputs["Emission Strength"]
+            sock.default_value = em["strength"]
+            emission_row = {"strength": round(float(sock.default_value), 6), "from": em["from"],
+                            "sourceStrengths": em["sourceStrengths"], "linkedStrengths": em["linked"] or None}
     except (MifOpError, RuntimeError):
         bpy.data.materials.remove(mat)
         raise
     out = {"name": mat.name, "wired": wired, "notWired": skipped or None, "assigned": None, "uvMap": plan.get("uvMap"),
-           "orm": orm_row}
+           "orm": orm_row, "emission": emission_row}
     if plan["assign"]:
         obj = bpy.data.objects.get(plan["object"])
         if obj is None:

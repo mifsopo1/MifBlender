@@ -1,3 +1,4 @@
+# Copyright 2026 Mifsopo. All Rights Reserved.
 """Every tool of Epic's UEFN MCP, with MifBridge's guarantees: the catalog reader, the strict validator, whole vectors,
 the corrected access mode, and the generic read-back. Pure Python - the listener loads it by path inside UEFN, and the
 MCP server and the offline tests import it on the host.
@@ -141,6 +142,7 @@ def load(path=None):
                     row["deny"] = row.get("deny") or deny_reason(full)
                     row["destructive"] = destructive_reason(full, row)
                     row["sensitive"] = SENSITIVE_TOOLS.get(full)
+            lay_state_reads(tools)
         _CACHE[path] = cat
     return _CACHE[path]
 
@@ -322,7 +324,251 @@ def verify_route(row):
         return "result"
     if path_args(row.get("inputSchema")):
         return "asset"
+    if row.get("stateRead"):
+        return "state"
     return "none"
+
+
+# ---------------------------------------------------------------- the state route (2026-11-26)
+# The writes the four routes above cannot check - editor UI, profiler, sequencer view and playback, Niagara stack
+# edits - each paired with a read in its own family that shows the effect: called before and after the write, the
+# answer compared. "args" is the read's arguments: a "$name" leaf takes the write's argument at that dotted path
+# (".0" is a list's first item); anything else is sent as written. "expect" names the write argument whose value the
+# read's answer must then equal; without it, the answer must change. A pair holds only while the catalog's schemas
+# agree with it (state_read): the read is a read, every argument it requires is given, and each "$" leaf has the same
+# shape on both sides - so a UEFN update that renames a parameter drops the pair back to "none" instead of sending a
+# guessed key. Every write the routes leave unchecked is either paired here or named in NO_STATE_READ with why.
+_SEQ = "animation_toolset.toolsets.sequencer.SequencerTools."
+_OUT = "animation_toolset.toolsets.outliner.SequencerOutlinerTools."
+_KEY = "animation_toolset.toolsets.keyframing.SequencerKeyframingTools."
+_CR = "animation_toolset.toolsets.controlrig_sequencer.SequencerControlRigTools."
+_NIA = "NiagaraToolsets.NiagaraToolset_System."
+_APP = "EditorToolset.EditorAppToolset."
+_PROF = "SpatialProfilerToolset.ProfilerToolset."
+_UMGD = "UMGToolSet.UMGDebugToolSet."
+_TIME = "InsightsToolset.TimingProfilerToolset."
+STATE_READS = {
+    _APP + "CreateCollection": {"read": _APP + "ListCollections", "args": {}},
+    _APP + "DestroyCollection": {"read": _APP + "ListCollections", "args": {}},
+    _APP + "SetEditorMode": {"read": _APP + "GetActiveEditorModes", "args": {}},
+    "EditorToolset.LevelToolset.UnloadActors": {"read": "EditorToolset.LevelToolset.FindActors", "args": {}},
+    "PCGToolset.PCGToolset.DrawSpline": {"read": "EditorToolset.LevelToolset.FindActors",
+                                         "args": {"filter": {"name": "$actorLabel"}}},
+    _TIME + "StartCapture": {"read": _TIME + "GetCaptureStatus", "args": {"instanceId": "$instanceId"}},
+    _TIME + "StopCapture": {"read": _TIME + "GetCaptureStatus", "args": {"instanceId": "$instanceId"}},
+    _PROF + "StartSampling": {"read": _PROF + "GetSamplingStatus", "args": {}},
+    _PROF + "StopSampling": {"read": _PROF + "GetSamplingStatus", "args": {}},
+    _PROF + "ClearSamples": {"read": _PROF + "GetSamplingStatus", "args": {}},
+    _PROF + "ReleaseSource": {"read": _PROF + "ListSources", "args": {}},
+    _PROF + "SetEnabledMetrics": {"read": _PROF + "ListMetrics", "args": {"source": "$source"}},
+    _UMGD + "StartWidgetLifetimeLogging": {"read": _UMGD + "GetWidgetLifetimeLogStatus", "args": {}},
+    _UMGD + "StopWidgetLifetimeLogging": {"read": _UMGD + "GetWidgetLifetimeLogStatus", "args": {}},
+    _UMGD + "ClearWidgetLifetimeLog": {"read": _UMGD + "GetWidgetLifetimeLogStatus", "args": {}},
+    "ValkyrieFortniteToolset.SessionToolset.StartGame": {"read": "ValkyrieFortniteToolset.SessionToolset.GetGameState",
+                                                         "args": {}},
+    "ValkyrieFortniteToolset.SessionToolset.StopGame": {"read": "ValkyrieFortniteToolset.SessionToolset.GetGameState",
+                                                        "args": {}},
+    _NIA + "SetEmitterData": {"read": _NIA + "GetEmitterData", "args": {"emitterRef": "$emitter"}},
+    _NIA + "SetRendererData": {"read": _NIA + "GetRendererData", "args": {"rendererRef": "$renderer"}},
+    _NIA + "SetModuleEnabled": {"read": _NIA + "GetModuleTopology", "args": {"moduleRef": "$moduleRef"}},
+    _NIA + "RemoveSetParameterEntry": {"read": _NIA + "GetModuleInputValues", "args": {"moduleRef": "$moduleRef"}},
+    _NIA + "RemoveEmitter": {"read": _NIA + "GetSystemSummary", "args": {"system": "$emitterToRemove.system"}},
+    _NIA + "RemoveModule": {"read": _NIA + "GetSystemSummary", "args": {"system": "$moduleToRemove.system"}},
+    _NIA + "RemoveRenderer": {"read": _NIA + "GetSystemSummary", "args": {"system": "$rendererToRemove.system"}},
+    _SEQ + "close_sequence": {"read": _SEQ + "get_current_sequence", "args": {}},
+    _SEQ + "focus_parent_sequence": {"read": _SEQ + "get_focused_sequence", "args": {}},
+    _SEQ + "empty_selection": {"read": _SEQ + "get_selected_bindings", "args": {}},
+    _SEQ + "select_bindings": {"read": _SEQ + "get_selected_bindings", "args": {}},
+    _SEQ + "play": {"read": _SEQ + "is_playing", "args": {}},
+    _SEQ + "pause": {"read": _SEQ + "is_playing", "args": {}},
+    _SEQ + "play_to": {"read": _SEQ + "get_playhead_frame", "args": {}},
+    _SEQ + "set_playhead_frame": {"read": _SEQ + "get_playhead_frame", "args": {}, "expect": "frame"},
+    _SEQ + "set_loop_mode": {"read": _SEQ + "get_loop_mode", "args": {}, "expect": "loop"},
+    _SEQ + "set_playback_speed": {"read": _SEQ + "get_playback_speed", "args": {}, "expect": "speed"},
+    _SEQ + "set_selection_range": {"read": _SEQ + "get_selection_range", "args": {}},
+    _SEQ + "set_sequence_locked": {"read": _SEQ + "is_sequence_locked", "args": {}, "expect": "lock"},
+    _SEQ + "set_camera_lock": {"read": _SEQ + "is_camera_cut_locked", "args": {}, "expect": "lock"},
+    _SEQ + "set_track_filter_active": {"read": _SEQ + "is_track_filter_active", "args": {"name": "$name"},
+                                       "expect": "active"},
+    _SEQ + "set_binding_name": {"read": _SEQ + "get_binding_name", "args": {"binding": "$binding"}, "expect": "name"},
+    _SEQ + "tag_binding": {"read": _SEQ + "get_binding_tags", "args": {"binding": "$binding"}},
+    _SEQ + "untag_binding": {"read": _SEQ + "get_binding_tags", "args": {"binding": "$binding"}},
+    _SEQ + "remove_binding": {"read": _SEQ + "get_bindings", "args": {"sequence": "$binding.sequence"}},
+    _SEQ + "remove_all_bindings": {"read": _SEQ + "get_bindings", "args": {"sequence": "$binding.sequence"}},
+    _SEQ + "remove_invalid_bindings": {"read": _SEQ + "get_bindings", "args": {"sequence": "$binding.sequence"}},
+    _SEQ + "bake_transform": {"read": _SEQ + "get_tracks_on_binding", "args": {"binding": "$bindings.0"}},
+    _SEQ + "rebind_component": {"read": _SEQ + "get_bound_objects", "args": {"binding": "$component_bindings.0"}},
+    _OUT + "set_node_deactivated": {"read": _OUT + "get_deactivated_nodes", "args": {}},
+    _OUT + "set_node_locked": {"read": _OUT + "get_locked_nodes", "args": {}},
+    _OUT + "set_node_muted": {"read": _OUT + "get_muted_nodes", "args": {}},
+    _OUT + "set_node_pinned": {"read": _OUT + "get_pinned_nodes", "args": {}},
+    _OUT + "set_node_solo": {"read": _OUT + "get_soloed_nodes", "args": {}},
+    _OUT + "set_outliner_selection": {"read": _OUT + "get_outliner_selection", "args": {}},
+    _OUT + "set_node_expanded": {"read": _OUT + "is_node_expanded", "args": {"node": "$nodes.0"},
+                                 "expect": "expanded"},
+    _KEY + "open_curve_editor": {"read": _KEY + "is_curve_editor_open", "args": {}},
+    _KEY + "close_curve_editor": {"read": _KEY + "is_curve_editor_open", "args": {}},
+    _KEY + "curve_editor_select_keys": {"read": _KEY + "get_curve_editor_selected_keys",
+                                        "args": {"channel": "$channel"}},
+    _KEY + "select_channels": {"read": _KEY + "get_selected_channels", "args": {}},
+    _KEY + "show_curve": {"read": _KEY + "is_curve_shown", "args": {"channel": "$channel"}, "expect": "show"},
+    _CR + "add_layer_from_selection": {"read": _CR + "get_anim_layers", "args": {}},
+    _CR + "delete_anim_layer": {"read": _CR + "get_anim_layers", "args": {}},
+    _CR + "duplicate_anim_layer": {"read": _CR + "get_anim_layers", "args": {}},
+    _CR + "merge_anim_layers": {"read": _CR + "get_anim_layers", "args": {}},
+    _CR + "reorder_anim_layers": {"read": _CR + "get_anim_layers", "args": {}},
+    _CR + "set_anim_mode_settings": {"read": _CR + "get_anim_mode_settings", "args": {}},
+}
+NO_STATE_READ = {
+    _APP + "SetViewportViewMode": "no tool reads the viewport's view mode back",
+    _APP + "ShowNotification": "a toast on the person's screen; nothing keeps it to read",
+    "MetaSoundToolset.MetaSoundAuthoringToolset.CommitBuilderToAsset":
+        "the builder is named, not its asset; FindMetaSoundAssets searches assets by name, which the call does not give",
+    "MetaSoundToolset.MetaSoundAuthoringToolset.DetachBuilderFromAsset":
+        "no tool reads a builder's state or which asset it is attached to",
+    "MetaSoundToolset.MetaSoundAuthoringToolset.SetDefaults": "no tool reads a builder's default values",
+    "InsightsToolset.MemorySnapshotToolset.TakeSnapshot":
+        "no tool lists the snapshots taken; CanSnapshot answers whether one could be",
+    "SemanticSearchToolset.RenderToolset.RenderLevelPOVs": "its answer is the render itself; nothing in the editor changes",
+    _PROF + "OpenProfiler": "opens a window; no tool reads which windows are open",
+    _PROF + "RevealMetric": "draws a metric in the viewport; no tool reads what is drawn",
+    _UMGD + "ShowWidgetLifetimeLogWindow": "opens a window; no tool reads which windows are open",
+    "ValkyrieFortniteToolset.SessionToolset.PushChanges":
+        "the push leaves no state a read shows after it ends; uefn_session reads the session's own timeline",
+    "VerseToolset.VerseToolset.BuildAll": "its answer is the build's diagnostics, which uefn_verse_build reads",
+    _SEQ + "copy_bindings": "copies to the clipboard; no tool reads it",
+    _SEQ + "fix_actor_references": "re-resolves references; no read tells a fixed reference from one already right",
+    _SEQ + "force_evaluate": "re-evaluates the sequence; nothing readable changes by contract",
+    _SEQ + "refresh_sequence": "redraws the sequencer; nothing readable changes by contract",
+    _SEQ + "restore_pre_animated_state": "restores the level's actors; the call names none to read",
+    _OUT + "expand_all_outliner_nodes": "no tool reads every node's expansion at once; is_node_expanded takes one node",
+    _KEY + "curve_editor_empty_selection":
+        "get_curve_editor_selected_keys needs a channel, and the call names none",
+    _CR + "clear_selection": "get_selected_controls needs a sequence and a rig path, and the call names neither",
+    _CR + "select_mirrored_controls": "get_selected_controls needs a sequence and a rig path, and the call names neither",
+    _CR + "mirror_selected_controls": "the controls it changes are the selection, which the call does not name",
+    _CR + "zero_transforms": "the controls it changes are the selection, which the call does not name",
+    _CR + "frame_selection": "moves the view onto the selection; no tool reads the sequencer view",
+    "animation_toolset.toolsets.custom_bindings.SequencerCustomBindingTools.save_default_spawnable_state":
+        "no tool reads a spawnable's saved default state",
+}
+
+
+def _strip(schema):
+    """A schema's shape: type, properties and items, recursively - descriptions, defaults and titles dropped."""
+    if not isinstance(schema, dict):
+        return schema
+    out = {"type": schema.get("type")}
+    if isinstance(schema.get("properties"), dict):
+        out["properties"] = {k: _strip(v) for k, v in schema["properties"].items()}
+    if isinstance(schema.get("items"), dict):
+        out["items"] = _strip(schema["items"])
+    return out
+
+
+def _schema_at(schema, path):
+    """The sub-schema at a dotted path ("a.b", "list.0" for a list's items); None when the path does not exist."""
+    node = schema
+    for part in path.split("."):
+        if not isinstance(node, dict):
+            return None
+        if part.isdigit():
+            node = node.get("items") if node.get("type") == "array" else None
+        else:
+            node = (node.get("properties") or {}).get(part)
+    return node
+
+
+def _leaves(spec, prefix=""):
+    """(read path, write path) for every "$" leaf of a state read's argument spec."""
+    if isinstance(spec, str) and spec.startswith("$"):
+        return [(prefix, spec[1:])]
+    if isinstance(spec, dict):
+        return [x for k, v in spec.items() for x in _leaves(v, "%s.%s" % (prefix, k) if prefix else k)]
+    return []
+
+
+def state_read(full, tools):
+    """The STATE_READS pair for a write, checked against the catalog's schemas; None when it does not hold."""
+    spec = STATE_READS.get(full)
+    row, read = tools.get(full), tools.get((spec or {}).get("read"))
+    if not spec or not isinstance(row, dict) or not isinstance(read, dict) or read.get("mode") != "read":
+        return None
+    w_in, r_in = row.get("inputSchema") or {}, read.get("inputSchema") or {}
+    if not set(r_in.get("required") or []) <= set(spec["args"]):
+        return None
+    for r_path, w_path in _leaves(spec["args"]):
+        w, r = _schema_at(w_in, w_path), _schema_at(r_in, r_path)
+        if w is None or r is None or _strip(w) != _strip(r):
+            return None
+    exp = spec.get("expect")
+    if exp is not None:
+        rv = ((read.get("outputSchema") or {}).get("properties") or {}).get("returnValue") or {}
+        w = _schema_at(w_in, exp)
+        if w is None or rv.get("type") != w.get("type") or rv.get("type") not in ("boolean", "integer", "number",
+                                                                                 "string"):
+            return None
+    return {"read": spec["read"], "args": spec["args"], "expect": exp}
+
+
+def _arg_at(args, path):
+    node = args
+    for part in path.split("."):
+        if isinstance(node, list) and part.isdigit():
+            node = node[int(part)] if int(part) < len(node) else None
+        elif isinstance(node, dict):
+            node = node.get(part)
+        else:
+            return None
+        if node is None:
+            return None
+    return node
+
+
+def state_read_args(spec, args):
+    """The read's arguments for one write call, or (None, the write argument it lacks)."""
+    def fill(node):
+        if isinstance(node, str) and node.startswith("$"):
+            v = _arg_at(args, node[1:])
+            if v is None:
+                raise KeyError(node[1:])
+            return v
+        if isinstance(node, dict):
+            return {k: fill(v) for k, v in node.items()}
+        return node
+    try:
+        return fill(spec["args"]), None
+    except KeyError as e:
+        return None, e.args[0]
+
+
+def judge_state(spec, args, before, after, read_error=None):
+    """The state route's verdict, the same on both transports: (verified, mismatch, verification)."""
+    if read_error:
+        return False, [], "unverified: %s could not be read after the write (%s)" % (spec["read"], read_error)
+    exp = spec.get("expect")
+    if exp is not None:
+        want = _arg_at(args, exp)
+        if same(want, after):
+            return True, [], "read back through %s: it answers the %s sent" % (spec["read"], exp)
+        return False, ["%s want %r got %r (%s)" % (exp, want, after, spec["read"])], \
+            "read back through %s: it does not answer the %s sent" % (spec["read"], exp)
+    changed = json.dumps(before, sort_keys=True, default=str) != json.dumps(after, sort_keys=True, default=str)
+    return changed, [], "%s read before and after: %s" % (
+        spec["read"], "it changed" if changed else "NO change seen - unverified")
+
+
+def lay_state_reads(tools):
+    """Set stateRead and the state route on every write the other routes leave unchecked (gen_catalog and load)."""
+    for full, row in tools.items():
+        if not isinstance(row, dict) or row.get("mode") != "write":
+            continue
+        row.pop("stateRead", None)
+        if verify_route(row) == "none":
+            sr = state_read(full, tools)
+            if sr:
+                row["stateRead"] = sr
+        row["verify"] = verify_route(row)
 
 
 PATH_ARG = re.compile(r"(?i)(^|[a-z])(path|paths|folder|folderpath|assetpath|destinationpath|sourcepath)$")

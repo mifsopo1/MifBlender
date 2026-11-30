@@ -1,3 +1,4 @@
+# Copyright 2026 Mifsopo. All Rights Reserved.
 """Roblox's binary place format (.rbxl): just enough to put ServerStorage.MifBridgePort into a COPY of a binary place, so
 a lane Studio can open a person's binary save on its own port. The person's file is only read.
 

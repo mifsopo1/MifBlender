@@ -1,3 +1,4 @@
+# Copyright 2026 Mifsopo. All Rights Reserved.
 """Does a Luau source compile? Asked before a script write (spec: "Extend rbx_script_write: refuse source that does not
 compile, naming the line"; found on a game where a real line break inside a string literal killed a whole client in play,
 reported only in the play log as "Malformed string").

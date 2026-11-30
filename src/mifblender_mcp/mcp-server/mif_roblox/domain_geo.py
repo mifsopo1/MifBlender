@@ -1,3 +1,4 @@
+# Copyright 2026 Mifsopo. All Rights Reserved.
 """Instances and parts: pivots, model scale, CSG, welds, layout, spatial queries, bounds,
 a place audit and fragments. Composites on the MCP side over the generic plugin ops (call, get_props, set_props,
 reparent, destroy, batch, query), every write read back.
@@ -557,6 +558,47 @@ def rbx_release_handle(handle: str) -> dict:
     return out
 
 
+def plan_moves(cat, paths, classes):
+    """What run_moves needs, read before any undo group opens: which targets are parts (moved by one BulkMoveTo), each
+    part's PivotOffset, and the Locked ones. ({parts, others, offsets, locked}, None) or (None, the failure)."""
+    part_idx = [i for i, p in enumerate(paths) if _is_a(cat, classes[tuple(p)], "BasePart")]
+    other_idx = [i for i in range(len(paths)) if i not in set(part_idx)]
+    extra, r2 = _many([{"target": paths[i]} for i in part_idx], props=["PivotOffset", "Locked"]) if part_idx else ([], None)
+    if extra is None:
+        return None, r2
+    offsets, locked = {}, []
+    for i, row in zip(part_idx, extra):
+        po = _cf((row.get("values") or {}).get("PivotOffset"))
+        if po is None:
+            return None, _no("PivotOffset of %s did not read: %s" % (V.join_path(paths[i]), row.get("error")))
+        offsets[i] = po
+        if (row.get("values") or {}).get("Locked") is True:
+            locked.append(V.join_path(paths[i]))
+    return {"parts": part_idx, "others": other_idx, "offsets": offsets, "locked": locked}, None
+
+
+def run_moves(paths, classes, want, plan, event_mode="FireCFrameChanged"):
+    """Move every target to its wanted pivot inside the undo group the caller holds open: parts by one
+    `WorldRoot:BulkMoveTo`, the rest by PivotTo; in scratch mode, where BulkMoveTo on Workspace is refused, parts by
+    PivotTo too. (moveRoute, None) or (None, the failure); on a failure the caller cancels its group."""
+    part_idx, other_idx, offsets = plan["parts"], list(plan["others"]), plan["offsets"]
+    move_route = "BulkMoveTo" if part_idx else "PivotTo"
+    if part_idx:
+        cfs = [_wcf(cf_mul(want[i], cf_inv(offsets[i]))) for i in part_idx]
+        r = _wcall(["Workspace"], "Workspace", "BulkMoveTo",
+                   [{"$t": "Instances", "v": [_inst(paths[i]) for i in part_idx]}, {"$t": "Array", "v": cfs},
+                    {"$t": "EnumItem", "enum": "BulkMoveMode", "v": event_mode}], read_only=False)
+        if not r.get("ok") and r.get("refusedRule") == "scratch-path":
+            move_route, other_idx = "PivotTo", sorted(other_idx + part_idx)
+        elif not r.get("ok"):
+            return None, dict(r, ok=False, step="BulkMoveTo", cancelled=True)
+    for i in other_idx:
+        r = _wcall(paths[i], classes[tuple(paths[i])], "PivotTo", [_wcf(want[i])], read_only=False)
+        if not r.get("ok"):
+            return None, dict(r, ok=False, step="PivotTo", target=V.join_path(paths[i]), cancelled=True)
+    return move_route, None
+
+
 # ---------------------------------------------------------------- rbx_pivot
 @_tool
 def rbx_pivot(targets: list, pivots: list = None, translate: list = None, rotate: list = None, about: str = "each",
@@ -614,38 +656,17 @@ def rbx_pivot(targets: list, pivots: list = None, translate: list = None, rotate
                 off = _mv(d, [b["position"][i] - c[i] for i in range(3)])
                 pos = [c[i] + off[i] + t[i] for i in range(3)]
             want.append({"position": pos, "rotation": _mm(d, b["rotation"])})
-    part_idx = [i for i, p in enumerate(paths) if _is_a(cat, classes[tuple(p)], "BasePart")]
-    other_idx = [i for i in range(len(paths)) if i not in set(part_idx)]
-    extra, _r2 = _many([{"target": paths[i]} for i in part_idx], props=["PivotOffset", "Locked"]) if part_idx else ([], None)
-    if extra is None:
-        return _r2
-    offsets, locked = {}, []
-    for i, row in zip(part_idx, extra):
-        po = _cf((row.get("values") or {}).get("PivotOffset"))
-        if po is None:
-            return _no("PivotOffset of %s did not read: %s" % (V.join_path(paths[i]), row.get("error")))
-        offsets[i] = po
-        if (row.get("values") or {}).get("Locked") is True:
-            locked.append(V.join_path(paths[i]))
-    move_route = "BulkMoveTo" if part_idx else "PivotTo"
+    plan, err = plan_moves(cat, paths, classes)
+    if err:
+        return err
+    part_idx, locked = plan["parts"], plan["locked"]
     with _Group("MifBridge pivot") as g:
         if not g.open:
             return dict(g.began, ok=False, error="no undo group could be opened: %s" % g.began.get("error"))
-        if part_idx:
-            cfs = [_wcf(cf_mul(want[i], cf_inv(offsets[i]))) for i in part_idx]
-            r = _wcall(["Workspace"], "Workspace", "BulkMoveTo",
-                       [{"$t": "Instances", "v": [_inst(paths[i]) for i in part_idx]}, {"$t": "Array", "v": cfs},
-                        {"$t": "EnumItem", "enum": "BulkMoveMode", "v": event_mode}], read_only=False)
-            if not r.get("ok") and r.get("refusedRule") == "scratch-path":
-                move_route, other_idx = "PivotTo", sorted(other_idx + part_idx)
-            elif not r.get("ok"):
-                g.end(False)
-                return dict(r, ok=False, step="BulkMoveTo", cancelled=True)
-        for i in other_idx:
-            r = _wcall(paths[i], classes[tuple(paths[i])], "PivotTo", [_wcf(want[i])], read_only=False)
-            if not r.get("ok"):
-                g.end(False)
-                return dict(r, ok=False, step="PivotTo", target=V.join_path(paths[i]), cancelled=True)
+        move_route, bad = run_moves(paths, classes, want, plan, event_mode)
+        if bad:
+            g.end(False)
+            return bad
         g.end(True)
     after, route2, err = _pivots(paths)
     if err:

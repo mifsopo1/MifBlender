@@ -1,3 +1,4 @@
+# Copyright 2026 Mifsopo. All Rights Reserved.
 """An offline fit check for rigid accessories and held tools on a stand-in R15 body. Pure Python.
 
 THE STAND-IN IS MEASURED, NOT DRAWN BY EYE. Every part size, part position and attachment below was read from Studio

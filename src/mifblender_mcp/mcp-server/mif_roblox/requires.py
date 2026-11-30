@@ -1,3 +1,4 @@
+# Copyright 2026 Mifsopo. All Rights Reserved.
 """The ModuleScript dependency graph, read from script sources on the MCP side.
 
 A require resolves when its argument is a static path: `script`, `.Parent`, `.Name`, `["Name"]`, `:WaitForChild("Name")`,

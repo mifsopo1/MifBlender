@@ -1,3 +1,4 @@
+# Copyright 2026 Mifsopo. All Rights Reserved.
 """A static check of a game's analytics events: are they bounded, logged once, and logged after the change they report?
 
 Roblox's AnalyticsService takes an onboarding funnel, named funnels, economy (source and sink) events and custom events

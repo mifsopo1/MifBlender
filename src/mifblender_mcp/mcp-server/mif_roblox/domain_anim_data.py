@@ -1,3 +1,4 @@
+# Copyright 2026 Mifsopo. All Rights Reserved.
 """Roblox lane 5: animation and rigs (batch 10), audio (11), data and gameplay services (13), editor, packages and
 collaboration (14). the internal notes sections 5.7, 5.8, 5.11, 5.13, 5.15-5.17 are the plan; the internal notes's lane 5 section is what
 was built.

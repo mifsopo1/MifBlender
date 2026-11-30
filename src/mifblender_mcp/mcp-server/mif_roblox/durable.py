@@ -1,3 +1,4 @@
+# Copyright 2026 Mifsopo. All Rights Reserved.
 """Durable writes for the files MifBridge keeps between runs (records, locks' queues, manifests).
 
 Found 2026-11-22: a power loss at 17:25 left the machine's coverage record AND its last-good copy empty at once. Both were

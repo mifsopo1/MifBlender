@@ -5459,7 +5459,120 @@ def _lg_rims(raw, tail):
     return out
 
 
-def _lg_limb_width(bm, arm, pb, at, c, n, ux, angles, e, o, ring, body_pts, max_ratio, clip, k, tail, isect):
+def _lg_chain(section, c, ux, uy):
+    """The section's segments chained into closed loops in the plane's 2D coordinates (about c): [[(x, y)], ...]. Two
+    faces that share a cut edge cut it at the same point to float precision, so ends are joined on a 1e-6 m grid."""
+    def key(p):
+        return (round(p[0] * 1e6), round(p[1] * 1e6))
+    nbr, pt = {}, {}
+    for a, b in section:
+        pa = ((a - c).dot(ux), (a - c).dot(uy))
+        pb_ = ((b - c).dot(ux), (b - c).dot(uy))
+        ka, kb = key(pa), key(pb_)
+        if ka == kb:
+            continue
+        pt[ka], pt[kb] = pa, pb_
+        nbr.setdefault(ka, []).append(kb)
+        nbr.setdefault(kb, []).append(ka)
+    loops, seen = [], set()
+    for start in nbr:
+        if start in seen or len(nbr[start]) != 2:
+            continue
+        loop, prev, cur = [start], None, start
+        seen.add(start)
+        while True:
+            nxt = [q for q in nbr[cur] if q != prev]
+            if not nxt or len(nbr[cur]) != 2:
+                loop = None
+                break
+            prev, cur = cur, nxt[0]
+            if cur == start:
+                break
+            if cur in seen:
+                loop = None
+                break
+            seen.add(cur)
+            loop.append(cur)
+        if loop and len(loop) >= 3:
+            loops.append([pt[q] for q in loop])
+    return loops
+
+
+def _pip(x, y, poly):
+    """Point in polygon by ray parity."""
+    inside = False
+    for i in range(len(poly)):
+        (ax, ay), (bx, by) = poly[i - 1], poly[i]
+        if (ay > y) != (by > y) and x < ax + (y - ay) * (bx - ax) / (by - ay):
+            inside = not inside
+    return inside
+
+
+def _lg_pinch(section, c, ux, uy, ref_mean):
+    """LOOP: the part of the section loop holding the bone, cut off the rest at its pinch. The loop round c is resampled
+    to 128 points by arc length; every chord between two of them that lies inside the loop, passes no closer to c than
+    0.8 x the limb's radius and is under 2.5 x it long cuts the loop in two; of the sides that hold c and stay within 1.6 x
+    the limb's radius of it on average, the smallest in area wins - the crease where a limb meets the body. Returns (world segments of that loop, report) or (None, why)."""
+    loops = [lp for lp in _lg_chain(section, c, ux, uy) if _pip(0.0, 0.0, lp)]
+    if not loops:
+        return None, "no closed loop of the section holds the bone"
+    loop = min(loops, key=lambda lp: abs(sum(lp[i - 1][0] * lp[i][1] - lp[i][0] * lp[i - 1][1]
+                                               for i in range(len(lp)))))
+    arc = [0.0]
+    for i in range(1, len(loop) + 1):
+        a, b = loop[i - 1], loop[i % len(loop)]
+        arc.append(arc[-1] + math.hypot(b[0] - a[0], b[1] - a[1]))
+    total = arc[-1]
+    m = 128
+    res, j = [], 0
+    for q in range(m):
+        s_ = total * q / m
+        while arc[j + 1] < s_:
+            j += 1
+        a, b = loop[j], loop[(j + 1) % len(loop)]
+        t = (s_ - arc[j]) / max(arc[j + 1] - arc[j], 1e-15)
+        res.append((a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t))
+
+    def area(poly):
+        return abs(sum(poly[i - 1][0] * poly[i][1] - poly[i][0] * poly[i - 1][1] for i in range(len(poly)))) / 2.0
+
+    def seg_dist0(a, b):
+        ex, ey = b[0] - a[0], b[1] - a[1]
+        t = max(0.0, min(1.0, -(a[0] * ex + a[1] * ey) / max(ex * ex + ey * ey, 1e-30)))
+        return math.hypot(a[0] + ex * t, a[1] + ey * t)
+    best = None
+    for i in range(m):
+        for j2 in range(i + 4, m - 3 if i == 0 else m):
+            if j2 - i > m - 4:
+                continue
+            a, b = res[i], res[j2]
+            ln = math.hypot(b[0] - a[0], b[1] - a[1])
+            if ln > 2.5 * ref_mean or seg_dist0(a, b) < 0.8 * ref_mean:
+                continue
+            if not all(_pip(a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, res) for f in (0.25, 0.5, 0.75)):
+                continue
+            side = res[i:j2 + 1]
+            if not _pip(0.0, 0.0, side):
+                side = res[j2:] + res[:i + 1]
+                if not _pip(0.0, 0.0, side):
+                    continue
+            if sum(math.hypot(x, y) for x, y in side) / len(side) > 1.6 * ref_mean:
+                continue                                 # what is left is still the body beside the limb, not the limb
+            ar = area(side)
+            if best is None or ar < best[0]:
+                best = (ar, side, ln)
+    if best is None:
+        return None, ("the section loop round the bone has no pinch under 2.5 x the limb's radius that leaves a loop "
+                      "within 1.6 x it - the bone's point lies inside the body there")
+    side = best[1]
+    whole = area(res)
+    pts = [c + ux * x + uy * y for x, y in side]
+    segs = [(pts[i - 1], pts[i]) for i in range(len(pts))]
+    return segs, {"chordM": round(best[2], 6), "loopAreaM2": round(whole, 6), "keptAreaM2": round(best[0], 6)}
+
+
+def _lg_limb_width(bm, arm, pb, at, c, n, ux, angles, e, o, ring, body_pts, max_ratio, clip, k, tail, isect,
+                   section=None):
     """A ring far wider than its own limb is a section through the body beside it - the torso at a shoulder, the hip at
     a thigh's head. The limb's width is its section at 0.5 and 0.75 along the same bone (the narrower); past
     maxWidthRatio x it the ring is refused, or with limbClip each ray is held to limbClip x the limb's own ray."""
@@ -5478,6 +5591,23 @@ def _lg_limb_width(bm, arm, pb, at, c, n, ux, angles, e, o, ring, body_pts, max_
     ratio = mean / ref_mean if ref_mean > 1e-9 else 1.0
     row = {"limbRadius": round(ref_mean, 6), "ringRadius": round(mean, 6), "ratio": round(ratio, 4),
            "measuredAt": ref_at, "raysClipped": 0}
+    if clip == "LOOP":
+        row["limbClip"] = "LOOP"
+        if ratio <= 1.2 or section is None:
+            row["loop"] = {"cut": False, "why": "the ring is within 1.2 x its limb; the section is kept whole"}
+            return ring, body_pts, row
+        segs, rep = _lg_pinch(section, c, ux, n.cross(ux), ref_mean)
+        if segs is None:
+            raise MifOpError("ring %d (bone '%s' at %g) is %.2f x as wide as the limb, and limbClip LOOP found no loop "
+                             "to cut it to: %s. Pass a number for limbClip (e.g. 1.3) to hold each ray to the limb's "
+                             "own, or move the ring along the bone. %s" % (k, pb.name, at, ratio, rep, tail))
+        new_ring, new_body, missed = _lg_cast(segs, c, n, ux, angles, e, o, isect)
+        if missed:
+            raise MifOpError("ring %d (bone '%s' at %g): %d ray(s) missed the loop limbClip LOOP cut. %s"
+                             % (k, pb.name, at, missed, tail))
+        lens2 = [(p - c).length for p in new_body]
+        row["loop"] = dict(rep, cut=True, ringRadiusAfter=round(sum(lens2) / len(lens2), 6))
+        return new_ring, new_body, row
     if clip is not None:
         dirs = [(p - c).normalized() for p in body_pts]
         new_ring, new_body, clipped = [], [], 0
@@ -5626,7 +5756,13 @@ def op_loft_garment(params):
     cuts the body beside the limb. Each bone ring is now measured against its own limb (the narrower section at 0.5 and
     0.75 along the same bone): past maxWidthRatio (default 2; 0 turns it off) x the limb it is refused, and limbClip
     (1 or more) instead holds each ray to that many times the limb's own ray at that angle; the ring's reply row gives
-    limbWidth {limbRadius, ringRadius, ratio, raysClipped}. rings[k].rim {roll, flare, thickness} on the first or last
+    limbWidth {limbRadius, ringRadius, ratio, raysClipped}. limbClip LOOP (2026-11-26) clips the section to the loop
+    that holds the bone instead: the section's loop round the bone is cut at its pinch (the shortest chord inside it,
+    clear of the limb, that leaves a loop within 1.6 x the limb's radius) and the rays cast on that part alone - the
+    limb's real section at a crease, where a number scales the limb's shape. Measured on 5.0.1 on a leg welded to a
+    torso at 45 degrees: the ring at 0.2 along the thigh took a 1.11 m section with the check off, 0.344 m with limbClip
+    1.3 and 0.316 m with LOOP (the leg is 0.314); limbWidth.loop gives the chord and the areas. A ring within 1.2 x its
+    limb is kept whole; one whose bone point lies inside the body has no such pinch and is refused. rings[k].rim {roll, flare, thickness} on the first or last
     ring finishes that open end: flare pushes the end out (blended over four rows), roll curls a half-turn lip outward
     of that radius, thickness gives the garment an inner wall that far in and joins the two at both ends - one closed
     shell; the reply's rims say each end's outer radius. Refused: a rim on a middle ring, two rims with different
@@ -5658,13 +5794,17 @@ def op_loft_garment(params):
         raw_rings = [{k: v for k, v in r.items() if k != "rim"} if isinstance(r, dict) else r for r in raw_rings]
     rings = _lg_rings(raw_rings, arm, tail, params=params)
     max_ratio = take_float(params, "maxWidthRatio", default=2.0)
-    clip = take_float(params, "limbClip", default=None)
+    clip = params.get("limbClip")
+    if isinstance(clip, str) and clip.upper() == "LOOP":
+        clip = "LOOP"
+    else:
+        clip = take_float(params, "limbClip", default=None)
     if not math.isfinite(max_ratio) or (max_ratio != 0 and max_ratio < 1.0):
         raise MifOpError("maxWidthRatio is 1 or more (a ring's width over its limb's), or 0 to turn the check off, got "
                          "%r. %s" % (max_ratio, tail))
-    if clip is not None and not (math.isfinite(clip) and clip >= 1.0):
-        raise MifOpError("limbClip is 1 or more (each ray held to that many times the limb's own), got %r. %s"
-                         % (clip, tail))
+    if clip is not None and clip != "LOOP" and not (math.isfinite(clip) and clip >= 1.0):
+        raise MifOpError("limbClip is 1 or more (each ray held to that many times the limb's own), or LOOP (the "
+                         "section cut at its pinch to the loop holding the bone), got %r. %s" % (clip, tail))
     from mathutils.geometry import intersect_line_line_2d   # noqa: PLC0415 - after the refusals (offline stub)
     bm = evaluated_world(body, evaluated=evaluated)
     try:
@@ -5676,14 +5816,16 @@ def op_loft_garment(params):
             c, n, ux = _lg_frame(arm, pb, at, tail)
             e = ease0 if ease is None else ease
             o = off0 if off is None else off
-            ring, body_pts, missed = _lg_cast(_lg_section(bm, c, n), c, n, ux, angles, e, o, intersect_line_line_2d)
+            section = _lg_section(bm, c, n)
+            ring, body_pts, missed = _lg_cast(section, c, n, ux, angles, e, o, intersect_line_line_2d)
             if missed:
                 raise MifOpError("ring %d (bone '%s' at %g): %d of %d rays met no body surface - the bone there is not "
                                  "inside '%s'. %s" % (k, pb.name, at, missed, segments, body.name, tail))
             width = None
             if not isinstance(pb, _Place) and (max_ratio or clip):
                 ring, body_pts, width = _lg_limb_width(bm, arm, pb, at, c, n, ux, angles, e, o, ring, body_pts,
-                                                       max_ratio, clip, k, tail, intersect_line_line_2d)
+                                                       max_ratio, clip, k, tail, intersect_line_line_2d,
+                                                       section=section)
             built.append(ring)
             rows.append(_lg_row(pb, at, c, e, o, body_pts, ring))
             if width is not None:
@@ -9075,7 +9217,57 @@ def _preview_specs():
 PREVIEW = _preview_specs()
 
 # --------------------------------------------------------------------------------------------- conform_sheet
-_CONFORM_KEYS = ("object", "mode", "axis", "radius", "body", "offset", "pin", "name")
+_CONFORM_KEYS = ("object", "mode", "axis", "radius", "body", "offset", "pin", "name", "smooth")
+
+
+def _sheet_project(world, c, n0, tree, edges, smooth, tail):
+    """PROJECT: per vertex (the body point under it, the body normal there), each mid-plane point cast along the
+    panel normal both ways onto the body and the nearer hit kept. The cast distance and the hit normal are then
+    smoothed over the panel's edges `smooth` times (uniform Laplacian, half a step), which takes the kink out of a crease
+    the rays cross; a vertex whose rays miss takes its neighbours' values. Returns (points, normals, missed, smoothed)."""
+    n = len(world)
+    dist, nrm = [None] * n, [None] * n
+    for i, p in enumerate(world):
+        mid = p - n0 * (p - c).dot(n0)
+        best = None
+        for sgn in (-1.0, 1.0):
+            loc, nn, _i, t = tree.ray_cast(mid, n0 * sgn)
+            if loc is not None and (best is None or t < best[1]):
+                best = (sgn, t, nn)
+        if best is not None:
+            nn = best[2].normalized()
+            dist[i] = -best[0] * best[1]          # along -n0, toward the body
+            nrm[i] = nn if nn.dot(n0) >= 0 else -nn
+    missed = sum(1 for d in dist if d is None)
+    if missed == n:
+        raise MifOpError("PROJECT: no vertex's ray along the panel normal meets the body - the panel is not over it. "
+                         "%s" % tail)
+    nb = [[] for _ in range(n)]
+    for a, b in edges:
+        nb[a].append(b)
+        nb[b].append(a)
+    todo = [i for i in range(n) if dist[i] is None]
+    while todo:
+        filled = []
+        for i in todo:
+            known = [j for j in nb[i] if dist[j] is not None]
+            if known:
+                filled.append((i, sum(dist[j] for j in known) / len(known),
+                               sum((nrm[j] for j in known), Vector()).normalized()))
+        if not filled:
+            break
+        for i, d, nn in filled:
+            dist[i], nrm[i] = d, nn
+        todo = [i for i in todo if dist[i] is None]
+    for i in todo:                               # a part of the panel no ray reached and no edge joins to one
+        dist[i], nrm[i] = 0.0, n0.copy()
+    for _ in range(smooth):
+        dist = [0.5 * dist[i] + 0.5 * (sum(dist[j] for j in nb[i]) / len(nb[i])) if nb[i] else dist[i]
+                for i in range(n)]
+        nrm = [(nrm[i] + sum((nrm[j] for j in nb[i]), Vector()) / len(nb[i])).normalized() if nb[i] else nrm[i]
+               for i in range(n)]
+    pts = [p - n0 * (p - c).dot(n0) - n0 * dist[i] for i, p in enumerate(world)]
+    return pts, nrm, missed
 
 
 def _sheet_frame(world):
@@ -9111,7 +9303,12 @@ def op_conform_sheet(params):
     panel's centre): each vertex's distance across the panel, square to the axis, becomes an arc of that radius, its
     height a change in radius - a cylinder's bend, isometric on the mid-plane. mode WRAP (body, a mesh; offset, the
     mid-plane's gap from the body, default 0): each vertex's mid-plane point goes to the nearest point of the body's
-    surface, then out along its normal by offset + h. pin {group (a vertex group) | near [x,y,z] with radius (default
+    surface, then out along its normal by offset + h. mode PROJECT (body, offset, smooth - 2026-11-26): each mid-plane
+    point is cast along the panel normal (both ways, the nearer hit) onto the body, so the panel keeps its own x and y
+    and only its height changes - over a crease WRAP's nearest point tore a 1.2 m panel by 1,243 % at the fold and PROJECT
+    stretches it by the slope alone (11.8 % on a 1:2 valley); smooth (passes, default 2, 0-200) relaxes the cast
+    distance and the body normal over the panel's edges, which lifts a sharp crease off the body and lowers the mean
+    stretch; a vertex whose rays miss takes its neighbours'. pin {group (a vertex group) | near [x,y,z] with radius (default
     a twentieth of the panel's span), falloff (metres, default a quarter of the span)}: the pinned vertices stay, and
     the rest move in by a smoothstep of their flat distance to them over falloff. Faces, edges and UVs are unchanged;
     name writes a copy instead. Reply: verticesMoved, pinned, the edge-length change (mean and worst relative), and
@@ -9124,11 +9321,16 @@ def op_conform_sheet(params):
     tail = "NOTHING was changed."
     src = get_object(take(params, "object", required=True, kind=str), want_mesh=True)
     mode = str(take(params, "mode", default="BEND", kind=str)).upper()
-    if mode not in ("BEND", "WRAP"):
-        raise MifOpError("mode is BEND (round an axis) or WRAP (onto a body), got %r. %s" % (mode, tail))
-    for key, owner in (("axis", "BEND"), ("radius", "BEND"), ("body", "WRAP"), ("offset", "WRAP")):
-        if params.get(key) is not None and mode != owner:
-            raise MifOpError("'%s' is read by mode %s only; mode is %s. %s" % (key, owner, mode, tail))
+    if mode not in ("BEND", "WRAP", "PROJECT"):
+        raise MifOpError("mode is BEND (round an axis), WRAP (onto a body, nearest point) or PROJECT (onto a body, "
+                         "along the panel normal), got %r. %s" % (mode, tail))
+    for key, owner in (("axis", ("BEND",)), ("radius", ("BEND",)), ("body", ("WRAP", "PROJECT")),
+                       ("offset", ("WRAP", "PROJECT")), ("smooth", ("PROJECT",))):
+        if params.get(key) is not None and mode not in owner:
+            raise MifOpError("'%s' is read by mode %s only; mode is %s. %s" % (key, " or ".join(owner), mode, tail))
+    smooth = take_int(params, "smooth", default=2)
+    if not 0 <= smooth <= 200:
+        raise MifOpError("smooth is 0-200 passes, got %r. %s" % (smooth, tail))
     pin = _sheet_pin(params.get("pin"), tail)
     name = take(params, "name", default=None, kind=str)
     from mathutils.bvhtree import BVHTree   # noqa: PLC0415 - after the refusals (offline stub)
@@ -9230,7 +9432,15 @@ def op_conform_sheet(params):
             bc = sum((Vector(b) for b in body.bound_box), Vector()) / 8.0
             bc = body.matrix_world @ bc
             n0 = n0 if n0.dot(c - bc) > 0 else -n0
-            for p in world:
+            if mode == "PROJECT":
+                pts, nrms, missed = _sheet_project(world, c, n0, tree, [(e.verts[0].index, e.verts[1].index)
+                                                                        for e in bm.edges], smooth, tail)
+                for p, q, nn in zip(world, pts, nrms):
+                    new.append(q + nn * (offset + (p - c).dot(n0)))
+                reply = {"body": body.name, "offset": offset,
+                         "projection": {"direction": [round(-x, 6) for x in n0], "smooth": smooth,
+                                        "missedRays": missed}}
+            for p in (world if mode == "WRAP" else ()):
                 h = (p - c).dot(n0)
                 mid = p - n0 * h
                 loc, nrm, _i, _d = tree.find_nearest(mid)
@@ -9240,7 +9450,8 @@ def op_conform_sheet(params):
                 if nrm.dot(mid - loc) < 0 and (mid - loc).length > 1e-9:
                     nrm = -nrm
                 new.append(loc + nrm.normalized() * (offset + h))
-            reply = {"body": body.name, "offset": offset}
+            if mode == "WRAP":
+                reply = {"body": body.name, "offset": offset}
         moved = 0
         for v, p, q, wt in zip(bm.verts, world, new, w):
             if wt <= 0.0:
@@ -9287,7 +9498,122 @@ def op_conform_sheet(params):
 
 # --------------------------------------------------------------------------------------------- cell_pattern
 _CELL_KEYS = ("object", "spacing", "grooveWidth", "grooveDepth", "bevel", "tilt", "seed", "attribute",
-              "valueAttribute", "name")
+              "valueAttribute", "name", "color")
+_TILT_KEYS = {"direction", "armature", "bones", "curve", "attribute", "amount"}
+_TILT_SOURCES = ("direction", "armature", "curve", "attribute")
+_CELL_COLOR_KEYS = {"from", "to", "palette", "groove", "name"}
+
+
+def _tilt_spec(tilt, src, tail):
+    """tilt -> (kind, data, amount): kind direction (a Vector), armature / curve (world segments [(a, b, label)]) or
+    attribute (per-vertex world Vectors of a FLOAT_VECTOR point attribute). None when there is no tilt."""
+    if tilt is None:
+        return None
+    srcs = [k for k in _TILT_SOURCES if isinstance(tilt, dict) and tilt.get(k) is not None]
+    if not isinstance(tilt, dict) or set(tilt) - _TILT_KEYS or len(srcs) != 1:
+        raise MifOpError("tilt is {ONE of direction [x,y,z] | armature (each cell along its nearest bone, bones [names] to "
+                         "limit them) | curve (along its nearest stretch) | attribute (a FLOAT_VECTOR point attribute: "
+                         "a flow field), amount (metres)}, got %r. %s" % (tilt, tail))
+    if tilt.get("bones") is not None and srcs[0] != "armature":
+        raise MifOpError("tilt.bones goes with tilt.armature. %s" % tail)
+    amount = finite_float(tilt.get("amount", 0.0), "tilt.amount")
+    kind = srcs[0]
+    if kind == "direction":
+        d = Vector(finite_floats(list(tilt["direction"]), "tilt.direction"))
+        if d.length < 1e-9:
+            raise MifOpError("tilt.direction has no length. %s" % tail)
+        return kind, d.normalized(), amount
+    if kind == "armature":
+        arm = bpy.data.objects.get(str(tilt["armature"]))
+        if arm is None or arm.type != "ARMATURE":
+            raise MifOpError("tilt.armature: %r is not an armature object. %s" % (tilt["armature"], tail))
+        want = tilt.get("bones")
+        if want is not None and (not isinstance(want, (list, tuple)) or not want
+                                 or any(not isinstance(b, str) for b in want)):
+            raise MifOpError("tilt.bones is a list of bone names. %s" % tail)
+        have = set(arm.data.bones.keys())
+        missing = [b for b in (want or ()) if b not in have]
+        if missing:
+            raise MifOpError("tilt.bones: '%s' has no bone(s) %s. %s" % (arm.name, missing[:10], tail))
+        mw = arm.matrix_world
+        segs = [(mw @ b.head_local, mw @ b.tail_local, b.name) for b in arm.data.bones
+                if want is None or b.name in want]
+        segs = [sg for sg in segs if (sg[1] - sg[0]).length > 1e-9]
+        if not segs:
+            raise MifOpError("tilt.armature: '%s' has no bone with a length. %s" % (arm.name, tail))
+        return kind, segs, amount
+    if kind == "curve":
+        cu = bpy.data.objects.get(str(tilt["curve"]))
+        if cu is None or cu.type != "CURVE":
+            raise MifOpError("tilt.curve: %r is not a curve object. %s" % (tilt["curve"], tail))
+        ev = cu.evaluated_get(bpy.context.evaluated_depsgraph_get())
+        me = ev.to_mesh()
+        try:
+            mw = cu.matrix_world
+            segs = [(mw @ me.vertices[e.vertices[0]].co, mw @ me.vertices[e.vertices[1]].co, "segment %d" % e.index)
+                    for e in me.edges]
+        finally:
+            ev.to_mesh_clear()
+        segs = [sg for sg in segs if (sg[1] - sg[0]).length > 1e-9]
+        if not segs:
+            raise MifOpError("tilt.curve: '%s' evaluates to no stretch with a length. %s" % (cu.name, tail))
+        return kind, segs, amount
+    at = src.data.attributes.get(str(tilt["attribute"]))
+    if at is None or at.domain != "POINT" or at.data_type != "FLOAT_VECTOR":
+        raise MifOpError("tilt.attribute: '%s' has no FLOAT_VECTOR point attribute %r (it has %s). %s"
+                         % (src.name, tilt["attribute"],
+                            sorted("%s %s %s" % (a.name, a.domain, a.data_type) for a in src.data.attributes
+                                   if not a.name.startswith("."))[:12], tail))
+    m3 = src.matrix_world.to_3x3()
+    return kind, [m3 @ Vector(d.vector) for d in at.data], amount
+
+
+def _nearest_segment(p, segs):
+    """(unit direction, label) of the segment nearest p."""
+    best = None
+    for a, b, label in segs:
+        ab = b - a
+        t = max(0.0, min(1.0, (p - a).dot(ab) / ab.length_squared))
+        d = (a + ab * t - p).length
+        if best is None or d < best[0]:
+            best = (d, ab.normalized(), label)
+    return best[1], best[2]
+
+
+def _cell_colors(spec, tail):
+    """color -> (name, per-value colour function, groove colour or None). None when there is no color."""
+    if spec is None:
+        return None
+    if not isinstance(spec, dict) or set(spec) - _CELL_COLOR_KEYS or \
+            (spec.get("palette") is None) == (spec.get("from") is None or spec.get("to") is None) or \
+            spec.get("palette") is not None and (spec.get("from") is not None or spec.get("to") is not None):
+        raise MifOpError("color is {from [r,g,b], to [r,g,b]} (each cell between them by its value) or {palette "
+                         "[[r,g,b], ...]} (each cell one of them by its value), with groove [r,g,b] and name (default "
+                         "cell_color), got %r. %s" % (spec, tail))
+
+    def rgba(raw, key):
+        if not isinstance(raw, (list, tuple)) or len(raw) not in (3, 4):
+            raise MifOpError("%s is [r, g, b] or [r, g, b, a] (0-1, linear), got %r. %s" % (key, raw, tail))
+        c = finite_floats(list(raw), key)
+        return tuple(c) + ((1.0,) if len(c) == 3 else ())
+    if spec.get("palette") is not None:
+        pal = spec["palette"]
+        if not isinstance(pal, (list, tuple)) or not pal:
+            raise MifOpError("color.palette is a list of [r, g, b]. %s" % tail)
+        cols = [rgba(c, "color.palette[%d]" % i) for i, c in enumerate(pal)]
+
+        def pick(v):
+            return cols[min(len(cols) - 1, int(v * len(cols)))]
+    else:
+        a, b = rgba(spec["from"], "color.from"), rgba(spec["to"], "color.to")
+
+        def pick(v):
+            return tuple(x + (y - x) * v for x, y in zip(a, b))
+    groove = rgba(spec["groove"], "color.groove") if spec.get("groove") is not None else None
+    name = spec.get("name", "cell_color")
+    if not isinstance(name, str) or not name:
+        raise MifOpError("color.name is the colour attribute's name. %s" % tail)
+    return name, pick, groove
 
 
 def _cell_spacing(spec, src, bm, tail):
@@ -9331,7 +9657,13 @@ def op_cell_pattern(params):
     nearest seeds. Profile across the border: a flat groove grooveWidth wide and grooveDepth deep, a straight bevel
     (default a quarter of the spacing... capped at a third) up to the cell's flat top, each vertex moved along its
     normal. tilt {direction [x,y,z], amount (metres)} raises each cell along the direction, -amount/2 at its back to
-    +amount/2 at its front - a shingle. attribute (default cell_id, INT on points) holds each vertex's cell and
+    +amount/2 at its front - a shingle. In place of direction (2026-11-26; one direction for the whole mesh was all there
+    was): armature (each cell along the bone nearest its seed, head to tail; bones [names] limits them), curve (along
+    the stretch of the evaluated curve nearest it, in the curve's own order) or attribute (a FLOAT_VECTOR point
+    attribute of the mesh, read at the seed: a flow field) - so scales lie down every limb. color {from [r,g,b], to
+    [r,g,b] | palette [[r,g,b], ...], groove [r,g,b], name (default cell_color)} bakes one colour per cell into a
+    FLOAT_COLOR point attribute, by the cell's value (between from and to, or the palette entry), the groove its own
+    colour when given - for the material to read, or bake_texture to bake. attribute (default cell_id, INT on points) holds each vertex's cell and
     valueAttribute (default cell_value, FLOAT on points) a 0-1 random per cell, so the colour can follow the same cells.
     name writes a copy. Reply: cells, the expected count for the area (area / (0.866 x spacing^2), hexagonal), the mean
     cell area, verticesInGroove, deepest, and the attributes. Refused, nothing changed: spacing not above 0 or a group
@@ -9345,16 +9677,10 @@ def op_cell_pattern(params):
         raise MifOpError("cell_pattern needs spacing and grooveDepth (metres). %s" % tail)
     depth = finite_float(params["grooveDepth"], "grooveDepth")
     seed = take_int(params, "seed", default=1)
-    tilt = params.get("tilt")
-    t_dir, t_amt = None, 0.0
-    if tilt is not None:
-        if not isinstance(tilt, dict) or set(tilt) - {"direction", "amount"} or tilt.get("direction") is None:
-            raise MifOpError("tilt is {direction [x,y,z], amount (metres)}, got %r. %s" % (tilt, tail))
-        t_dir = Vector(finite_floats(list(tilt["direction"]), "tilt.direction"))
-        if t_dir.length < 1e-9:
-            raise MifOpError("tilt.direction has no length. %s" % tail)
-        t_dir.normalize()
-        t_amt = finite_float(tilt.get("amount", 0.0), "tilt.amount")
+    tilt = _tilt_spec(params.get("tilt"), src, tail)
+    t_kind, t_src, t_amt = tilt if tilt is not None else (None, None, 0.0)
+    t_dir = t_src if t_kind == "direction" else None
+    color = _cell_colors(params.get("color"), tail)
     attr = take(params, "attribute", default="cell_id", kind=str)
     vattr = take(params, "valueAttribute", default="cell_value", kind=str)
     name = take(params, "name", default=None, kind=str)
@@ -9417,7 +9743,22 @@ def op_cell_pattern(params):
             kd.insert(bm.verts[i].co, k)
         kd.balance()
         values = [gen.random() for _ in seeds]
+        # ---- each cell's own tilt direction, read at its seed: one direction, the nearest bone or curve stretch, or
+        # the flow attribute there (2026-11-26) - so scales can lie down a limb or follow a painted field
+        cell_dir, by_label = None, {}
+        if t_kind is not None and t_amt:
+            if t_kind == "direction":
+                cell_dir = [t_dir] * len(seeds)
+            elif t_kind == "attribute":
+                cell_dir = [t_src[i] for i in seeds]
+            else:
+                cell_dir = []
+                for i in seeds:
+                    d_, label = _nearest_segment(bm.verts[i].co + shift, t_src)
+                    cell_dir.append(d_)
+                    by_label[label] = by_label.get(label, 0) + 1
         ids, groove, deepest = [], 0, 0.0
+        in_groove = []
         half = gw / 2.0
         for v in bm.verts:
             p = v.co.copy()
@@ -9425,6 +9766,7 @@ def op_cell_pattern(params):
             (c1, k1, _d1), (c2, _k2, _d2) = near[0], near[1]
             u = c2 - c1
             dist = abs((p - (c1 + c2) / 2.0).dot(u.normalized())) if u.length > 1e-12 else 1e9
+            in_groove.append(dist < half)
             if dist < half:
                 h = -depth
                 groove += 1
@@ -9432,9 +9774,10 @@ def op_cell_pattern(params):
                 h = -depth * (1.0 - (dist - half) / bevel)
             else:
                 h = 0.0
-            if t_dir is not None and t_amt:
+            if cell_dir is not None:
                 n = normals[v.index]
-                td = t_dir - n * t_dir.dot(n)
+                cd = cell_dir[k1]
+                td = cd - n * cd.dot(n)
                 if td.length > 1e-9:
                     sp = spacing_v[v.index]
                     h += t_amt * max(-0.5, min(0.5, (p - c1).dot(td.normalized()) / sp))
@@ -9447,6 +9790,9 @@ def op_cell_pattern(params):
         for v, k in zip(bm.verts, ids):
             v[id_layer] = k
             v[val_layer] = values[k]
+        # a bmesh colour layer is BYTE_COLOR (sRGB, 8 bits): the colours go on as a FLOAT_COLOR attribute after the write
+        vcols = None if color is None else [color[2] if gr and color[2] is not None else color[1](values[k])
+                                            for k, gr in zip(ids, in_groove)]
         area = sum(f.calc_area() for f in bm.faces)
         target = src
         if name is not None:
@@ -9458,6 +9804,15 @@ def op_cell_pattern(params):
         _write_world(bm, target, shift)
     finally:
         bm.free()
+    if vcols is not None:
+        me_ = target.data
+        old = me_.attributes.get(color[0])
+        if old is not None and (old.data_type != "FLOAT_COLOR" or old.domain != "POINT"):
+            me_.attributes.remove(old)
+            old = None
+        ca = old or me_.attributes.new(color[0], "FLOAT_COLOR", "POINT")
+        ca.data.foreach_set("color", [x for c in vcols for x in c])
+        me_.update()
     used = len(set(ids))
     out = {"object": target.name, "source": src.name, "copied": name is not None, "cells": used,
            "requestedName": name, "nameWasSuffixed": name is not None and target.name != name,
@@ -9466,7 +9821,13 @@ def op_cell_pattern(params):
            "meanCellArea": round(area / max(used, 1), 6), "surfaceArea": round(area, 6),
            "grooveWidth": gw, "grooveDepth": depth, "bevel": round(bevel, 6), "medianEdge": round(med, 6),
            "verticesInGroove": groove, "deepest": round(deepest, 9),
-           "tilt": {"direction": [round(x, 6) for x in t_dir], "amount": t_amt} if t_dir is not None else None,
+           "tilt": None if t_kind is None else dict(
+               {"source": t_kind, "amount": t_amt},
+               **({"direction": [round(x, 6) for x in t_dir]} if t_dir is not None else {}),
+               **({"cellsBy": by_label} if by_label else {}),
+               **({t_kind: params["tilt"][t_kind]} if t_kind in ("armature", "curve", "attribute") else {})),
+           "color": None if color is None else {"name": color[0], "type": "FLOAT_COLOR", "domain": "POINT",
+                                                "grooveColored": color[2] is not None},
            "attributes": {"cellId": {"name": attr, "type": "INT", "domain": "POINT"},
                           "cellValue": {"name": vattr, "type": "FLOAT", "domain": "POINT"}},
            "counts": mesh_counts(target)}

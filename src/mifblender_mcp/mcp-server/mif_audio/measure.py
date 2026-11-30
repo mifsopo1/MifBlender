@@ -1,3 +1,4 @@
+# Copyright 2026 Mifsopo. All Rights Reserved.
 """Measure a WAV file: loudness per ITU-R BS.1770-4 / EBU R 128, loudness range per EBU Tech 3342, sample peak, RMS,
 crest, and where the energy sits (lows < 250 Hz, mids, highs > 4 kHz). Standard library only - the MCP server
 declares no numpy - so every filter is a biquad run in plain Python, on array('d') buffers.

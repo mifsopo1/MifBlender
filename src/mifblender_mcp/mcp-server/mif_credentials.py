@@ -1,3 +1,4 @@
+# Copyright 2026 Mifsopo. All Rights Reserved.
 """Tokens and listener identity for the editor bridges: one place for what the Unreal, Unity and Blender clients share.
 
 WHY (FOUND 2026-11-22 in a code audit). The Unreal and Unity bridges accepted the published token "dev" whenever

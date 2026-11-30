@@ -1,3 +1,4 @@
+# Copyright 2026 Mifsopo. All Rights Reserved.
 """the internal notes's domain classifier, one home for it: a class goes to the first rule whose name pattern matches
 it, or whose named base is in its superclass chain; anything else is "instances and parts". Used by
 a dev tool (the citation and denominator check), a dev tool (a new build's

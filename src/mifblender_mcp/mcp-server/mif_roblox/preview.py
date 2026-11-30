@@ -1,3 +1,4 @@
+# Copyright 2026 Mifsopo. All Rights Reserved.
 """One Blender object to a Studio mesh preview in one call (mif_preview_in_roblox).
 
 Blender side: MifBlender's read_mesh_data (WORLD space, UVs per face corner) - no run_python. This side: each polygon fanned
@@ -60,14 +61,24 @@ def preview(blender_call, rbx_mesh_preview, obj, name=None, parent="Workspace.Mi
         out = {"ok": bool(res.get("ok")), "object": obj, "blender": {"vertices": data.get("vertexCount"),
                "polygons": data.get("faceCount"), "triangles": len(tris) // 3, "spanStuds": span, "uvs": cuv is not None},
                "roblox": {k: res.get(k) for k in ("path", "faces", "vertices", "meshSize", "error")}}
+        # STUDIO'S OWN ERROR LEADS (FOUND 2026-11-27): when the preview failed, its faces are None and the count check
+        # below answered "Studio holds None faces", dropping the real reason (a daemon connection aborted). The counts are
+        # compared only when Studio built the mesh.
+        if not res.get("ok"):
+            out.update(ok=False, step="rbx_mesh_preview", error=res.get("error") or "rbx_mesh_preview failed with no error")
+            for k in ("refusedRule", "limit"):
+                if res.get(k) is not None:
+                    out[k] = res[k]
+            out["verified"] = False
+            return out
         problems = []
         if res.get("faces") != len(tris) // 3:
             problems.append("Studio holds %s faces, Blender's polygons fan into %d triangles" % (res.get("faces"), len(tris) // 3))
         ms = res.get("meshSize")
         if span and isinstance(ms, list) and not all(abs(a - b2) <= max(1e-3, 1e-3 * b2) for a, b2 in zip(ms, span)):
             problems.append("MeshSize %s against Blender's span %s" % (ms, span))
-        if problems or not res.get("ok"):
-            out.update(ok=False, error="; ".join(problems) or res.get("error"))
+        if problems:
+            out.update(ok=False, error="; ".join(problems))
         out["verified"] = out["ok"]
         return out
     except Exception as exc:  # noqa: BLE001 - never raise

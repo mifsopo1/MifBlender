@@ -1242,8 +1242,16 @@ def op_set_sequencer(params):
       channels {"<n>": {name?, mute?, lock?}}
       sequencerScene (str)      5.0+: the scene the Sequencer shows and edits
       sceneTimeSync (bool)      5.0+: the scene's frame follows the sequencer's
+      cache {raw?, preprocessed?, composite?, final?}   which images the sequencer keeps in its cache (use_cache_*);
+                                5.0 and later have raw and final only, and a level the build lacks is refused by name
+      proxyStorage (str)        PER_STRIP (each source's own BL_proxy folder) | PROJECT (one folder, proxyDir)
+      proxyDir (str)            the folder PROJECT storage writes proxies in
+    The reply reads the cache levels and proxy storage back (cache, proxyStorage, proxyDir).
     """
-    reject_unknown(params, {"scene", "channels", "sequencerScene", "sceneTimeSync"}, "set_sequencer")
+    reject_unknown(params, {"scene", "channels", "sequencerScene", "sceneTimeSync", "cache", "proxyStorage",
+                            "proxyDir"}, "set_sequencer", notes={
+        "cacheRaw": "spelled cache {raw: true}", "useCacheRaw": "spelled cache {raw: true}",
+        "proxy": "a strip's proxies are edit_strip proxy; the folder they go in is proxyStorage / proxyDir"})
     tail = _CHANGED
     sc = _seq_scene(params, tail)
     ws = _workspace()
@@ -1278,15 +1286,36 @@ def op_set_sequencer(params):
                 if flag in row and not isinstance(row[flag], bool):
                     raise MifOpError("channels[%s].%s must be true or false. %s" % (key, flag, tail))
             writes.append((n, row))
-    if not writes and target is None and sync is None:
-        raise MifOpError("set_sequencer was given nothing to set - channels, sequencerScene or sceneTimeSync. %s"
+    cache = _check_cache(params.get("cache"), tail)
+    storage = take(params, "proxyStorage", kind=str)
+    pdir = take(params, "proxyDir", kind=str)
+    if storage is not None:
+        storage = storage.strip().upper()
+        if storage not in ("PER_STRIP", "PROJECT"):
+            raise MifOpError("proxyStorage is PER_STRIP or PROJECT, not '%s'. %s" % (storage, tail))
+    if pdir is not None and not pdir.strip():
+        raise MifOpError("proxyDir is blank. %s" % tail)
+    if (pdir is not None and storage != "PROJECT" and not (storage is None and sc.sequence_editor is not None
+                                                            and sc.sequence_editor.proxy_storage == "PROJECT")):
+        raise MifOpError("proxyDir is the folder of PROJECT proxy storage - pass proxyStorage PROJECT with it. %s"
                          % tail)
+    if not writes and target is None and sync is None and not cache and storage is None and pdir is None:
+        raise MifOpError("set_sequencer was given nothing to set - channels, sequencerScene, sceneTimeSync, cache, "
+                         "proxyStorage or proxyDir. %s" % tail)
     if writes:
         ed = sc.sequence_editor_create()
         for n, row in writes:
             ch = ed.channels[n]
             for k, v in row.items():
                 setattr(ch, k, v)
+    if cache or storage is not None or pdir is not None:
+        ed = sc.sequence_editor_create()
+        for key, val in cache.items():
+            setattr(ed, "use_cache_" + key, val)
+        if storage is not None:
+            ed.proxy_storage = storage
+        if pdir is not None:
+            ed.proxy_dir = pdir
     if target is not None:
         ws.sequencer_scene = target
     if sync is not None:
@@ -1294,8 +1323,44 @@ def op_set_sequencer(params):
     out = {"scene": sc.name}
     if sc.sequence_editor is not None:
         out["channels"] = _channel_rows(sc.sequence_editor)
+        out.update(_cache_rows(sc.sequence_editor))
     out.update(_sequencer_state())
     return out
+
+
+# THE SEQUENCER'S CACHE AND PROXY FOLDER (2026-11-29). SequenceEditor.use_cache_raw / _preprocessed / _composite /
+# _final on 3.6.23, 4.2.17 and 4.4.0; 5.0.1 and 5.2.1 have use_cache_raw and use_cache_final only (and cache_raw_size,
+# cache_final_size), read off each build's RNA. proxy_storage PER_STRIP | PROJECT and proxy_dir on every build.
+_CACHE_LEVELS = ("raw", "preprocessed", "composite", "final")
+
+
+def _cache_levels():
+    rna = bpy.types.SequenceEditor.bl_rna.properties
+    return [k for k in _CACHE_LEVELS if "use_cache_" + k in rna]
+
+
+def _check_cache(raw, tail):
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict) or not raw:
+        raise MifOpError("cache takes {raw?, preprocessed?, composite?, final?: true | false}, got %r. %s" % (raw, tail))
+    have = _cache_levels()
+    out = {}
+    for k, v in raw.items():
+        if k not in _CACHE_LEVELS:
+            raise MifOpError("cache has no level '%s' - the levels are %s. %s" % (k, ", ".join(_CACHE_LEVELS), tail))
+        if k not in have:
+            raise MifOpError("Blender %s's sequencer has no %s cache (it caches %s). %s"
+                             % (bpy.app.version_string, k, " and ".join(have), tail))
+        if not isinstance(v, bool):
+            raise MifOpError("cache.%s is true or false, not %r. %s" % (k, v, tail))
+        out[k] = v
+    return out
+
+
+def _cache_rows(ed):
+    return {"cache": {k: bool(getattr(ed, "use_cache_" + k)) for k in _cache_levels()},
+            "proxyStorage": ed.proxy_storage, "proxyDir": ed.proxy_dir}
 
 
 def strips_range(sc):
@@ -1658,7 +1723,9 @@ def _write_clip_proxy(clip, cfg):
         out["waitedSeconds"] = round(time.time() - t0, 2)
         out["expectedFiles"] = want
     out.update(_clip_proxy_row(clip))
-    if cfg["build"] and bpy.app.background:
+    # 5.3 TRACKS AFTER A PROXY BUILD (measured on 5.3.0: nine markers placed after the build tracked forward, one to
+    # frame 30; 5.2.1 cancelled every tracking operator after it). So the note is for the builds before 5.3.
+    if cfg["build"] and bpy.app.background and bpy.app.version < (5, 3, 0):
         out["jobNote"] = ("the build ran as a window-manager job, which a background Blender never retires: Blender "
                           "cancels every later tracking operator on this clip in this session (track_clip and "
                           "edit_clip_tracks refuse, naming it). Track before building proxies.")
@@ -1846,7 +1913,8 @@ class _clip_editor(editor_override):
 
 _JOB_BLOCK = ("a clip job in this session never ended - in a background Blender a finished window-manager job is never "
               "retired, and after a clip's rebuild_proxy (set_clip proxy) Blender cancels every later tracking operator "
-              "(measured 2026-10-08 on 5.2.1: track_markers CANCELLED, markers left on their first frame). Track before "
+              "(measured 2026-10-08 on 5.2.1: track_markers CANCELLED, markers left on their first frame; 5.3 tracks "
+              "after a proxy build). Track before "
               "building proxies, or restart this Blender")
 
 

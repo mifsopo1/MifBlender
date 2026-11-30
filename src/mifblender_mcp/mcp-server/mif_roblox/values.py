@@ -1,3 +1,4 @@
+# Copyright 2026 Mifsopo. All Rights Reserved.
 """Values between a caller, the wire and Studio, decided by the property's type from the catalog.
 
 A caller writes friendly JSON ([1, 2, 3] or {"x": 1, "y": 2, "z": 3} for a Vector3, "Plastic" for an Enum.Material,

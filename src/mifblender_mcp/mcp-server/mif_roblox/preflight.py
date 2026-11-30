@@ -1,3 +1,4 @@
+# Copyright 2026 Mifsopo. All Rights Reserved.
 """A Blender mesh checked against Roblox's general mesh limits before it is exported and uploaded (bl_roblox_preflight).
 
 Every limit is Roblox's own published words, cited per rule below with the page and its sentence (read 2026-11-20, the internal notes): the mesh specifications page for triangles, watertight, n-gons, bone influences and the root bone; the texture

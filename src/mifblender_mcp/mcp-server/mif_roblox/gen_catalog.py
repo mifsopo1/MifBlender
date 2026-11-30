@@ -1,3 +1,4 @@
+# Copyright 2026 Mifsopo. All Rights Reserved.
 """Generate mif_roblox/roblox_catalog.json - every class, member and enum of one Roblox Studio build, with security, tags
 and value types - from Studio's own API dump, stamped with the build it came from. Re-run it when Studio updates; the
 catalog is one class per line, so the git diff after an update is the list of what moved.

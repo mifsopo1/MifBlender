@@ -1041,8 +1041,12 @@ def op_add_hook(params):
     mod.matrix_inverse = (obj.matrix_world.inverted_safe() @ hook_mw).inverted_safe()
     mod.center = obj.matrix_world.inverted_safe() @ centroid
     hooks_first = sum(1 for m in obj.modifiers if m.type == "HOOK" and m != mod)
-    if "move" in obj.modifiers.bl_rna.functions:
-        obj.modifiers.move(len(obj.modifiers) - 1, hooks_first)
+    # FROM WHERE IT LANDED, NOT FROM THE END (FOUND 2026-11-29, lane blgrow-w4video): 5.2.1's modifiers.new puts a HOOK
+    # above an existing Subdivision Surface, so moving index len - 1 moved the SUBDIVISION to the top and left the hook
+    # below it - acting on the subdivided mesh instead of the cage. 3.6.23-5.0.1 append it last.
+    cur = list(obj.modifiers).index(mod)
+    if "move" in obj.modifiers.bl_rna.functions and cur != hooks_first:
+        obj.modifiers.move(cur, hooks_first)
     bpy.context.view_layer.update()
     deps = bpy.context.evaluated_depsgraph_get()
     after = eval_points()
@@ -1065,7 +1069,7 @@ def op_add_hook(params):
 # --------------------------------------------------------------------------------------------- spin_mesh
 
 _SPIN_KEYS = ("object", "vertices", "edges", "faces", "axis", "center", "angle", "steps", "dupli", "mergeSeam",
-              "flipNormals", "space")
+              "flipNormals", "space", "advance")
 
 
 def op_spin_mesh(params):
@@ -1082,6 +1086,9 @@ def op_spin_mesh(params):
       dupli (bool)        copies at each step instead of a swept surface
       mergeSeam (bool)    at 360 degrees, weld the last ring to the first (default true)
       flipNormals (bool)  flip the new faces (default: they are made consistent with the existing ones)
+      advance (float)     a screw: how far the spun geometry travels along the axis over the whole angle (space
+                          units; default 0, a plain spin). The ends no longer meet, so there is no seam to weld:
+                          mergeSeam true with an advance is refused
     Reply: new vertices, edges and faces, and whether the result is closed (no boundary edge among the new faces).
     """
     reject_unknown(params, _SPIN_KEYS, "spin_mesh")
@@ -1119,6 +1126,15 @@ def op_spin_mesh(params):
     merge_seam = take_bool(params, "mergeSeam", default=True)
     flip = take_bool(params, "flipNormals", default=False)
     dupli = take_bool(params, "dupli", default=False)
+    advance = take_float(params, "advance", default=0.0)
+    if advance != 0.0 and params.get("mergeSeam") is True:
+        raise MifOpError("mergeSeam welds the last ring to the first, and an advance moves them %g apart along the "
+                         "axis - leave mergeSeam out. %s" % (advance, tail))
+    # the screw's travel, as a mesh-space vector, before the axis is normalised in mesh space (a world length along a
+    # world axis is a different mesh length under a scaled object)
+    travel = axis.normalized() * advance
+    if space == "WORLD":
+        travel = obj.matrix_world.inverted_safe().to_3x3() @ travel
     if space == "WORLD":
         inv = obj.matrix_world.inverted_safe()
         center = inv @ center
@@ -1139,8 +1155,8 @@ def op_spin_mesh(params):
         else:
             geom = [bm.verts[i] for i in idx]
         n0 = (len(bm.verts), len(bm.edges), len(bm.faces))
-        full = abs(abs(angle) - 360.0) < 1e-6
-        res = bmesh.ops.spin(bm, geom=geom, cent=center, axis=axis, dvec=Vector((0, 0, 0)),
+        full = abs(abs(angle) - 360.0) < 1e-6 and advance == 0.0
+        res = bmesh.ops.spin(bm, geom=geom, cent=center, axis=axis, dvec=travel / steps,
                              angle=math.radians(angle), space=Matrix.Identity(4), steps=steps,
                              use_merge=full and merge_seam, use_normal_flip=flip, use_duplicate=dupli)
         new_faces = [g for g in res.get("geom_last", []) if isinstance(g, bmesh.types.BMFace)]
@@ -1155,6 +1171,7 @@ def op_spin_mesh(params):
         bm.free()
     mesh.update()
     return {"object": obj.name, "spun": kind, "count": len(idx), "angle": angle, "steps": steps,
+            "advance": advance, "advanceLocal": [round(t, 6) for t in travel],
             "axisLocal": [round(a, 6) for a in axis], "centerLocal": [round(c, 6) for c in center], "space": space,
             "newVertices": n1[0] - n0[0], "newEdges": n1[1] - n0[1], "newFaces": n1[2] - n0[2],
             "lastRingFaces": len(new_faces), "boundaryEdgesOnNewFaces": boundary,

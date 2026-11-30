@@ -1,3 +1,4 @@
+# Copyright 2026 Mifsopo. All Rights Reserved.
 """The experience on Roblox's side, through Open Cloud with the person's own key: its settings, its Creator Store listings.
 
     rbx_universe_settings   read an experience's (universe's) and a place's settings; a change is built, scope-checked and
@@ -1630,8 +1631,10 @@ def game_media(universe_id):
 # game-passes, read 2026-11-22). POST /game-passes/v1/universes/{u}/game-passes is a multipart form (name required;
 # description, imageFile, isForSale, price optional) under game-pass:write; GET .../game-passes/creator (paged) and
 # .../game-passes/{id}/creator answer GamePassConfigV2 {gamePassId, name, description, isForSale, iconAssetId,
-# priceInformation} under game-pass:read. This tool makes a pass with isForSale false and no price and no image, so it
-# earns nothing and uploads nothing; putting one on sale is the person's step in Creator Hub.
+# priceInformation} under game-pass:read. A create makes a pass with isForSale false and no price and no image, so it
+# earns nothing and uploads nothing. PATCH .../game-passes/{id} (openapi read 2026-11-26) takes the same multipart
+# fields, only those sent are changed, and answers 204 with no body; action price sends price and isForSale there, under
+# the same gates as create (found 2026-11-26: a team that handed pricing to agents still had a Creator Hub step left).
 PASSES = "/game-passes/v1/universes/%d/game-passes"
 SCOPE_PASS_READ = ("game-pass", "read")
 SCOPE_PASS_WRITE = ("game-pass", "write")
@@ -1670,6 +1673,61 @@ def _pass_view(p):
     return {k: p.get(k) for k in ("gamePassId", "name", "description", "isForSale", "iconAssetId", "priceInformation")}
 
 
+def _pass_price(OC, key, universe_id, gid, price, on_sale, confirm, dry_run, allow_ids):
+    """action price: PATCH the pass's price and isForSale under create's gates, then read both back."""
+    path = (PASSES % universe_id) + "/%d" % gid
+    before = rbx_game_pass("get", universe_id, game_pass_id=gid)
+    if not before.get("ok"):
+        return dict(before, ok=False, ran=True, sent=False,
+                    error="the pass could not be read before the change: %s" % before.get("error"))
+    was = before.get("pass") or {}
+    fields = {"price": str(int(price)), "isForSale": "true" if on_sale else "false"}
+    out = {"universeId": universe_id, "gamePassId": gid, "before": {
+        "isForSale": was.get("isForSale"), "price": (was.get("priceInformation") or {}).get("defaultPriceInRobux")},
+        "request": {"method": "PATCH", "path": path, "contentType": "multipart/form-data", "fields": fields}}
+    sc = scope_check(SCOPE_PASS_WRITE, universe_id)
+    out["scope"] = sc
+    tgate = OC.write_target_check(universe_id, False, allow_ids)
+    if tgate is not None and "notAllowed" not in tgate:       # a malformed allow_ids: its own refusal, nothing listed
+        return dict(out, **tgate)
+    out["writeTarget"] = "listed" if tgate is None else {k: tgate[k] for k in ("notAllowed", "targetsFile", "error")}
+    if dry_run or not confirm:
+        return dict(out, ok=bool(sc.get("ok")), ran=True, dryRun=True, sent=False,
+                    note="nothing was sent: this is the exact form a price would PATCH. It is sent with confirm true and "
+                         "dry_run false, with the panel in full mode. A pass on sale is bought with real Robux",
+                    **({} if sc.get("ok") else {"refusedRule": "key-scope", "error": sc.get("error"),
+                                                 "steps": sc.get("steps")}))
+    if not sc.get("ok"):
+        return dict(out, ok=False, ran=False, sent=False, refusedRule="key-scope", error=sc.get("error"),
+                    steps=sc.get("steps"))
+    mode, _st = _T()._plugin_mode()
+    if mode != "full":
+        return dict(out, ok=False, ran=False, sent=False, refusedRule="full-mode", mode=mode,
+                    error="a game pass's price and sale are set on the person's account; the MifBridge panel must be in "
+                          "full mode (it is %s)" % mode)
+    if tgate is not None:
+        return dict(out, **tgate)
+    body, ctype = _form(fields)
+    st, ans, _w = OC._call("PATCH", path, key, body, ctype, timeout=60, tries=1)
+    ans = OC.redact(ans, key)
+    out.update(ran=True, sent=True, status=st, answer=ans)
+    back = rbx_game_pass("get", universe_id, game_pass_id=gid)
+    p = back.get("pass") or {}
+    got_price = (p.get("priceInformation") or {}).get("defaultPriceInRobux")
+    good = back.get("ok") is True and got_price == price and p.get("isForSale") is on_sale
+    out.update(readBack={"isForSale": p.get("isForSale"), "price": got_price})
+    if st not in (200, 204):
+        unknown = not isinstance(st, int) or st in (0, 408) or st >= 500
+        return dict(out, ok=False, outcomeUnknown=unknown and not good, landed=good,
+                    error="PATCH %s answered %s: %s; read back price %s, isForSale %s" % (
+                        path, st, json.dumps(ans)[:300], got_price, p.get("isForSale")))
+    out.update(ok=good, verified=good)
+    if not good:
+        out["error"] = "the pass read back price %s, isForSale %s after the PATCH (expected %s, %s)" % (
+            got_price, p.get("isForSale"), price, on_sale)
+    return out
+
+
 def _form(fields):
     """A multipart/form-data body of text fields only (no file part: nothing is uploaded)."""
     import uuid
@@ -1681,15 +1739,21 @@ def _form(fields):
 
 
 def rbx_game_pass(action: str, universe_id: int, name: str = None, description: str = "", game_pass_id: int = None,
-                  confirm: bool = False, dry_run: bool = True, allow_ids: list = None) -> dict:
-    "Roblox Open Cloud: an experience's game passes with the person's own key (read from their key file, never shown), Roblox's Game Passes API (BETA). action list: every pass of universe_id (GET /game-passes/v1/universes/{u}/game-passes/creator, all pages) with gamePassId, name, isForSale, price; get: one pass by game_pass_id (.../game-passes/{id}/creator). create: one pass named name that is NEVER for sale - isForSale false, no price, no image, so it earns nothing and uploads nothing (putting a pass on sale is the person's step in Creator Hub). A create is a dry run by default (the exact form it would POST); it is sent only with confirm true and dry_run false, the MifBridge panel in full mode, the key holding game-pass:write over the universe, and the universe on the person's write-target list (roblox_write_targets.json) or in allow_ids (refusedRule write-target). It is refused exists, with that pass, when the universe already has a pass of that name; before the POST it claims a marker file for (universe, name), so a retry, a timeout or a second caller never makes a second pass (refusedRule already-sent: list the passes to see whether the first one landed); a definite refusal (a 4xx other than 408: nothing was made) removes the marker, and only no answer, 408 or a 5xx keeps it. The POST is sent once, never retried. Read back: the new id's pass by get - its name, and isForSale false."
+                  confirm: bool = False, dry_run: bool = True, allow_ids: list = None, price: int = None,
+                  is_for_sale: bool = None) -> dict:
+    "Roblox Open Cloud: an experience's game passes with the person's own key (read from their key file, never shown), Roblox's Game Passes API (BETA). action list: every pass of universe_id (GET /game-passes/v1/universes/{u}/game-passes/creator, all pages) with gamePassId, name, isForSale, price; get: one pass by game_pass_id (.../game-passes/{id}/creator). create: one pass named name that is NEVER for sale - isForSale false, no price, no image, so it earns nothing and uploads nothing. price: set game_pass_id's price (price, whole Robux) and whether it is on sale (is_for_sale), through PATCH /game-passes/v1/universes/{u}/game-passes/{id} (only the fields sent change; it answers 204); the pass is read first (before) and again after, and ok needs priceInformation.defaultPriceInRobux equal to price and isForSale equal to is_for_sale (verified). A pass put on sale is bought by real players with real Robux, so price has the same gates as create. A create or a price is a dry run by default (the exact form it would send); it is sent only with confirm true and dry_run false, the MifBridge panel in full mode, the key holding game-pass:write over the universe, and the universe on the person's write-target list (roblox_write_targets.json) or in allow_ids (refusedRule write-target). It is refused exists, with that pass, when the universe already has a pass of that name; before the POST it claims a marker file for (universe, name), so a retry, a timeout or a second caller never makes a second pass (refusedRule already-sent: list the passes to see whether the first one landed); a definite refusal (a 4xx other than 408: nothing was made) removes the marker, and only no answer, 408 or a 5xx keeps it. The POST is sent once, never retried. Read back: the new id's pass by get - its name, and isForSale false."
     OC = _OC()
-    if action not in ("list", "get", "create"):
-        return _no("action is list, get or create")
+    if action not in ("list", "get", "create", "price"):
+        return _no("action is list, get, create or price")
     if not _pos_int(universe_id):
         return _no("universe_id is a positive whole number")
-    if action == "get" and not _pos_int(game_pass_id):
-        return _no("get needs game_pass_id, a positive whole number")
+    if action in ("get", "price") and not _pos_int(game_pass_id):
+        return _no("%s needs game_pass_id, a positive whole number" % action)
+    if action == "price":
+        if not _pos_int(price):
+            return _no("price needs price, a whole number of Robux above 0")
+        if not isinstance(is_for_sale, bool):
+            return _no("price needs is_for_sale, true or false")
     if action == "create":
         if not isinstance(name, str) or not name.strip() or len(name) > 50:
             return _no("create needs name, 1-50 characters")
@@ -1709,6 +1773,8 @@ def rbx_game_pass(action: str, universe_id: int, name: str = None, description: 
                 return {"ok": False, "ran": True, "status": st, "answer": body,
                         "error": "GET %s answered %s: %s" % (path, st, json.dumps(body)[:300])}
             return {"ok": True, "ran": True, "verified": True, "universeId": universe_id, "pass": _pass_view(body)}
+        if action == "price":
+            return _pass_price(OC, key, universe_id, game_pass_id, price, is_for_sale, confirm, dry_run, allow_ids)
         passes, perr = _all_passes(key, universe_id)
         if perr:
             return {"ok": False, "ran": True, "error": perr}

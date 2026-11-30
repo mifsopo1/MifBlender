@@ -1853,7 +1853,7 @@ def op_set_render_settings(params):
                   "eeveeRaytracing": _eevee_raytracing(sc)},
         "applied": applied,
         "hasCamera": bpy.context.scene.camera is not None,
-        "cameraNote": (None if bpy.context.scene.camera is not None else
+        "cameraNote": (None if bpy.context.scene.camera is not None or sequencer_renders(bpy.context.scene) else
                        "there is NO scene camera, so a render would fail - create_camera with "
                        "makeActive, or set one, before rendering."),
     }
@@ -1920,6 +1920,18 @@ for sc in bpy.data.scenes:
 """
 
 
+def sequencer_renders(sc):
+    """True when the scene's render is its sequencer's picture, which needs no camera: post-processing's Sequencer on
+    and a top-level strip that is not muted. MEASURED 2026-11-29 on 3.6.23, 4.2.17, 4.4.0, 5.0.1 and 5.2.1: a scene with
+    no camera and one COLOR strip rendered FINISHED and wrote the strip's colour; render_still refused it before."""
+    # getattr: the offline refusal sweep (test_blender_refusals B112) runs on a stub scene with neither
+    ed = getattr(sc, "sequence_editor", None)
+    if ed is None or not getattr(getattr(sc, "render", None), "use_sequencer", False):
+        return False
+    strips = ed.strips if hasattr(ed, "strips") else ed.sequences
+    return any(not s.mute for s in strips)
+
+
 def op_render_still(params):
     """Render the current frame to a file, and report whether a file actually appeared.
 
@@ -1932,9 +1944,12 @@ def op_render_still(params):
     """
     reject_unknown(params, _RENDER_KEYS, "render_still")
     sc = bpy.context.scene
-    if sc.camera is None:
+    # A SEQUENCER RENDER NEEDS NO CAMERA (2026-11-29): the picture is the strips', so only a scene that renders its 3D
+    # view is refused without one.
+    if sc.camera is None and not sequencer_renders(sc):
         raise MifOpError("there is no scene camera, so there is nothing to render from. Create one "
-                         "with create_camera (makeActive defaults true). NOTHING was rendered.")
+                         "with create_camera (makeActive defaults true) - or, to render the sequencer, add a strip "
+                         "with post-processing's Sequencer on. NOTHING was rendered.")
 
     # THE TARGET IS RESOLVED BEFORE ANYTHING IS WRITTEN. This used to assign sc.render.filepath and
     # then check whether a path existed, so the settings _apply_common had already applied and the
@@ -2107,7 +2122,8 @@ def op_render_still(params):
         "samplesOn": used_samples_on,
         "resolution": [int(sc.render.resolution_x * sc.render.resolution_percentage / 100.0),
                        int(sc.render.resolution_y * sc.render.resolution_percentage / 100.0)],
-        "camera": sc.camera.name,
+        "camera": sc.camera.name if sc.camera is not None else None,
+        "sequencer": sequencer_renders(sc),
         "elapsedSeconds": round(elapsed, 3),
         "filePath": wrote or target,
         # FRESH, not merely present. `stale is False` means the file changed across the render;
@@ -2284,7 +2300,7 @@ def op_render_info(params):
     # THE DIAGNOSIS, not just the census. Each entry is a measured reason this render will produce
     # nothing useful, in the order they bite. A caller gets the answer rather than the inputs to it.
     blockers = []
-    if sc.camera is None:
+    if sc.camera is None and not sequencer_renders(sc):
         blockers.append("no scene camera - render_still will refuse and nothing can be framed")
     if sc.world is None:
         blockers.append("no world datablock - the scene contributes NO ambient light, so anything "
@@ -2477,7 +2493,9 @@ def op_render_animation(params):
 
     IT RENDERS THE FILE ON DISK, NOT THIS SESSION, and every refusal here follows from that:
 
-      * bpy.data.filepath must be set. There is nothing to render out of process otherwise.
+      * bpy.data.filepath must be set. There is nothing to render out of process otherwise. That is
+        save_file {filepath, repointSession: true}: without repointSession save_file writes a COPY
+        and the session stays unsaved, so this still refuses - and the refusal says so.
       * bpy.data.is_dirty must be False. A dirty session means the file on disk is NOT what you are
         looking at, so the render would silently produce the wrong scene - lit differently, framed
         differently, at a different resolution. Silently wrong is worse than refused.
@@ -2545,9 +2563,12 @@ def op_render_animation(params):
 
     blend = bpy.data.filepath
     if not blend:
+        # THE STEP IS NAMED WHOLE (FOUND 2026-11-26): a caller who ran save_file without repointSession got a copy on
+        # disk, this session still unsaved, and the same refusal - the parenthesis did not say the plain save is a copy.
         raise MifOpError("this session has never been saved, so there is no file to render out of "
-                         "process. Save it with save_file first (repointSession:true, or pass the "
-                         "path here after saving). NOTHING was started.")
+                         "process. Save it with save_file {filepath, repointSession: true} - without "
+                         "repointSession save_file writes a copy and this session stays unsaved, so this "
+                         "would refuse again. NOTHING was started.")
     # THE DIRTY GUARD CANNOT DO ITS JOB IN BACKGROUND MODE, so it does not pretend to.
     #
     # bpy.data.is_dirty is ALWAYS True under `blender -b` - measured on 4.4.0 and 5.0.1, where it
@@ -2574,14 +2595,16 @@ def op_render_animation(params):
     if native or writes > 0:
         raise MifOpError("the session has unsaved changes (%s), so the file on disk is NOT the scene you "
                          "are looking at - rendering it would silently produce the wrong frames. "
-                         "Save first with save_file (repointSession:true). NOTHING was started."
+                         "Save first with save_file {filepath, repointSession: true} - without "
+                         "repointSession save_file writes a copy and leaves these changes unsaved here. "
+                         "NOTHING was started."
                          % "; ".join(x for x in ("Blender marks the file modified" if native else "",
                                                  "%d bridge call(s) that can change the scene since it was saved"
                                                  % writes if writes else "") if x))
     if not os.path.isfile(blend):
         raise MifOpError("bpy.data.filepath is '%s' but no file is there - it was moved or deleted "
                          "since the last save. NOTHING was started." % blend)
-    if sc.camera is None:
+    if sc.camera is None and not sequencer_renders(sc):
         raise MifOpError("scene '%s' has no camera, so every frame would fail. Set one with "
                          "set_camera. NOTHING was started." % sc.name)
 

@@ -3317,6 +3317,38 @@ def op_add_driver(params):
     }
 
 
+def _remove_all_drivers(obj, path, params):
+    """remove_driver all: every driver on obj, its data, its shape keys and its materials' node trees, each driven value
+    read back after. EXTENDED 2026-11-29: a rig's correctives or a prop's leftover drivers went one call per property."""
+    if path or params.get("index") is not None:
+        raise MifOpError("all removes every driver; it takes no dataPath or index. NOTHING was removed.")
+    from .ops_drivers import _holders   # noqa: PLC0415 - the IDs that carry an object's drivers
+    found = [(kind, idb, fc.data_path, fc.array_index) for kind, idb in _holders(obj)
+             for fc in (idb.animation_data.drivers if getattr(idb, "animation_data", None) else ())]
+    if not found:
+        raise MifOpError("'%s', its data, its shape keys and its materials carry no driver. NOTHING was removed."
+                         % obj.name)
+    for _kind, idb, dpath, idx in found:
+        idb.driver_remove(dpath, idx)
+    bpy.context.view_layer.update()
+    rows, left = [], 0
+    for kind, idb, dpath, idx in found:
+        try:
+            now = idb.path_resolve(dpath)
+            now = round(float(now[idx]), 6) if hasattr(now, "__len__") else round(float(now), 6)
+        except (ValueError, AttributeError, TypeError, IndexError):
+            now = None
+        still = _driver_target(idb, dpath, idx) is not None
+        left += still
+        rows.append({"owner": idb.name, "ownerKind": kind, "dataPath": dpath, "index": idx, "removed": not still,
+                     "valueNow": now})
+    if left:
+        raise MifOpError("asked to remove %d drivers and %d are still there. Do not trust this state." % (len(rows), left))
+    return {"object": obj.name, "all": True, "removedCount": len(rows), "drivers": rows[:500],
+            "fallbackNote": ("Each property has returned to its own stored value, which is not necessarily what it "
+                             "was showing while driven.")}
+
+
 def op_remove_driver(params):
     """Remove a driver, and report what the property fell back to.
 
@@ -3328,11 +3360,13 @@ def op_remove_driver(params):
     A property with its driver removed returns to whatever it was last set to, which is not
     necessarily what it was showing while driven - so the value is read back rather than assumed.
     """
-    reject_unknown(params, {"object", "name", "dataPath", "path", "index"}, "remove_driver")
+    reject_unknown(params, {"object", "name", "dataPath", "path", "index", "all"}, "remove_driver")
     obj = get_object(take(params, "object", "name", required=True))
     path = take(params, "dataPath", "path", default=None, kind=str)
+    if take_bool(params, "all", default=False):
+        return _remove_all_drivers(obj, path, params)
     if not path:
-        raise MifOpError("'dataPath' is required. NOTHING was removed.")
+        raise MifOpError("'dataPath' is required (or all true for every driver). NOTHING was removed.")
     index = take_int(params, "index", default=None)  # take_int, NOT int(): a bad value must REFUSE, not raise ValueError out of the op.
     owner, dpath, where = _driver_owner(obj, path, "NOTHING was removed.")
     if _driver_target(owner, dpath, index) is None:
@@ -3598,6 +3632,9 @@ def op_move_keyframes(params):
       scale (float)             multiply the timing about `pivot`. 2.0 is half speed.
       pivot (float)             the frame that stays put under scale, default the first key
       frameStart / frameEnd     only touch keys inside this range
+      scene (bool)              every action in the file instead of one object's (no object): NLA strips, markers
+                                and the scene range moved with them; handles mapped with their keys; pivot
+                                defaults to the scene start (ops_anim3.retime_scene)
 
     offset and scale are refused TOGETHER: applying both leaves the order ambiguous, and a caller
     who wants each can ask twice and see each result.
@@ -3605,8 +3642,13 @@ def op_move_keyframes(params):
     THE HANDLES MOVE WITH THE KEYS. A bezier handle is stored in absolute frame coordinates, so
     moving only co leaves the handles behind and silently reshapes every curve it touches.
     """
+    # THE WHOLE SCENE (2026-11-29): scene true retimes every action the file plays or holds in an NLA strip, the
+    # strips, the markers and the frame range in one call - ops_anim3.retime_scene, which checks its own keys
     reject_unknown(params, {"object", "name", "dataPath", "path", "index", "offset", "scale",
-                            "pivot", "frameStart", "frameEnd", "target", "datablock"}, "move_keyframes")
+                            "pivot", "frameStart", "frameEnd", "target", "datablock", "scene"}, "move_keyframes")
+    if take_bool(params, "scene", default=False):
+        from .ops_anim3 import retime_scene   # noqa: PLC0415
+        return retime_scene(params)
     obj = _anim_subject(params, "move_keyframes", "NOTHING was moved.")
     path = take(params, "dataPath", "path", default=None, kind=str)
     index = take_int(params, "index", default=None)  # take_int, NOT int(): a bad value must REFUSE, not raise ValueError out of the op.

@@ -21,7 +21,12 @@ from .ops_common import (MifOpError, check_axis_dict, finite_floats, get_object,
                          take, take_bool, take_float)
 
 _SHADE_KEYS = {"shading", "mode", "studioLight", "useSceneLights", "useSceneWorld",
-               "showOverlays", "showGizmos", "colorType", "showXray", "showCavity", "showGrid"}
+               "showOverlays", "showGizmos", "colorType", "showXray", "showCavity", "showGrid", "overlay"}
+# THE OVERLAY'S OWN SETTINGS (2026-11-29), by RNA name on View3DOverlay. The master switch and the grid already have
+# their names here, so the overlay dict does not take them a second time.
+_OVERLAY_DENY = {"show_overlays": "showOverlays is the overlays' master switch",
+                 "show_floor": "showGrid sets the floor and the orthographic grid together",
+                 "show_ortho_grid": "showGrid sets the floor and the orthographic grid together"}
 # NO "all". Framing everything is what this op does when no object is named - view3d.view_all
 # is the else branch - so "all" named the DEFAULT and was read nowhere. Worse in combination:
 # object plus all:true is a contradiction the caller can express, and the object silently
@@ -65,8 +70,18 @@ def op_set_viewport_shading(params):
       showCavity            cavity shading, which shows creases and topology mistakes (shading.show_cavity)
       showGrid              the floor grid overlay: overlay.show_floor (perspective) and show_ortho_grid (the
                             orthographic views), both; a backdrop image is judged with it off (2026-10-05)
+      overlay {property: value}   the viewport overlay's own settings by RNA name (View3DOverlay: show_wireframes,
+                            wireframe_threshold, show_face_orientation, show_stats, show_extras, show_bones,
+                            show_relationship_lines, show_outline_selected, show_annotation ... this build's list),
+                            each checked against its type and range before any write, read back in `overlay`.
+                            NEEDS A WINDOW: refused in a background Blender (blender -b), where no viewport draws
+                            (2026-11-29)
     """
     reject_unknown(params, _SHADE_KEYS, "set_viewport_shading")
+    overlay_raw = params.get("overlay")
+    if overlay_raw is not None and bpy.app.background:
+        raise MifOpError("set_viewport_shading overlay needs a window: this Blender runs in background mode "
+                         "(blender -b), where no viewport draws an overlay. NOTHING was changed.")
     spaces = _view3d_spaces()
     if not spaces:
         raise MifOpError("there is no 3D viewport in this Blender - a background/headless session "
@@ -113,11 +128,21 @@ def op_set_viewport_shading(params):
     flags = {k: take_bool(params, k, default=True) for k in ("useSceneLights", "useSceneWorld", "showOverlays",
                                                              "showGizmos", "showXray", "showCavity", "showGrid") if k in params}
     sl = take(params, "studioLight", default=None, kind=str)
+    from .ops_miscplus import _rna_check, _rna_value          # noqa: PLC0415
+    overlay_plan = []
+    if overlay_raw is not None:
+        if not isinstance(overlay_raw, dict) or not overlay_raw:
+            raise MifOpError("overlay is a non-empty {property: value} dict of View3DOverlay settings, got %r. NOTHING "
+                             "was changed." % (overlay_raw,))
+        ov0 = spaces[0][1].overlay
+        overlay_plan = [(k, _rna_check(ov0, k, v, "overlay", "NOTHING was changed.", _OVERLAY_DENY))
+                        for k, v in overlay_raw.items()]
     shade_attrs = ("type", "use_scene_lights", "use_scene_lights_render", "use_scene_world",
                    "use_scene_world_render", "studio_light", "color_type", "show_xray", "show_cavity")
     snapshot = [(sp, {a: getattr(sp.shading, a) for a in shade_attrs if hasattr(sp.shading, a)},
                  sp.overlay.show_overlays, sp.show_gizmo, (sp.overlay.show_floor, sp.overlay.show_ortho_grid))
                 for _area, sp in spaces]
+    overlay_snap = [(sp.overlay, {k: getattr(sp.overlay, k) for k, _v in overlay_plan}) for _area, sp in spaces]
 
     changed, before = 0, spaces[0][1].shading.type
     try:
@@ -153,8 +178,20 @@ def op_set_viewport_shading(params):
             if "showGrid" in flags:
                 sp.overlay.show_floor = flags["showGrid"]
                 sp.overlay.show_ortho_grid = flags["showGrid"]
+            for k, v in overlay_plan:
+                try:
+                    setattr(sp.overlay, k, v)
+                except (TypeError, ValueError, AttributeError) as exc:
+                    raise MifOpError("overlay.%s: Blender refused %r (%s). NOTHING was changed - every viewport was "
+                                     "put back." % (k, v, exc))
             changed += 1
     except MifOpError:
+        for ov, vals in overlay_snap:
+            for k, v in vals.items():
+                try:
+                    setattr(ov, k, v)
+                except (TypeError, ValueError, AttributeError):   # noqa: PERF203 - put back what can be
+                    pass
         for sp, attrs, overlays, gizmo, grid in snapshot:
             for a, v in attrs.items():
                 try:
@@ -186,6 +223,7 @@ def op_set_viewport_shading(params):
         "showCavity": bool(getattr(now, "show_cavity", False)),
         # true when either grid shows: the floor (perspective) or the orthographic grid; both are written together
         "showGrid": bool(spaces[0][1].overlay.show_floor or spaces[0][1].overlay.show_ortho_grid),
+        **({"overlay": {k: _rna_value(spaces[0][1].overlay, k) for k, _v in overlay_plan}} if overlay_plan else {}),
         "modeNote": ("MATERIAL preview uses a studio light and does NOT show your scene's lamps; "
                      "only RENDERED runs the render engine, so it is the only mode in which a "
                      "flickering light actually flickers."),

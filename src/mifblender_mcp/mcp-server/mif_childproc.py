@@ -1,3 +1,4 @@
+# Copyright 2026 Mifsopo. All Rights Reserved.
 """Child processes the bridge starts: no window, a memory ceiling, and a cap on how many heavy jobs run at once.
 
 WHY (filed from use, 2026-10-18). Background Blender renders and analysis jobs started beside a working editor, several

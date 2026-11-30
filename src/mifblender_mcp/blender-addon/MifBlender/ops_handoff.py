@@ -75,6 +75,30 @@ def _assign(arm, act):
             ad.action_slot = slot
 
 
+def _take_length(take_row, fps):
+    """One take read back from a written FBX: its name, its span in seconds and that span in frames (inclusive,
+    counted the way export_actions counts an action's range: end - start + 1), or None for both when the file
+    gives the take no LocalStop."""
+    secs = take_row.get("seconds")
+    return {"name": take_row.get("name"), "seconds": secs,
+            "frames": None if secs is None else int(round(secs * fps)) + 1}
+
+
+def _take_length_warning(file_takes, frames, seconds, fps):
+    """The lengthWarning text when any take read back from the file is more than half a frame off the action's
+    seconds (or the file gives it no length), else None. Measured 2026-11-26 on 3.6.23 and 5.0.1: Blender's exporter
+    wrote the scene range exactly at 24 fps, 29.97 fps, a 100->200 time remap and a bake step of 2, so this is the
+    check that the file still says what was asked, not a known difference."""
+    off = [t for t in file_takes if t.get("seconds") is None or abs(t["seconds"] - seconds) > 0.5 / fps]
+    if not off:
+        return None
+    return ("the file's take(s) %s run %s, not the action's %d frames (%g s at %g fps) - the engine will import that "
+            "length. (Blender's own FBX import also starts every key one frame late by default, its anim_offset; "
+            "that is the importer, not this file.)"
+            % ([t.get("name") for t in off], ["%s s, %s frames" % (t.get("seconds"), t.get("frames")) for t in off],
+               frames, seconds, round(fps, 6)))
+
+
 def op_export_actions(params):
     """Export each chosen action of an armature to its OWN FBX - the clips half of a character hand-off.
 
@@ -91,7 +115,9 @@ def op_export_actions(params):
       overwrite (bool)    default true; false refuses an existing file
     Each clip's length is the action's frame range - its MANUAL range when set (set_action frameRange), else the range of
     its keys; the scene's range is set to it for the export and put back. An action that keys bones the armature does
-    not have is refused, naming them. Reply per file: frames, fps, bones keyed, bytes.
+    not have is refused, naming them. Reply per file: frames, fps, bones keyed, bytes; fileTakes, each take read back
+    out of the written file with its own seconds and frames, and lengthWarning when a take's length differs from the
+    action's by more than half a frame.
     """
     reject_unknown(params, _EA_KEYS, "export_actions", notes={"file": "one file per action goes to folder, named by pattern"})
     tail = "NOTHING was written."
@@ -179,11 +205,20 @@ def op_export_actions(params):
             bpy.ops.export_scene.fbx(filepath=path, use_selection=True, **args)
             if not os.path.isfile(path) or os.path.getsize(path) <= 0:
                 raise MifOpError("the FBX exporter reported done and wrote nothing at %s." % path)
-            takes = [t["name"] for t in _read_fbx(path)["animations"]]
+            anims = _read_fbx(path)["animations"]
+            takes = [t["name"] for t in anims]
             row = {"action": act.name, "file": path, "bytes": os.path.getsize(path), "frameStart": start,
                    "frameEnd": end, "frames": end - start + 1, "fps": round(fps, 6),
                    "seconds": round((end - start) / fps, 6), "bonesKeyed": len(bones),
                    "manualFrameRange": bool(getattr(act, "use_frame_range", False)), "takes": takes}
+            # THE LENGTH THE FILE SAYS (FOUND 2026-11-26): frames and seconds above are the action's range, what the
+            # export was asked for; an engine reads the take's own span. Each take's span is read back out of the
+            # written file (its AnimationStack LocalStart to LocalStop) and compared, so a clip that came out a
+            # different length is said, not assumed.
+            row["fileTakes"] = [_take_length(t, fps) for t in anims]
+            warn = _take_length_warning(row["fileTakes"], row["frames"], row["seconds"], fps)
+            if warn:
+                row["lengthWarning"] = warn
             if takes != [act.name]:
                 # another scene already holds the action's name, so Blender suffixed this one
                 row["takeNameWarning"] = ("the file's take is %s, not '%s' - another scene in this file is named '%s', "
@@ -224,7 +259,20 @@ def op_export_actions(params):
 
 # A map's URP Lit property and the keyword that turns it on (Universal Render Pipeline/Lit).
 _URP_MAPS = {"BC": ("_BaseMap", None), "N": ("_BumpMap", "_NORMALMAP"), "MS": ("_MetallicGlossMap", "_METALLICSPECGLOSSMAP"),
-             "E": ("_EmissionMap", "_EMISSION"), "R": (None, None), "M": (None, None)}
+             "E": ("_EmissionMap", "_EMISSION"), "R": (None, None), "M": (None, None),
+             # URP Lit has no alpha map: it reads alpha from _BaseMap's A (LitInput.hlsl Alpha(albedoAlpha.a, ...)), so the BC
+             # map carries it and "A" names no property. FOUND 2026-11-27: the missing key raised KeyError 'A' on every
+             # glTF cut-out card and stopped mif_send_to_unity at this step.
+             "A": (None, None)}
+
+
+def _image_has_alpha(im):
+    """True when the image holds an alpha channel: 32/64/128-bit depth, alpha not ignored. A JPG (24) holds none, and its
+    Alpha output then reads 1 everywhere - written out it is a white map that says nothing."""
+    try:
+        return int(im.depth) in (32, 64, 128) and getattr(im, "alpha_mode", "STRAIGHT") != "NONE"
+    except (AttributeError, TypeError, ValueError):
+        return True
 _EMT_KEYS = ("objects", "object", "materials", "folder", "directory", "pattern", "normalConvention", "packOrm",
              "format", "overwrite", "profile", "size")
 # Roblox's SurfaceAppearance reads each map on its own (no packing) and normal maps in OpenGL only (the SurfaceAppearance
@@ -571,7 +619,8 @@ def _simple_shader_row(mat, row):
 def _blend_mode(mat, row):
     """Unreal's blend mode for the row: a constant alpha or any transmission draws through, Translucent; an alpha map cuts, Masked,
     unless the material is set to blend (blend_method, or surface_render_method from 4.2)."""
-    if any(m["map"] == "A" for m in row["maps"]):
+    # an alpha map, or (profile unity) an alpha carried in BC's A - URP has no alpha map of its own
+    if any(m["map"] == "A" for m in row["maps"]) or row.get("alpha"):
         blended = getattr(mat, "surface_render_method", None) == "BLENDED" or getattr(mat, "blend_method", None) == "BLEND"
         return "Translucent" if blended else "Masked"
     c = row["constants"]
@@ -754,15 +803,27 @@ def op_export_material_textures(params):
             for key, label in (("R", "roughness"), ("M", "metallic")):
                 if src[key][0] == "value":
                     row["constants"][label] = src[key][1]
+            # AN ALPHA FROM A CHANNEL THAT HOLDS NONE (a JPG's Alpha output) reads 1 everywhere: it is the constant 1, not a map.
+            if src["A"][0] == "image" and src["A"][2] == "A" and not _image_has_alpha(src["A"][1]):
+                row.setdefault("warnings", []).append(
+                    "Alpha is linked to the Alpha of '%s', which holds no alpha channel (depth %s): read as the constant 1, "
+                    "no alpha map written" % (src["A"][1].name, getattr(src["A"][1], "depth", "?")))
+                src["A"] = ("value", 1.0)
             # BC (+ alpha)
             bc = src["BC"]
+            al = src["A"]
             if bc[0] == "image" and bc[2] == "RGB":
                 chans = {"R": {"image": bc[1].name, "channel": "R"}, "G": {"image": bc[1].name, "channel": "G"},
                          "B": {"image": bc[1].name, "channel": "B"}}
-                al = src["A"]
                 if al[0] == "image":
                     chans["A"] = {"image": al[1].name, "channel": "A" if al[2] == "A" else al[2]}
-                write("BC", chans, True, {"source": bc[1].name})
+                write("BC", chans, True, {"source": bc[1].name, "alphaInA": al[0] == "image"})
+            elif unity and bc[0] == "value" and bc[1] is not None and al[0] == "image":
+                # URP reads alpha only from _BaseMap, so a constant colour with a mapped alpha still needs a BC map
+                chans = {c: float(bc[1][i]) for i, c in enumerate("RGB")}
+                chans["A"] = {"image": al[1].name, "channel": "A" if al[2] == "A" else ("R" if al[2] == "RGB" else al[2])}
+                write("BC", chans, True, {"source": "constant base colour", "alphaInA": True})
+                row["constants"]["baseColor"] = list(bc[1])[:3]
             elif bc[0] == "value":
                 row["constants"]["baseColor"] = list(bc[1])[:3]
             elif bc[0] != "none":
@@ -845,6 +906,9 @@ def op_export_material_textures(params):
             al = src["A"]
             if al[0] == "value" and al[1] is not None and al[1] < 1.0:
                 row["constants"]["opacity"] = al[1]
+            elif al[0] == "image" and unity:
+                # carried in BC's A above (URP reads alpha from _BaseMap); a separate map would feed no property
+                row["alpha"] = {"carriedIn": "BC", "channel": "A", "urpProperty": "_BaseMap"}
             elif al[0] == "image":
                 c = "A" if al[2] == "A" else ("R" if al[2] == "RGB" else al[2])
                 write("A", {x: {"image": al[1].name, "channel": c} for x in "RGB"}, False, {"source": al[1].name})
@@ -863,6 +927,7 @@ def op_export_material_textures(params):
                 row["notCarried"].append({"input": "*", "why": "the surface is a %s, not the Principled BSDF read here - what it mixes "
                                           "in is not carried" % (top.type if top is not None else "disconnected node")})
             row["blendMode"] = _blend_mode(mat, row)
+            row["backfaceCulling"] = bool(getattr(mat, "use_backface_culling", False))
             rows.append(row)
     finally:
         for n in made_images:

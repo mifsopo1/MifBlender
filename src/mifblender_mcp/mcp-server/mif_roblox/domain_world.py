@@ -1,3 +1,4 @@
+# Copyright 2026 Mifsopo. All Rights Reserved.
 """Terrain and materials, lighting and effects (section 5.4, batch 7): composites on the
 MCP side over the generic plugin ops (call, get_props, set_props, create, tree), every write read back.
 

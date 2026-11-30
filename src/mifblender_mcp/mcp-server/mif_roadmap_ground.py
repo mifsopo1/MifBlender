@@ -1,3 +1,4 @@
+# Copyright 2026 Mifsopo. All Rights Reserved.
 """The roadmap's grounding: what a plan's steps need, derived - never typed - from the source, the shipped data and the
 facts the server reads from a live editor. the internal notes is the design.
 

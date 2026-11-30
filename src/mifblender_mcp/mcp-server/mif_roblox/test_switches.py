@@ -1,3 +1,4 @@
+# Copyright 2026 Mifsopo. All Rights Reserved.
 """testSwitchesOff: the switches a place's self-test sets, read in the saved file that is about to ship.
 
 Found 2026-11-26 on a game: a private publish went live with its self-test's other switches still set as Workspace

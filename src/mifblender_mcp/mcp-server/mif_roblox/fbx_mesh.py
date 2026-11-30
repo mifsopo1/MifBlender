@@ -1,3 +1,4 @@
+# Copyright 2026 Mifsopo. All Rights Reserved.
 """An FBX file's meshes, materials, UVs and skin read for Roblox, from the file alone (standard library only).
 
 The kit and mesh-pipeline tools (rbx_mesh_preflight, rbx_asset_upload's mesh-data dedupe and skinned-size guard, the

@@ -1,3 +1,4 @@
+# Copyright 2026 Mifsopo. All Rights Reserved.
 """Roblox game-logic checks: what a game's saves, remotes, odds and config hold, measured in a live Studio.
 
 Lessons in the internal notes (saves, receipts and duplication; server-authoritative actions; monetization; balance and testing)

@@ -1,3 +1,4 @@
+# Copyright 2026 Mifsopo. All Rights Reserved.
 """Roblox's API and a place's tree as plain Luau types, for an analyzer that takes no definitions file.
 
 luau-analyze (0.748 measured, 2026-11-22) has no option for a definitions file or a sourcemap: its options are a

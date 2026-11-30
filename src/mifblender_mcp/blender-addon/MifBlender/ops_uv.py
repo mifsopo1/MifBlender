@@ -457,8 +457,93 @@ def _uv_pair_or_number(raw, key, what):
     raise MifOpError("%s takes a number or [u, v], got %r. NOTHING was %s." % (key, raw, what))
 
 
-_TRANSFORM_KEYS = ("object", "name", "uvLayer", "layer", "islands", "faces", "translate", "rotate", "scale", "pivot",
-                   "matchTexelDensity", "textureSize", "alignRotation", "randomize", "arrange")
+_TRANSFORM_KEYS = ("object", "name", "uvLayer", "layer", "islands", "faces", "where", "translate", "rotate", "scale",
+                   "pivot", "matchTexelDensity", "textureSize", "alignRotation", "randomize", "arrange")
+# where's own keys: the two face rules delete_mesh_elements runs, the share of an island's faces that must match, and
+# everything else handed to select_faces as its criteria (it refuses a key it does not know, by name).
+_WHERE_RULES = ("occludedBy", "insideOf")
+_WHERE_NOT_SELECT = ("object", "name", "limit", "evaluated")
+
+
+def _where_faces(obj, where, what):
+    """(set of base-mesh face indices a rule matched, the rule's report). occludedBy / insideOf run delete_mesh_elements'
+    own tests (ops_mesh._occluded_faces / _inside_faces); any other keys are select_faces criteria, run as select_faces
+    runs them on the base mesh."""
+    from . import ops_mesh, ops_query                         # noqa: PLC0415
+    rules = [k for k in _WHERE_RULES if k in where]
+    rest = {k: v for k, v in where.items() if k not in _WHERE_RULES and k != "minShare"}
+    if len(rules) > 1 or rules and rest:
+        raise MifOpError("where takes ONE rule: occludedBy, insideOf, or select_faces criteria (material, slot, axis, "
+                         "towardPoint, insideBox, uvBox, trait...), got %s. NOTHING was %s."
+                         % (sorted(set(where) - {"minShare"}), what))
+    bad = [k for k in _WHERE_NOT_SELECT if k in rest]
+    if bad:
+        raise MifOpError("where.%s is not a rule: the object is the call's own and every face is tested. NOTHING was %s."
+                         % (bad[0], what))
+    if not rules and not rest:
+        raise MifOpError("where needs a rule: occludedBy, insideOf or select_faces criteria. NOTHING was %s." % what)
+    try:
+        if rules:
+            raw = where[rules[0]]
+            parsed = ops_mesh._parse_occluded(raw) if rules[0] == "occludedBy" else ops_mesh._parse_inside(raw)
+            if obj in parsed[0]:
+                raise MifOpError("where.%s names the object itself among its meshes (for its own parts, pass self: "
+                                 "true). NOTHING was deleted." % rules[0])
+            bm = bmesh.new()
+            try:
+                bm.from_mesh(obj.data)
+                bm.faces.ensure_lookup_table()
+                bm.normal_update()
+                if rules[0] == "occludedBy":
+                    geom, report = ops_mesh._occluded_faces(obj, bm, *parsed)
+                else:
+                    geom, report = ops_mesh._inside_faces(obj, bm, *parsed)
+                return {f.index for f in geom}, dict(report, rule=rules[0])
+            finally:
+                bm.free()
+        r = ops_query.op_select_faces(dict(rest, object=obj.name, limit=0))
+        return set(r["indices"]), {"rule": "select_faces", "criteria": r.get("criteria"),
+                                   "matchedPerCriterion": r.get("matchedPerCriterion"), "mode": r.get("mode")}
+    except MifOpError as e:
+        # the rules' own refusals end "NOTHING was deleted." / say nothing changed; here nothing is changed
+        msg = str(e).replace("NOTHING was deleted.", "NOTHING was %s." % what)
+        raise MifOpError(msg if "NOTHING was" in msg else msg.rstrip(". ") + ". NOTHING was %s." % what) from None
+
+
+def _islands_where(params, obj, rows, what):
+    """(island indices, where report): the islands at least where.minShare (default 0.5) of whose faces the rule
+    matched. An island is chosen by the share of its own faces, so a rule that grazes one face of a big island does not
+    move it. A rule that matched no face, or no island at that share, is refused."""
+    where = params.get("where")
+    if not isinstance(where, dict) or not where:
+        raise MifOpError("where is {occludedBy {...}} | {insideOf {...}} | select_faces criteria {material, axis, "
+                         "insideBox, ...}, with minShare (0-1, default 0.5), got %r. NOTHING was %s." % (where, what))
+    if params.get("islands") is not None or params.get("faces") is not None:
+        raise MifOpError("pass where OR islands OR faces, not two of them. NOTHING was %s." % what)
+    share = where.get("minShare", 0.5)
+    if isinstance(share, bool):
+        raise MifOpError("where.minShare is a number 0-1, got %r. NOTHING was %s." % (share, what))
+    share = finite_float(share, "where.minShare")
+    if not 0.0 < share <= 1.0:
+        raise MifOpError("where.minShare is the share of an island's faces the rule must match, above 0 up to 1, got "
+                         "%g. NOTHING was %s." % (share, what))
+    hit, report = _where_faces(obj, where, what)
+    if not hit:
+        raise MifOpError("where matched no face of '%s' (%s), so no island is chosen. NOTHING was %s."
+                         % (obj.name, report, what))
+    shares = {}
+    for r in rows:
+        n = sum(1 for f in r["faces"] if f in hit)
+        if n:
+            shares[r["island"]] = n / float(len(r["faces"]))
+    chosen = sorted(i for i, s in shares.items() if s >= share - 1e-9)
+    if not chosen:
+        raise MifOpError("where matched %d face(s) on %d island(s), but none reaches minShare %g (the largest share is "
+                         "%.3f). NOTHING was %s." % (len(hit), len(shares), share, max(shares.values()), what))
+    out = {"facesMatched": len(hit), "minShare": share, "islandsTouched": len(shares), "islandsChosen": len(chosen),
+           "shares": {str(i): round(shares[i], 4) for i in sorted(shares)}}
+    out.update(report)
+    return chosen, out
 _RANDOMIZE_KEYS = {"seed", "translate", "rotate", "scale"}
 _ARRANGE_KEYS = {"columns", "margin"}
 
@@ -515,7 +600,13 @@ def op_uv_transform_islands(params):
 
     params:
       object (str), uvLayer (str, default the active one)
-      islands [indices] (uv_info islands:true lists them) | faces [indices] (a face picks its island) - required
+      islands [indices] (uv_info islands:true lists them) | faces [indices] (a face picks its island) | where (a rule)
+                             - one of the three is required
+      where {occludedBy {meshes and/or self, reach, margin} | insideOf {meshes and/or self} | select_faces criteria
+                             (material, slot, axis, direction, angle, towardPoint, insideBox, uvBox, trait...), minShare
+                             (0-1, default 0.5)} - the islands at least minShare of whose faces the rule matches: the
+                             hidden parts delete_mesh_elements finds, moved in UV space without listing their faces
+                             (2026-11-26). The reply's where says how many faces matched and each touched island's share
       translate [u, v]       added after the turn and the scale
       rotate (degrees)       counter-clockwise, about the pivot
       scale (number | [su, sv])  about the pivot
@@ -599,7 +690,11 @@ def op_uv_transform_islands(params):
                          "arrange. NOTHING was changed.")
 
     all_rows, n_islands = _measure(obj, name, None, w, h)
-    chosen = _chosen_islands(params, obj, all_rows, n_islands, what)
+    where_out = None
+    if params.get("where") is not None:
+        chosen, where_out = _islands_where(params, obj, all_rows, what)
+    else:
+        chosen = _chosen_islands(params, obj, all_rows, n_islands, what)
     by_index = {r["island"]: r for r in all_rows}
     factors = {}
     match_out = None
@@ -715,6 +810,8 @@ def op_uv_transform_islands(params):
                                      "offset": [round(extra[i][2][0], 6), round(extra[i][2][1], 6)]} for i in chosen}
     if arranged:
         out["arranged"] = arranged
+    if where_out is not None:
+        out["where"] = where_out
     out.update(shared_data_note(obj))
     return out
 
@@ -1588,7 +1685,7 @@ def op_export_uv_layout(params):
 
 # ------------------------------------------------------------------------------------------------- unwrap_organic
 _ORGANIC_KEYS = ("object", "preset", "axis", "hide", "views", "rays", "tips", "method", "uvLayer", "margin",
-                 "compare")
+                 "compare", "limbs")
 
 
 def _organic_measure(obj, layer):
@@ -1603,6 +1700,24 @@ def _organic_measure(obj, layer):
     return {"fill": round(_uv_layout_area(obj.data, layer), 4), "islands": rows["AREA"].get("islandCount"),
             "angleStretch": {"mean": st["ANGLE"].get("mean"), "worst": st["ANGLE"].get("worst")},
             "areaStretch": {"mean": st["AREA"].get("mean"), "worst": st["AREA"].get("worst")}}
+
+
+def _uv_degenerate(obj, layer):
+    """[collapsed, flipped]: faces with area in 3D whose UV area is zero, and faces whose UV winding is reversed."""
+    me = obj.data
+    uv = me.uv_layers[layer].data if layer in me.uv_layers else me.uv_layers.active.data
+    collapsed = flipped = 0
+    for poly in me.polygons:
+        vs = [uv[li].uv for li in poly.loop_indices]
+        a = 0.0
+        for i in range(len(vs)):
+            j = (i + 1) % len(vs)
+            a += vs[i].x * vs[j].y - vs[j].x * vs[i].y
+        if abs(a) < 1e-12:
+            collapsed += poly.area > 1e-12
+        elif a < 0:
+            flipped += 1
+    return [collapsed, flipped]
 
 
 def op_unwrap_organic(params):
@@ -1620,8 +1735,12 @@ def op_unwrap_organic(params):
     closed part, its two ends along axis (tube, lathe; default the longest direction) or its limb tips (creature: up to
     `tips`, default 6, each the vertex farthest along the surface from those already found, while it is a third as far
     as the first) - so the part opens into one disc. Then uv_unwrap with method MINIMUM_STRETCH (on Blender 4.4 and
-    later; ANGLE before), seams cleared first, packed at margin (default 0.02), on uvLayer (default the active one).
-    compare (default true) unwraps a copy SMART and packs it the same way, then deletes the copy. Reply: the seams
+    later; ANGLE before; ANGLE again, named in methodFallback, when that solve leaves a face collapsed or flipped), seams
+    cleared first, packed at margin (default 0.02), on uvLayer (default the active one).
+    compare (default true) unwraps a copy SMART and packs it the same way, then deletes the copy. limbs (creature,
+    2026-11-26) cuts each limb tip's limb off at its base - where the girth grown out from the tip jumps past 1.6 x the
+    limb's - into an island of its own: one disc on a closed creature stretched 0.122 against SMART's 0.088, its limbs
+    cut off 0.080 against SMART's 0.085 (ops_mesh._limb_rings). Reply: the seams
     (terminals, cut edges, their length, the exposure along them against the mesh's mean, where they run), and for the
     organic layout and SMART's: fill, islands, and mean and worst angle and area stretch (uv_info's 1 - min(r, 1/r)).
     Refused, nothing changed: an unknown preset or method, and everything uv_unwrap's seamRules refuse.
@@ -1636,6 +1755,7 @@ def op_unwrap_organic(params):
         raise MifOpError("preset is tube, lathe or creature, got %r. %s" % (preset, tail))
     can_min = "MINIMUM_STRETCH" in {i.identifier for i in
                                     bpy.ops.uv.unwrap.get_rna_type().properties["method"].enum_items}
+    asked = params.get("method") is not None
     method = str(take(params, "method", default="MINIMUM_STRETCH" if can_min else "ANGLE", kind=str)).upper()
     if method not in ("MINIMUM_STRETCH", "ANGLE", "CONFORMAL"):
         raise MifOpError("method is MINIMUM_STRETCH (4.4 and later), ANGLE or CONFORMAL, got %r. %s" % (method, tail))
@@ -1643,7 +1763,7 @@ def op_unwrap_organic(params):
         raise MifOpError("MINIMUM_STRETCH is not in this Blender's unwrap (it arrived in 4.4) - pass method ANGLE. %s"
                          % tail)
     rule = {"rule": preset}
-    for k in ("axis", "hide", "views", "rays", "tips"):
+    for k in ("axis", "hide", "views", "rays", "tips", "limbs"):
         if params.get(k) is not None:
             rule[k] = params[k]
     margin = take_float(params, "margin", default=0.02)
@@ -1673,10 +1793,25 @@ def op_unwrap_organic(params):
         sub["uvLayer"] = layer
     r = op_uv_unwrap(sub)
     name = r.get("activeLayer") or layer
+    # A SOLVE THAT COLLAPSES FACES IS NOT A LAYOUT (found 2026-11-29): on 5.3.0 the minimum-stretch unwrap of a creature
+    # with its limbs cut left 482 faces at zero UV area and 69 flipped (angle stretch 13.45 against SMART's 5.11); 5.2.1
+    # left none, and ANGLE on 5.3 left none. So when the method was the default and the solve collapsed or flipped a
+    # face, the part is unwrapped again with ANGLE and the reply says why (methodFallback). An asked method is kept.
+    fallback = None
+    if method == "MINIMUM_STRETCH" and not asked:
+        bad = _uv_degenerate(obj, layer or name)
+        if bad[0] or bad[1]:
+            fallback = {"from": "MINIMUM_STRETCH", "collapsedFaces": bad[0], "flippedFaces": bad[1]}
+            method = "ANGLE"
+            r = op_uv_unwrap(dict(sub, method="ANGLE"))
+            name = r.get("activeLayer") or layer
+            fallback["after"] = dict(zip(("collapsedFaces", "flippedFaces"), _uv_degenerate(obj, layer or name)))
     organic = _organic_measure(obj, layer or name)
     out = {"object": obj.name, "preset": preset, "method": method, "layer": layer or name,
            "seams": ((r.get("seams") or {}).get("rules") or [None])[0], "seamEdges": (r.get("seams") or {}).get(
                "seamEdgesNow"), "organic": organic, "smart": smart}
+    if fallback is not None:
+        out["methodFallback"] = fallback
     if smart is not None:
         out["againstSmart"] = {
             "fill": round(organic["fill"] - smart["fill"], 4),

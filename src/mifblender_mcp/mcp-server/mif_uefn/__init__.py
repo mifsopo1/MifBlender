@@ -1,3 +1,4 @@
+# Copyright 2026 Mifsopo. All Rights Reserved.
 """UEFN (Unreal Editor for Fortnite) - MifBridge's UEFN backend, preview in 1.4.0.
 
     epic      a client for Epic's UEFN MCP (Streamable HTTP): the bootstrap that installs the listener, and status

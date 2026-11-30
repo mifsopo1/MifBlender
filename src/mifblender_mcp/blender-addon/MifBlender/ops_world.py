@@ -19,8 +19,45 @@ from .ops_common import (MifOpError, exclude_rows, finite_float, finite_floats, 
 
 _WORLD_KEYS = {
     "name", "color", "backgroundColor", "strength", "hdri", "hdriPath",
-    "rotation", "mistUse", "mistStart", "mistDepth", "useAsLight", "sun", "probeResolution",
+    "rotation", "mistUse", "mistStart", "mistDepth", "useAsLight", "sun", "probeResolution", "rayVisibility",
 }
+
+# THE WORLD'S RAY VISIBILITY, ONE FLAG PER RAY (2026-11-29). useAsLight writes diffuse and glossy together; the camera
+# flag (a lit world the camera does not see), transmission, volume scatter and shadow had no key. World.cycles_visibility
+# carries all six on 3.6.23 to 5.2.1 (read off the type). MEASURED 2026-11-29 (Cycles and EEVEE, a world of 0.3 behind
+# nothing): camera off rendered the background 0.0 in Cycles on every build and changed nothing in EEVEE (0.3).
+_RAY_KEYS = {"camera": "camera", "diffuse": "diffuse", "glossy": "glossy", "transmission": "transmission",
+             "scatter": "scatter", "shadow": "shadow"}
+
+
+def _parse_rays(params):
+    """[(attribute, bool)] for rayVisibility, every key checked before anything is written."""
+    raw = params.get("rayVisibility")
+    if raw is None:
+        return []
+    if not isinstance(raw, dict) or not raw:
+        raise MifOpError("rayVisibility is {camera, diffuse, glossy, transmission, scatter, shadow: bool}, not %r. "
+                         "NOTHING was changed." % (raw,))
+    unknown = sorted(k for k in raw if k not in _RAY_KEYS)
+    if unknown:
+        raise MifOpError("rayVisibility has no key %s - it takes %s. NOTHING was changed."
+                         % (", ".join(unknown), ", ".join(sorted(_RAY_KEYS))))
+    if "useAsLight" in params and ("diffuse" in raw or "glossy" in raw):
+        raise MifOpError("useAsLight sets the diffuse and glossy rays and rayVisibility names them too - two answers "
+                         "to one question. Send one. NOTHING was changed.")
+    out = []
+    for k, v in raw.items():
+        if not isinstance(v, bool):
+            raise MifOpError("rayVisibility.%s is true or false, not %r. NOTHING was changed." % (k, v))
+        out.append((_RAY_KEYS[k], v))
+    return out
+
+
+def _ray_state(world):
+    vis = getattr(world, "cycles_visibility", None)
+    if vis is None:
+        return None
+    return {k: bool(getattr(vis, a)) for k, a in sorted(_RAY_KEYS.items())}
 
 # THE WORLD'S SUN AND PROBE RESOLUTION (EEVEE from 4.2): on bpy.types.World on 4.4.0 and 5.2.1, absent on 3.6.23
 # (measured 2026-10-04). sun_threshold defaults to 10: world light above it is extracted into a sun of its own, with a
@@ -218,6 +255,9 @@ def op_set_world(params):
       rotation (float)                  radians, Z rotation of the HDRI
       mistUse / mistStart / mistDepth   the scene mist pass
       useAsLight (bool)                 whether the world contributes to lighting at all
+      rayVisibility {camera, diffuse, glossy, transmission, scatter, shadow: bool}
+                                        the world's Cycles ray visibility one ray at a time - camera false keeps
+                                        the light and renders the background black (Cycles only, measured)
     """
     reject_unknown(params, _WORLD_KEYS, "set_world")
 
@@ -269,6 +309,7 @@ def op_set_world(params):
         md = take_float(params, "mistDepth", default=None)
     except MifOpError as exc:
         raise MifOpError("%s NOTHING was changed." % str(exc).rstrip("."))
+    ray_writes = _parse_rays(params)
     try:
         sun_writes = _parse_sun(params)
     except MifOpError as exc:
@@ -351,6 +392,10 @@ def op_set_world(params):
         if hasattr(sc.world, "cycles_visibility"):
             sc.world.cycles_visibility.diffuse = want_light
             sc.world.cycles_visibility.glossy = want_light
+    rays_before = _ray_state(sc.world) if ray_writes else None
+    if ray_writes and has_vis:
+        for attr, val in ray_writes:
+            setattr(sc.world.cycles_visibility, attr, val)
     if want_mist is not None:
         sc.world.mist_settings.use_mist = want_mist
     if ms is not None:
@@ -388,7 +433,15 @@ def op_set_world(params):
             # to report - see useAsLightNote.
             "useAsLight": (bool(sc.world.cycles_visibility.diffuse
                                 and sc.world.cycles_visibility.glossy) if has_vis else None),
+            "rayVisibility": _ray_state(sc.world) if ray_writes else None,
         },
+        "rayVisibilityBefore": rays_before,
+        "rayVisibilityNote": (("this Blender has no world cycles_visibility (Cycles is not loaded), so rayVisibility had "
+                               "nothing to set and NOTHING was changed by it.") if (ray_writes and not has_vis) else
+                              ("the world's ray visibility is read by Cycles; %s does not read it (camera off changed no "
+                               "pixel in EEVEE, measured). Stored, and applies under Cycles."
+                               % bpy.context.scene.render.engine)
+                              if (ray_writes and "EEVEE" in bpy.context.scene.render.engine) else None),
         "useAsLightNote": ("this Blender has no world cycles_visibility (Cycles is not loaded), so "
                            "useAsLight had nothing to set and NOTHING was changed by it.")
         if (asked_light and not has_vis) else None,

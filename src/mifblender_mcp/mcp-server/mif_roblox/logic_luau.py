@@ -1,3 +1,4 @@
+# Copyright 2026 Mifsopo. All Rights Reserved.
 """Luau sources for the game-logic checks (domain_logic.py): the DataStore stand-in, the census and self-test runners,
 the remote fuzzer, and the save, action, once-per-player prompt and economy templates rbx_script_scaffold writes.
 

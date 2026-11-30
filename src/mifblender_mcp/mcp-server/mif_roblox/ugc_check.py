@@ -1,3 +1,4 @@
+# Copyright 2026 Mifsopo. All Rights Reserved.
 """Avatar-item rules checked in Blender, before anything is uploaded (bl_roblox_ugc_check).
 
 The limits are Roblox's own, as Studio validates them: AvatarCreationService:GetValidationRules, stored per Studio build

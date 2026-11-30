@@ -1,3 +1,4 @@
+# Copyright 2026 Mifsopo. All Rights Reserved.
 """The Unity backend's MCP side: _unity(), the one choke point, the classifier that tells reloading from dead, and the uy_* tools.
 
 A sibling of server.py rather than part of it: server.py loads this in main(), never at import, and holds every tool back, so an Unreal or a Blender session's
@@ -933,6 +934,78 @@ def uy_get_object(target: dict) -> dict:
 def uy_scene_bounds(root: dict = None, scene: str = None, source: str = None, includeInactive: bool = None) -> dict:
     "The world box round what the loaded scenes, one scene or one root object's subtree draw (source renderers, the default) or collide with (source colliders), with the count, the skipped and the five largest contributors; includeInactive counts disabled ones and inactive objects too. Nothing to measure fails. Read only."
     return _unity("scene_bounds", root=root, scene=scene, source=source, includeInactive=includeInactive)
+
+
+# ---- 1.5 growth batch A: scene ergonomics (SceneToolsEndpoints.cs)
+def uy_objects_group(targets: list, name: str, parent: dict = None, pivot: str = None) -> dict:
+    "Put several GameObjects of one scene under a new empty parent placed at their center (pivot center, the default), the first one or the origin; world positions stay. Undoable, read back."
+    return _unity("objects_group", targets=targets, name=name, parent=parent, pivot=pivot)
+
+
+def uy_objects_align(targets: list, axis: str, mode: str) -> dict:
+    "Line GameObjects up on one world axis by their pivots: min, max, center, first, or distribute evenly between the outermost two. Undoable, read back per object."
+    return _unity("objects_align", targets=targets, axis=axis, mode=mode)
+
+
+def uy_objects_snap_ground(targets: list, maxDistance: float = None, offset: float = None, useBounds: bool = None, alignToNormal: bool = None) -> dict:
+    "Drop GameObjects onto the first collider straight below (their own and triggers ignored): the bottom of their drawn bounds, or the pivot with useBounds false, lands on the hit plus offset. Objects with nothing below are listed in missed. Needs 3D physics. Undoable, read back."
+    return _unity("objects_snap_ground", targets=targets, maxDistance=maxDistance, offset=offset, useBounds=useBounds, alignToNormal=alignToNormal)
+
+
+def uy_objects_scatter(source: dict, count: int, center: list, size: list, seed: int = None, minDistance: float = None, randomYaw: bool = None, scale: list = None,
+                       parent: dict = None, snapToGround: bool = None) -> dict:
+    "Scatter copies of a prefab or a scene object over a rectangle [x,z] round center, seeded (same seed, same layout), with a minimum spacing, random yaw and a [min,max] scale; snapToGround drops each onto colliders. Undoable, read back: count, area, smallest spacing."
+    return _unity("objects_scatter", source=source, count=count, center=center, size=size, seed=seed, minDistance=minDistance, randomYaw=randomYaw, scale=scale, parent=parent, snapToGround=snapToGround)
+
+
+def uy_objects_array(target: dict, count: int, mode: str = None, offset: list = None, rotationStep: list = None, center: list = None, axis: list = None, angle: float = None) -> dict:
+    "Copies of a GameObject in a line (offset and rotationStep per copy) or round a circle (mode radial: center, axis, angle spanned). Prefab instances stay instances; copies are siblings. Undoable, read back."
+    return _unity("objects_array", target=target, count=count, mode=mode, offset=offset, rotationStep=rotationStep, center=center, axis=axis, angle=angle)
+
+
+def uy_objects_replace(targets: list, prefab: dict, keepName: bool = None, keepScale: bool = None, moveChildren: bool = None) -> dict:
+    "Replace GameObjects with instances of a prefab at the same parent, sibling index, world position and rotation (and scale unless keepScale false); the old ones are deleted, their children moved over with moveChildren. Undoable, read back."
+    return _unity("objects_replace", targets=targets, prefab=prefab, keepName=keepName, keepScale=keepScale, moveChildren=moveChildren)
+
+
+def uy_missing_scripts_find(scene: str = None, folder: str = None, scenes: bool = None, limit: int = None) -> dict:
+    "Every GameObject with a missing-script component in the loaded scenes and, with folder, in the prefabs under it: path and count. Zero after scanning is the answer; scanning nothing fails. Read only."
+    return _unity("missing_scripts_find", scene=scene, folder=folder, scenes=scenes, limit=limit)
+
+
+def uy_missing_scripts_remove(target: dict, recursive: bool = None) -> dict:
+    "Remove missing-script components from a scene GameObject and, unless recursive false, everything under it. Ones a prefab instance gets from its prefab read back as left. Undoable, read back."
+    return _unity("missing_scripts_remove", target=target, recursive=recursive)
+
+
+def uy_missing_references_find(scene: str = None, root: dict = None, folder: str = None, limit: int = None) -> dict:
+    "Every object-reference field pointing at something deleted (Unity's Missing) in the loaded scenes, under root, or with folder in the prefabs and .asset files there. Zero after scanning is the answer; scanning nothing fails. Read only."
+    return _unity("missing_references_find", scene=scene, root=root, folder=folder, limit=limit)
+
+
+def uy_scene_move_objects(targets: list, scene: str) -> dict:
+    "Move GameObjects into another loaded scene, taking ones with a parent to the root first at the same world position. Both scenes follow the path rule. Undoable, read back."
+    return _unity("scene_move_objects", targets=targets, scene=scene)
+
+
+def uy_scene_merge(source: str, destination: str) -> dict:
+    "Merge one loaded scene into another: the source's roots move into the destination and the source closes (its file is unchanged). Not undoable. Read back."
+    return _unity("scene_merge", source=source, destination=destination)
+
+
+def uy_scene_lint(scene: str = None, rules: list = None, limit: int = None) -> dict:
+    "Check the loaded scenes for missing scripts and references, duplicate sibling names, zero or negative scale, empty objects, renderers with no material, mesh filters with no mesh, extra AudioListeners or MainCameras, no camera. An empty scene fails. Read only."
+    return _unity("scene_lint", scene=scene, rules=rules, limit=limit)
+
+
+def uy_scene_snapshot(name: str, scene: str = None) -> dict:
+    "Record the loaded scenes (or one) as they are: every GameObject and component with its visible serialized values, into Library/MifBridge/scene_snapshots/<name>.json; the newest 20 are kept. Compare later with uy_scene_snapshot_diff."
+    return _unity("scene_snapshot", name=name, scene=scene)
+
+
+def uy_scene_snapshot_diff(name: str, against: str = None, limit: int = None) -> dict:
+    "What changed since a scene snapshot, against a later snapshot or the live scene: objects and components added and removed, and every serialized value that differs, before and after. No change is count 0. Read only."
+    return _unity("scene_snapshot_diff", name=name, against=against, limit=limit)
 
 
 def uy_create_gameobject(name: str, parent: dict = None, primitive: str = None, position: list = None) -> dict:
@@ -2718,6 +2791,136 @@ def uy_cinemachine_evaluate(target: dict = None, steps: int = None, deltaTime: f
     return _unity("cinemachine_evaluate", target=target, steps=steps, deltaTime=deltaTime, reset=reset, keep=keep)
 
 
+def _cm_ref(v):
+    "An object reference a Cinemachine row may clear: the string none sends a null."
+    return NULL if v == "none" else v
+
+
+def uy_cinemachine_camera_set(target: dict, follow: dict = None, lookAt: dict = None, settings: dict = None, list: bool = None, evaluate: bool = None) -> dict:
+    "Change an existing Cinemachine camera or manager: follow and lookAt ({path|id}, or \"none\" to clear) and its own fields by C# name in settings (Priority.Value, OutputChannel, Lens.FieldOfView...), each read back, then solved once. list:true answers every settable name."
+    return _unity("cinemachine_camera_set", target=target, follow=_cm_ref(follow), lookAt=_cm_ref(lookAt), settings=settings, list=list, evaluate=evaluate)
+
+
+def uy_cinemachine_component_set(target: dict, stage: str, type: str = None, settings: dict = None, list: bool = None, evaluate: bool = None) -> dict:
+    "Put, replace or remove a CinemachineCamera's body or aim component (body follow|orbitalFollow|thirdPersonFollow|positionComposer|hardLockToTarget, aim rotationComposer|hardLookAt|panTilt|rotateWithFollowTarget, none removes) and set its fields by C# name, read back, then solved once."
+    return _unity("cinemachine_component_set", target=target, stage=stage, type=type, settings=settings, list=list, evaluate=evaluate)
+
+
+def uy_cinemachine_cameras_get(root: dict = None, includeInactive: bool = None, settings: bool = None, limit: int = None) -> dict:
+    "Every Cinemachine virtual camera in the loaded scenes or under root: type, priority, channel, live state, targets, lens, parent manager, pipeline components and extensions (every field with settings:true), and each brain's active camera. None found fails. Read only."
+    return _unity("cinemachine_cameras_get", root=root, includeInactive=includeInactive, settings=settings, limit=limit)
+
+
+def uy_cinemachine_blends_set(target: dict, blends: list, mode: str = None, asset: str = None) -> dict:
+    "Custom blends [{from, to, style, time}] between named cameras (ANY CAMERA as a wildcard) written to a CinemachineBlenderSettings asset (made in scratch when the brain or manager has none) and assigned. Read back through Cinemachine's own lookup per pair."
+    return _unity("cinemachine_blends_set", target=target, blends=blends, mode=mode, asset=asset)
+
+
+def uy_cinemachine_target_group_set(target: dict = None, create: dict = None, members: list = None, mode: str = None, settings: dict = None, list: bool = None) -> dict:
+    "Make (create {name, parent, position}) or change a CinemachineTargetGroup: members [{target, weight, radius}] replaced, added or removed, PositionMode/RotationMode/UpdateMethod by settings. Read back member by member; answers the bounding sphere and box."
+    return _unity("cinemachine_target_group_set", target=target, create=create, members=members, mode=mode, settings=settings, list=list)
+
+
+def uy_cinemachine_spline_dolly_set(target: dict, spline: dict = None, position: float = None, units: str = None, autoDolly: str = None, autoDollySettings: dict = None, settings: dict = None,
+                                    list: bool = None, evaluate: bool = None) -> dict:
+    "Put or change a CinemachineSplineDolly body on a CinemachineCamera: the SplineContainer, position and units (Distance|Normalized|Knot), autoDolly none|fixedSpeed|nearestPointToTarget, other fields by settings. Solved once: the camera's position, the spline's point there and the gap."
+    return _unity("cinemachine_spline_dolly_set", target=target, spline=spline, position=position, units=units, autoDolly=autoDolly, autoDollySettings=autoDollySettings, settings=settings,
+                  list=list, evaluate=evaluate)
+
+
+def uy_cinemachine_confiner_set(target: dict, kind: str, remove: bool = None, boundingShape: dict = None, settings: dict = None, list: bool = None, evaluate: bool = None) -> dict:
+    "Add, change or remove a 3d (Collider volume) or 2d (Collider2D shape, baked in the call) confiner on a Cinemachine camera, fields by settings. Solved once: answers the camera's position and whether it is inside the shape's bounds. Needs the physics module for it."
+    return _unity("cinemachine_confiner_set", target=target, kind=kind, remove=remove, boundingShape=boundingShape, settings=settings, list=list, evaluate=evaluate)
+
+
+def uy_cinemachine_deoccluder_set(target: dict, remove: bool = None, settings: dict = None, list: bool = None, evaluate: bool = None) -> dict:
+    "Add, change or remove a CinemachineDeoccluder on a Cinemachine camera (CollideAgainst, IgnoreTag, MinimumDistanceFromTarget, AvoidObstacles.*, ShotQualityEvaluation.* by settings). Solved once: the pose, the distance to the target and whether it is still obscured."
+    return _unity("cinemachine_deoccluder_set", target=target, remove=remove, settings=settings, list=list, evaluate=evaluate)
+
+
+def uy_cinemachine_impulse_set(target: dict, role: str, remove: bool = None, settings: dict = None, list: bool = None, fire: dict = None) -> dict:
+    "Add, change or remove an impulse source (any object) or listener (a camera's extension), fields by settings. fire {velocity, at, sampleAt, after} on a source raises one impulse, samples the signal after a short wait and clears the queue."
+    return _unity("cinemachine_impulse_set", target=target, role=role, remove=remove, settings=settings, list=list, fire=fire)
+
+
+def uy_cinemachine_manager_create(kind: str, name: str = None, parent: dict = None, position: list = None, children: list = None, newChildren: int = None, weights: list = None,
+                                  instructions: list = None, animatedTarget: dict = None, settings: dict = None, evaluate: bool = None) -> dict:
+    "Create a Cinemachine camera manager (mixing|clearShot|stateDriven|sequencer) over existing cameras or newChildren, with weights (mixing) or instructions (sequencer {child, hold, blend}; stateDriven {state, child, activateAfter, minDuration}). Read back; answers the live child."
+    return _unity("cinemachine_manager_create", kind=kind, name=name, parent=parent, position=position, children=children, newChildren=newChildren, weights=weights,
+                  instructions=instructions, animatedTarget=animatedTarget, settings=settings, evaluate=evaluate)
+
+
+def uy_cinemachine_noise_set(target: dict, remove: bool = None, profile: dict = None, createProfile: dict = None, settings: dict = None, list: bool = None, sample: list = None) -> dict:
+    "Add, change or remove a CinemachineCamera's noise (BasicMultiChannelPerlin): a NoiseSettings profile or a new one from octaves (createProfile {path, position, orientation}), AmplitudeGain/FrequencyGain/PivotOffset by settings. sample [t1, t2] answers how far the pose moved."
+    return _unity("cinemachine_noise_set", target=target, remove=remove, profile=profile, createProfile=createProfile, settings=settings, list=list, sample=sample)
+
+
+# ------------------------------------------------------------------ 1.5 growth batch I: Addressables
+def uy_addr_settings_get() -> dict:
+    "The project's Addressables settings: where they live, each group with its entry count and schema settings (bundle mode, compression, build and load path variables, static content), labels, profiles with the active one's variables, the play mode script and the content state file. initialized:false when there are none yet. Read only. Needs com.unity.addressables."
+    return _unity("addr_settings_get")
+
+
+def uy_addr_settings_init(folder: str = None, defaultGroups: bool = None) -> dict:
+    "Create the project's Addressables settings in a folder under Assets (default Assets/AddressableAssetsData; Assets/_Mif/... keeps later group writes in scratch) and register them as the project's default. Gated, full mode only: registering always writes Assets/AddressableAssetsData/DefaultObject.asset. Refused already-initialized when settings exist."
+    return _unity("addr_settings_init", folder=folder, defaultGroups=defaultGroups)
+
+
+def uy_addr_group_create(name: str, template: str = None, setDefault: bool = None, settings: dict = None) -> dict:
+    "Create an Addressables group, packed (bundled and content-update schemas, the default) or empty, optionally the default group, with schema settings by C# name (BundleMode, Compression, IncludeInBuild, StaticContent, BuildPath and LoadPath by profile variable name) checked first and read back. Not undoable."
+    return _unity("addr_group_create", name=name, template=template, setDefault=setDefault, settings=settings)
+
+
+def uy_addr_group_set(group: str, rename: str = None, setDefault: bool = None, settings: dict = None, list: bool = None) -> dict:
+    "Rename an Addressables group, make it the default, or set its schema settings by C# name, each checked first and read back; list:true answers every setting with its kind and value and writes nothing. Not undoable."
+    return _unity("addr_group_set", group=group, rename=rename, setDefault=setDefault, settings=settings, list=list)
+
+
+def uy_addr_group_delete(group: str, moveEntriesTo: str = None, removeEntries: bool = None) -> dict:
+    "Delete an Addressables group and its asset, moving its entries to another group first (moveEntriesTo) or removing them (removeEntries). The default group, and a group with entries and neither option, are refused. Read back: the group and its file gone, moved entries in their new group."
+    return _unity("addr_group_delete", group=group, moveEntriesTo=moveEntriesTo, removeEntries=removeEntries)
+
+
+def uy_addr_entry_set(assets: list, group: str = None, addresses: list = None, labels: list = None, removeLabels: list = None, remove: bool = None) -> dict:
+    "Make assets (paths or {guid}) addressable in a group, default the default group, or move them there; set their addresses (one per asset, in order), put on or take off labels (missing labels are made), or make them not addressable with remove. The assets are only read. Each entry read back by guid."
+    return _unity("addr_entry_set", assets=assets, group=group, addresses=addresses, labels=labels, removeLabels=removeLabels, remove=remove)
+
+
+def uy_addr_entries_get(group: str = None, label: str = None, addressContains: str = None, type: str = None, limit: int = None) -> dict:
+    "The addressable entries, filtered by group, label, address text or main asset type: address, guid, path, group, labels, type. A group or label that does not exist is refused; no group to scan fails. Read only."
+    return _unity("addr_entries_get", group=group, label=label, addressContains=addressContains, type=type, limit=limit)
+
+
+def uy_addr_labels_set(add: list = None, remove: list = None, rename: dict = None) -> dict:
+    "Add, remove or rename the project's Addressables labels: a removed label comes off every entry, a rename {from, to} moves every entry to the new name. Read back from the settings and the entries. Not undoable."
+    return _unity("addr_labels_set", add=add, remove=remove, rename=rename)
+
+
+def uy_addr_profile_set(profile: str = None, create: bool = None, copyFrom: str = None, values: dict = None, createVariables: dict = None, setActive: bool = None, remove: bool = None) -> dict:
+    "Create, change, activate or remove an Addressables profile: variable values set (new variables made with createVariables) and read back raw and evaluated, the active profile set. Not undoable."
+    return _unity("addr_profile_set", profile=profile, create=create, copyFrom=copyFrom, values=values, createVariables=createVariables, setActive=setActive, remove=remove)
+
+
+def uy_addr_build(mode: str = None, clean: bool = None, contentStatePath: str = None, buildRemoteCatalog: bool = None, timeoutSeconds: float = 3600) -> dict:
+    "Build the project's Addressables content, mode new or update (a content update against the saved content state), and read back every bundle on disk with its size and the content state file. Gated, full mode only: bundles go under Library and wherever a group's build path points. A failed build answers ok:false with its error."
+    return _unity("addr_build", _timeout=timeoutSeconds, mode=mode, clean=clean, contentStatePath=contentStatePath, buildRemoteCatalog=buildRemoteCatalog)
+
+
+def uy_addr_analyze_run(rules: list = None, timeoutSeconds: float = 1800) -> dict:
+    "Run Addressables' Analyze rules for duplicated dependencies (bundleDupes, the default; resourcesDupes; sceneDupes) and answer each rule's results and issue count. Fixes are not applied."
+    return _unity("addr_analyze_run", _timeout=timeoutSeconds, rules=rules)
+
+
+def uy_addr_content_update_check(contentStatePath: str = None, withDependencies: bool = None) -> dict:
+    "Which addressable entries changed since the saved content state (the last addr_build), in groups marked static content, with the entries that depend on them. No content state file is refused no-content-state. Read only."
+    return _unity("addr_content_update_check", contentStatePath=contentStatePath, withDependencies=withDependencies)
+
+
+def uy_addr_load_test(address: str, timeoutMs: int = None) -> dict:
+    "Load one address through the Addressables runtime in the editor (no play mode needed), check the object is its entry's main asset by name and type, and release it. An address no entry has is refused before any load."
+    return _unity("addr_load_test", address=address, timeoutMs=timeoutMs)
+
+
 def uy_recorder_settings_create(path: str, recorders: list, range: dict = None, frameRate: float = None, playback: str = None, capFrameRate: bool = None, exitPlayMode: bool = None) -> dict:
     "Create a Recorder settings file with movie and image-sequence recorders (input, size, format, output under Assets/_Mif or Recordings/) and a range. Works without graphics. Read back from the file."
     return _unity("recorder_settings_create", path=path, recorders=recorders, range=range, frameRate=frameRate, playback=playback, capFrameRate=capFrameRate, exitPlayMode=exitPlayMode)
@@ -2959,6 +3162,107 @@ def uy_run_csharp(code: str) -> dict:
     return _unity("run_csharp", code=code)
 
 
+# ------------------------------------------------------------------ scripts, assembly definitions, menu items, package import (1.5 growth batch G, Gated)
+# Every row is off unless MIF_BRIDGE_ALLOW_SCRIPTS=1 was set at editor launch AND the mode is full. A write answers before Unity compiles and reloads, so the
+# script and asmdef tools wait for that pass by default (waitCompile) and attach what it found as `compile`: the read-back of the code they wrote.
+def _code_marks():
+    st = _unity("compile_status", limit=1)
+    return st.get("finishedPasses") or 0, (uy_status().get("status") or {}).get("domain")
+
+
+def _after_code(marks, r, waitCompile):
+    if waitCompile is False or not r.get("ok") or not r.get("compilePending"):
+        return r
+    passes, domain = marks
+    deadline = time.time() + 2 * RELOAD_WAIT
+    seen = False
+    while time.time() < deadline:
+        st = _unity("compile_status", limit=1)
+        moved = (uy_status().get("status") or {}).get("domain") not in (None, domain) or (st.get("finishedPasses") or 0) > passes
+        if st.get("ok") and moved and not st.get("compiling") and not st.get("updating") and not st.get("errorsPending"):
+            seen = True
+            break
+        time.sleep(0.2)
+    idle = uy_wait_idle(RELOAD_WAIT, 2.0)
+    st = _unity("compile_status", limit=20)
+    r["compile"] = {"passSeen": seen, "settled": bool(idle.get("ok")), "compiles": st.get("failed") is False, "errorCount": st.get("errorCount"), "errors": st.get("errors")}
+    return r
+
+
+def uy_script_validate(path: str, text: str = None, without: bool = None) -> dict:
+    "Gated, off by default (MIF_BRIDGE_ALLOW_SCRIPTS=1 at editor launch, and full mode). Compile a script's whole assembly in a child process with text in its place, as on disk, or without it; every error by file, line and column. Writes nothing to Assets."
+    return _unity("script_validate", path=path, text=text, without=without)
+
+
+def uy_script_create(path: str, text: str = None, template: str = None, className: str = None, namespace: str = None, waitCompile: bool = True) -> dict:
+    "Gated, off by default (MIF_BRIDGE_ALLOW_SCRIPTS=1, full mode). A new C# script under Assets/ from text or a template, written only once its assembly compiles with it; refused with the errors otherwise. Read back by sha256, then the editor's compile is awaited and attached as compile."
+    marks = _code_marks()
+    return _after_code(marks, _unity("script_create", path=path, text=text, template=template, className=className, namespace=namespace), waitCompile)
+
+
+def uy_script_edit(path: str, text: str = None, edits: list = None, expectSha256: str = None, waitCompile: bool = True) -> dict:
+    "Gated, off by default (MIF_BRIDGE_ALLOW_SCRIPTS=1, full mode). Change a script by whole text or exact find-and-replace edits; the new text must compile first, the old file is backed up (uy_script_restore). Read back by sha256, compile attached."
+    marks = _code_marks()
+    return _after_code(marks, _unity("script_edit", path=path, text=text, edits=edits, expectSha256=expectSha256), waitCompile)
+
+
+def uy_script_delete(path: str, force: bool = None, waitCompile: bool = True) -> dict:
+    "Gated, off by default (MIF_BRIDGE_ALLOW_SCRIPTS=1, full mode). Delete a script after backing it and its .meta up; refused when its assembly would not compile without it, unless force. Read back gone, compile attached."
+    marks = _code_marks()
+    return _after_code(marks, _unity("script_delete", path=path, force=force), waitCompile)
+
+
+def uy_script_restore(backupId: str = None, path: str = None, limit: int = None, force: bool = None, waitCompile: bool = True) -> dict:
+    "Gated, off by default (MIF_BRIDGE_ALLOW_SCRIPTS=1, full mode). List the script and asmdef backups newest first, or put one back at its path with its GUID (a script once it compiles, unless force). Compile attached."
+    marks = _code_marks() if backupId else None
+    r = _unity("script_restore", backupId=backupId, path=path, limit=limit, force=force)
+    return _after_code(marks, r, waitCompile) if backupId else r
+
+
+def uy_asmdef_create(path: str, name: str = None, rootNamespace: str = None, references: list = None, includePlatforms: list = None, excludePlatforms: list = None,
+                     allowUnsafeCode: bool = None, autoReferenced: bool = None, noEngineReferences: bool = None, defineConstraints: list = None, versionDefines: list = None,
+                     overrideReferences: bool = None, precompiledReferences: list = None, allowMove: bool = None, waitCompile: bool = True) -> dict:
+    "Gated, off by default (MIF_BRIDGE_ALLOW_SCRIPTS=1, full mode). Write an assembly definition under Assets/; taken names, unknown references or platforms refuse, and scripts it would take from their assembly need allowMove. Read back from disk, compile attached."
+    marks = _code_marks()
+    return _after_code(marks, _unity("asmdef_create", path=path, name=name, rootNamespace=rootNamespace, references=references, includePlatforms=includePlatforms,
+                                     excludePlatforms=excludePlatforms, allowUnsafeCode=allowUnsafeCode, autoReferenced=autoReferenced, noEngineReferences=noEngineReferences,
+                                     defineConstraints=defineConstraints, versionDefines=versionDefines, overrideReferences=overrideReferences,
+                                     precompiledReferences=precompiledReferences, allowMove=allowMove), waitCompile)
+
+
+def uy_asmdef_set(path: str = None, assembly: str = None, set: dict = None, addReferences: list = None, removeReferences: list = None, waitCompile: bool = True) -> dict:
+    "Gated, off by default (MIF_BRIDGE_ALLOW_SCRIPTS=1, full mode). Read an assembly definition with what the compile pipeline knows of it, or change its fields or references after a backup. Read back from disk, compile attached."
+    marks = _code_marks() if (set or addReferences or removeReferences) else None
+    r = _unity("asmdef_set", path=path, assembly=assembly, set=set, addReferences=addReferences, removeReferences=removeReferences)
+    return _after_code(marks, r, waitCompile) if marks else r
+
+
+def uy_menu_item_execute(item: str) -> dict:
+    "Gated, off by default (MIF_BRIDGE_ALLOW_SCRIPTS=1, full mode). Run one editor menu item, only if it is on the allowlist (a fixed create, select and refresh list, plus the person's MIF_BRIDGE_MENU_ALLOWLIST file); anything else is refused by name. Answers what changed in the scene."
+    return _unity("menu_item_execute", item=item)
+
+
+def uy_unitypackage_import(path: str, confirm: str = None, overwrite: bool = None, check: bool = None, waitImport: bool = True) -> dict:
+    "Gated, off by default (MIF_BRIDGE_ALLOW_SCRIPTS=1, full mode). Without confirm, list what a .unitypackage would add (paths, GUIDs, code, files it replaces) and a listingSha256; with confirm set to that hash, import it with no dialog and read every file back once Unity's queued import ends (check reads the last import)."
+    r = _unity("unitypackage_import", path=path, confirm=confirm, overwrite=overwrite, check=check)
+    if not (waitImport and confirm and r.get("ok") and r.get("pending")):
+        return r
+    deadline = time.time() + max(600.0, 2 * RELOAD_WAIT)
+    c = r
+    while time.time() < deadline:
+        time.sleep(0.5)
+        c = _unity("unitypackage_import", path=path, check=True)
+        if c.get("ok") and not c.get("pending"):
+            break
+    uy_wait_idle(RELOAD_WAIT, 2.0)
+    c = _unity("unitypackage_import", path=path, check=True)
+    for k in ("state", "by", "error", "present", "missing", "verified", "pending"):
+        if k in c:
+            r[k] = c[k]
+    r["waited"] = True
+    return r
+
+
 # ------------------------------------------------------------------ navigation, audio, video, 2D (1.5 batch 8)
 def uy_navmesh_info(bounds: dict = None, includeTriangles: bool = None, areaNames: bool = None) -> dict:
     "The loaded navmesh as numbers: triangles, area in square meters, bounds, area by nav area, and the NavMeshSurfaces. No navmesh fails empty:true. Read only."
@@ -3160,8 +3464,88 @@ SEND_IMPORT_WAIT = float(os.environ.get("MIF_UNITY_IMPORT_WAIT", "1800"))     # 
 _SEND_NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 
+def _send_material_plan(name, rows):
+    """{slot: (path, properties, keywords, notes)} for the URP Lit material each exported Blender material needs, from
+    export_material_textures' rows: each map's own unity.property and keyword, the URP constants, the base colour, the
+    cut-out or blend, and the face culling. FOUND 2026-11-27: the send wrote the maps and named each one's property but
+    made no material, so every surface rendered with the importer's white default."""
+    plan = {}
+    for row in rows or []:
+        slot = row.get("material")
+        if not isinstance(slot, str) or not slot:
+            continue
+        props, keys, notes = {}, [], []
+        for m in row.get("maps") or []:
+            u = m.get("unity") or {}
+            if u.get("property") and m.get("file"):
+                props[u["property"]] = {"asset": "Assets/_Mif/%s/Textures/%s" % (name, os.path.basename(m["file"]))}
+                if u.get("keyword"):
+                    keys.append(u["keyword"])
+        for k, v in (row.get("urp") or {}).items():
+            if k.startswith("_") and isinstance(v, (int, float)):
+                props[k] = float(v)
+        c = row.get("constants") or {}
+        if isinstance(c.get("baseColor"), list) and len(c["baseColor"]) >= 3:
+            props["_BaseColor"] = [float(x) for x in c["baseColor"][:3]] + [float(c.get("opacity", 1.0))]
+        if isinstance(c.get("emissive"), list) and len(c["emissive"]) >= 3:
+            props["_EmissionColor"] = [float(x) for x in c["emissive"][:3]] + [1.0]
+            keys.append("_EMISSION")
+        mode = row.get("blendMode")
+        if mode == "Masked":
+            props.update({"_AlphaClip": 1.0, "_Cutoff": 0.5})
+            keys.append("_ALPHATEST_ON")
+            notes.append("alpha cut-out: _AlphaClip on at _Cutoff 0.5")
+        elif mode == "Translucent":
+            props.update({"_Surface": 1.0, "_Blend": 0.0})
+            keys.append("_SURFACE_TYPE_TRANSPARENT")
+            notes.append("translucent: Surface Transparent, Blend Alpha")
+        if row.get("backfaceCulling") is False:
+            props["_Cull"] = 0.0
+            notes.append("both faces drawn (_Cull Off): the Blender material does not cull back faces")
+        plan[slot] = ("Assets/_Mif/%s/M_%s.mat" % (name, re.sub(r"[^A-Za-z0-9_-]", "_", slot)), props,
+                      list(dict.fromkeys(keys)), notes)
+    return plan
+
+
+def _send_materials(name, asset, rows):
+    """Build the plan's materials, remap the model's slots to them and read the remap back. -> (report, problem or None)."""
+    rp = uy_rp_info()
+    pipeline = str(rp.get("pipeline") or rp.get("name") or "")
+    if rp.get("ok") is False:
+        return {"built": False}, "the render pipeline could not be read: %s" % rp.get("error")
+    if "URP" not in pipeline.upper() and "UNIVERSAL" not in pipeline.upper():
+        return {"built": False, "pipeline": pipeline,
+                "note": "no material built: this project's pipeline is %s, and the maps' properties are URP Lit's" % (pipeline or "unknown")}, None
+    plan = _send_material_plan(name, rows)
+    if not plan:
+        return {"built": False, "note": "no exported material to build"}, None
+    made, mapping, problems = [], {}, []
+    for slot, (path, props, keys, notes) in plan.items():
+        r = uy_material_create(path, properties=props or None, keywords=keys or None)
+        made.append({"slot": slot, "material": path, "properties": sorted(props), "keywords": keys, "notes": notes,
+                     "ok": r.get("ok") is not False, "error": r.get("error")})
+        if r.get("ok") is False:
+            problems.append("%s: %s" % (slot, r.get("error")))
+        else:
+            mapping[slot] = {"asset": path}
+    report = {"built": bool(mapping), "pipeline": pipeline, "materials": made}
+    if not mapping:
+        return report, "no material was made: %s" % "; ".join(problems)
+    rm = uy_model_materials_remap({"asset": asset}, map=mapping)
+    report["remap"] = {k: rm.get(k) for k in ("ok", "error", "remaps", "renderers", "notFound", "materialSlots") if rm.get(k) is not None}
+    if rm.get("ok") is False:
+        problems.append("the model's slots were not remapped: %s" % rm.get("error"))
+    else:
+        # READ BACK: each slot's remap names the material made for it
+        table = json.dumps(rm.get("remaps") or rm.get("remap") or rm)
+        missing = [slot for slot, m in mapping.items() if m["asset"] not in table]
+        if missing:
+            problems.append("the remap read back without %s" % missing)
+    return report, "; ".join(problems) or None
+
+
 def mif_send_to_unity(objects: list, name: str = None, textures: bool = True) -> dict:
-    "Blender to Unity in one call: the named Blender objects are exported with profile unity into Assets/_Mif/<name>/ of the pinned project, with their textures and .meta files, the editor refreshes, and the import is read back: root rotation 0 and scale 1, and the mesh's height against Blender's. Blender and Unity must share a disk."
+    "Blender to Unity in one call: the named Blender objects are exported with profile unity into Assets/_Mif/<name>/ of the pinned project, with their textures and .meta files, the editor refreshes, a URP Lit material per slot is made from the maps (cut-outs clipped, translucent ones transparent, both faces where Blender draws both) and the model's slots remapped to them, and the import is read back: root rotation 0 and scale 1, the remap, and the mesh's height against Blender's. Blender and Unity must share a disk."
     tail = "NOTHING was written."
     if BLENDER is None:
         return {"ok": False, "error": "no Blender transport here: this runs from the MCP server. %s" % tail}
@@ -3215,6 +3599,12 @@ def mif_send_to_unity(objects: list, name: str = None, textures: bool = True) ->
     steps.append("uy_wait_idle")
     if idle.get("ok") is False:
         return dict(out, ok=False, step="uy_wait_idle", error=idle.get("error"), leftBehind=folder, steps=steps)
+    if textures and out.get("materials"):
+        mats, merr = _send_materials(name, out["asset"], out["materials"])
+        steps.append("uy_material_create + uy_model_materials_remap")
+        out["unityMaterials"] = mats
+        if merr:
+            return dict(out, ok=False, step="materials", error=merr, leftBehind=folder, steps=steps)
     # READ BACK, never taken from the export's reply: what the importer made is the claim.
     target = {"asset": out["asset"], "component": "Transform"}
     rot, scale = uy_get_property(target, "m_LocalRotation"), uy_get_property(target, "m_LocalScale")
@@ -3241,6 +3631,630 @@ def mif_send_to_unity(objects: list, name: str = None, textures: bool = True) ->
     if problems:
         return dict(out, ok=False, error="; ".join(problems), leftBehind=folder)
     return out
+
+
+# ------------------------------------------------------------------ 1.5 growth, batch B: pixels, fonts, asset scans, .unitypackage export, lines, trails, particle play state
+
+
+def uy_texture_pixels_get(target: dict, points: list = None, rect: list = None, stats: bool = None, source: str = None) -> dict:
+    "Pixels of a texture as numbers: at [x,y] points, in a rect, or the image's per-channel min, max and mean. From the decoded PNG or JPG file, or the imported texture when readable. y counts from the bottom. Read only."
+    return _unity("texture_pixels_get", target=target, points=points, rect=rect, stats=stats, source=source)
+
+
+def uy_texture_pixels_set(target: dict, pixels: list = None, fills: list = None) -> dict:
+    "Write pixels and filled rectangles into a PNG texture's own file, then reimport. Every pixel of the decoded file is read back against what was computed."
+    return _unity("texture_pixels_set", target=target, pixels=pixels, fills=fills)
+
+
+def uy_texture_procedural_apply(target: dict, pattern: str, colors: list = None, angle: float = None, center: list = None, radius: float = None, scale: float = None,
+                                octaves: int = None, seed: int = None, period: int = None, lineWidth: int = None, rect: list = None, blend: str = None, channels: str = None) -> dict:
+    "Paint a linear or radial gradient, seeded value noise, stripes or a grid into a PNG texture's file, whole or in a rect, blended into chosen channels. Reimported; every pixel read back."
+    return _unity("texture_procedural_apply", target=target, pattern=pattern, colors=colors, angle=angle, center=center, radius=radius, scale=scale, octaves=octaves, seed=seed,
+                  period=period, lineWidth=lineWidth, rect=rect, blend=blend, channels=channels)
+
+
+def uy_texture_resize(target: dict, width: int = None, height: int = None, scale: float = None, filter: str = None) -> dict:
+    "Resize a PNG texture's source file (not its import size) to a width and height or by a scale, bilinear or point. Guid and import settings kept; every pixel read back."
+    return _unity("texture_resize", target=target, width=width, height=height, scale=scale, filter=filter)
+
+
+def uy_texture_channel_pack(path: str, channels: dict, sRGB: bool = None) -> dict:
+    "Pack channels of same-size textures (r, g, b, a or gray, optionally inverted) or constants into one new PNG, a mask map, imported linear by default. Every pixel read back."
+    return _unity("texture_channel_pack", path=path, channels=channels, sRGB=sRGB)
+
+
+def uy_font_import_set(target: dict, settings: dict, check: str = None) -> dict:
+    "Set a .ttf or .otf font's import settings: size, character set, rendering mode, ascent, spacing, padding, font names, included data. Reimported; the importer and the reloaded Font read back."
+    return _unity("font_import_set", target=target, settings=settings, check=check)
+
+
+def uy_asset_unused_find(folder: str = None, roots: list = None, buildScenes: bool = None, resources: bool = None, includeScripts: bool = None, limit: int = None,
+                         maxScan: int = None) -> dict:
+    "Assets under a folder that nothing the enabled build scenes, Resources folders or named roots use, with their sizes. No roots, or nothing to scan, fails. Read only."
+    return _unity("asset_unused_find", _timeout=600, folder=folder, roots=roots, buildScenes=buildScenes, resources=resources, includeScripts=includeScripts, limit=limit,
+                  maxScan=maxScan)
+
+
+def uy_asset_duplicates_find(folder: str = None, filter: str = None, minBytes: int = None, limit: int = None, maxScan: int = None) -> dict:
+    "Assets whose source files are byte for byte the same (MD5), in groups, with the bytes the copies waste. Nothing to scan fails. Read only."
+    return _unity("asset_duplicates_find", _timeout=600, folder=folder, filter=filter, minBytes=minBytes, limit=limit, maxScan=maxScan)
+
+
+def uy_asset_size_report(folder: str = None, groupBy: str = None, top: int = None, runtime: bool = None, maxScan: int = None) -> dict:
+    "Source bytes under a folder by type, extension or folder, and the largest assets; runtime also loads those and measures their editor memory. No assets fails. Read only."
+    return _unity("asset_size_report", _timeout=600, folder=folder, groupBy=groupBy, top=top, runtime=runtime, maxScan=maxScan)
+
+
+def uy_unitypackage_export(assets: list, output: str, includeDependencies: bool = None, recurse: bool = None, overwrite: bool = None) -> dict:
+    "Export assets and folders to a .unitypackage outside Assets, optionally with their dependencies. Gated: full mode only. Read back from the archive's own path list."
+    return _unity("unitypackage_export", _timeout=900, assets=assets, output=output, includeDependencies=includeDependencies, recurse=recurse, overwrite=overwrite)
+
+
+def uy_line_renderer_set(target: dict, add: bool = None, positions: list = None, values: dict = None, widthCurve: dict = None, colorGradient: dict = None,
+                         material: dict = None, simplify: float = None) -> dict:
+    "Add or set a LineRenderer: points, scalar settings by API name, width curve, color gradient, material (another pipeline's refused), Simplify. Read back point by point. Undoable."
+    return _unity("line_renderer_set", target=target, add=add, positions=positions, values=values, widthCurve=widthCurve, colorGradient=colorGradient, material=material,
+                  simplify=simplify)
+
+
+def uy_trail_renderer_set(target: dict, add: bool = None, values: dict = None, widthCurve: dict = None, colorGradient: dict = None, material: dict = None,
+                          clear: bool = None, positions: list = None) -> dict:
+    "Add or set a TrailRenderer: time, vertex distance, emitting and other settings by API name, width curve, color gradient, material; clear it or seed its points. Read back. Undoable."
+    return _unity("trail_renderer_set", target=target, add=add, values=values, widthCurve=widthCurve, colorGradient=colorGradient, material=material, clear=clear,
+                  positions=positions)
+
+
+def uy_line_shape_generate(target: dict, shape: str, into: str = None, segments: int = None, radius: float = None, innerRadius: float = None, sides: int = None,
+                           startAngle: float = None, endAngle: float = None, turns: float = None, length: float = None, amplitude: float = None, wavelength: float = None,
+                           size: list = None, center: list = None, plane: str = None) -> dict:
+    "Generate a circle, arc, polygon, star, spiral, sine, rectangle or line in a plane into a LineRenderer, TrailRenderer or EdgeCollider2D; closed shapes loop. Read back point by point. Undoable."
+    return _unity("line_shape_generate", target=target, shape=shape, into=into, segments=segments, radius=radius, innerRadius=innerRadius, sides=sides, startAngle=startAngle,
+                  endAngle=endAngle, turns=turns, length=length, amplitude=amplitude, wavelength=wavelength, size=size, center=center, plane=plane)
+
+
+def uy_particle_control(target: dict, action: str, withChildren: bool = None, clearOnStop: bool = None, count: int = None) -> dict:
+    "Play, pause, stop, clear, restart a Particle System or emit particles now, in the editor or play mode; answers the state after and whether it is what was asked. Changes nothing saved."
+    return _unity("particle_control", target=target, action=action, withChildren=withChildren, clearOnStop=clearOnStop, count=count)
+# ------------------------------------------------------------------ 1.5 growth batch D: components, prefabs, materials and shaders
+def uy_component_move(target: dict, index: int) -> dict:
+    "Move a component to another index in its GameObject's component list (1 is right after the Transform). Undoable, read back."
+    return _unity("component_move", target=target, index=index)
+
+
+def uy_component_reset(target: dict, paths: list = None) -> dict:
+    "Reset a component's or ScriptableObject's serialized values to a fresh instance's, all or only the given paths: the write diff_vs_default reads. Undoable, read back."
+    return _unity("component_reset", target=target, paths=paths)
+
+
+def uy_component_referrers(target: dict, scene: str = None, includeChildren: bool = None, limit: int = None) -> dict:
+    "Every object-reference field in the loaded scenes that points at a GameObject or component, by component and serialized path. Zero rows after a scan is the answer. Read only."
+    return _unity("component_referrers", target=target, scene=scene, includeChildren=includeChildren, limit=limit)
+
+
+def uy_component_requirements(target: dict = None, type: str = None) -> dict:
+    "A component type's RequireComponent types, DisallowMultipleComponent and ExecuteAlways; on a real component, what its object lacks and what requires it. Read only."
+    return _unity("component_requirements", target=target, type=type)
+
+
+def uy_array_edit(target: dict, path: str, ops: list) -> dict:
+    "Insert, delete, duplicate or move elements of a serialized array or List, or clear it, in one undo step; every index checked first. Read back element by element."
+    return _unity("array_edit", target=target, path=path, ops=ops)
+
+
+def uy_managed_reference_set(target: dict, path: str, type: str = None, values: dict = None, clear: bool = None, listTypes: bool = None) -> dict:
+    "Put a new instance of a type (with field values) into a [SerializeReference] field, or null it; listTypes answers what the field can hold. Undoable, read back."
+    return _unity("managed_reference_set", target=target, path=path, type=type, values=values, clear=clear, listTypes=listTypes)
+
+
+def uy_prefab_instances_find(prefab: dict, scene: str = None, includeVariants: bool = None, limit: int = None) -> dict:
+    "Every instance of a prefab in the loaded scenes, instances of its variants too, nested ones marked, each with whether it has overrides. Read only."
+    return _unity("prefab_instances_find", prefab=prefab, scene=scene, includeVariants=includeVariants, limit=limit)
+
+
+def uy_prefab_variants_get(prefab: dict, folder: str = None, maxScan: int = None) -> dict:
+    "A prefab's variant family: its bases up to the original, and every variant built on it below, to any depth. Read only."
+    return _unity("prefab_variants_get", prefab=prefab, folder=folder, maxScan=maxScan)
+
+
+def uy_prefab_broken_find(folder: str = None, scenes: bool = None, limit: int = None, maxScan: int = None) -> dict:
+    "Missing scripts, nested prefabs whose asset is gone and variants with no base in the prefab assets under a folder, and scene instances with no asset. Read only."
+    return _unity("prefab_broken_find", folder=folder, scenes=scenes, limit=limit, maxScan=maxScan)
+
+
+def uy_prefab_override_resolve(target: dict, overrides: list) -> dict:
+    "Apply or revert single overrides of a prefab instance: a property, an added or removed component, an added child. All found first. Read back."
+    return _unity("prefab_override_resolve", target=target, overrides=overrides)
+
+
+def uy_material_properties_copy(source: dict, target: dict, sourceSlot: int = None, slot: int = None, names: list = None, keywords: bool = None) -> dict:
+    "Copy property values from one material to another: every same-named property of one type, or only the given names. Saved, read back per property."
+    return _unity("material_properties_copy", source=source, target=target, sourceSlot=sourceSlot, slot=slot, names=names, keywords=keywords)
+
+
+def uy_material_upgrade(target: dict, shader: str, slot: int = None, rename: dict = None, knownRenames: bool = None) -> dict:
+    "Move a material to another shader carrying its values across (same names, the _MainTex/_BaseMap style renames, your renames). Wrong pipeline refused. Saved, read back."
+    return _unity("material_upgrade", target=target, shader=shader, slot=slot, rename=rename, knownRenames=knownRenames)
+
+
+def uy_shader_source_get(target: dict = None, shader: str = None, fromLine: int = None, toLine: int = None) -> dict:
+    "A .shader, .hlsl or .cginc file's source text, whole or by lines, with its #include lines. Shader Graphs and built-in shaders are refused. Read only."
+    return _unity("shader_source_get", target=target, shader=shader, fromLine=fromLine, toLine=toLine)
+
+
+def uy_shader_source_edit(path: str, edits: list, keepOnError: bool = None) -> dict:
+    "Edit a .shader, .hlsl or .cginc by find and replace, each find unique unless all; a .shader that gains compile errors is put back. Read back: the bytes on disk."
+    return _unity("shader_source_edit", path=path, edits=edits, keepOnError=keepOnError)
+
+
+def uy_material_renderers_find(material: dict, scene: str = None, prefabs: bool = None, folder: str = None, limit: int = None) -> dict:
+    "Every renderer in the loaded scenes (and with prefabs, in prefab assets) that has a material in a slot, with the slots. Zero after a scan is the answer. Read only."
+    return _unity("material_renderers_find", material=material, scene=scene, prefabs=prefabs, folder=folder, limit=limit)
+
+
+def uy_shader_global_set(floats: dict = None, ints: dict = None, vectors: dict = None, colors: dict = None, textures: dict = None, enableKeywords: list = None,
+                         disableKeywords: list = None, read: dict = None) -> dict:
+    "Set global shader floats, ints, vectors, colors, textures and keywords, or read them by name. Nothing is saved; read back through Shader.GetGlobal*."
+    return _unity("shader_global_set", floats=floats, ints=ints, vectors=vectors, colors=colors, textures=textures, enableKeywords=enableKeywords,
+                  disableKeywords=disableKeywords, read=read)
+# ------------------------------------------------------------------ 1.5 growth, batch C: editor, console, play, scripts read and images (EditorToolsEndpoints.cs, ImageToolsEndpoints.cs)
+def uy_script_read(path: str, startLine: int = None, endLine: int = None, maxLines: int = None) -> dict:
+    "Read a project script or code-like text file (.cs, .asmdef, .asmref, .rsp, .hlsl, .cginc, .shader, .compute, .uss, .uxml) by line range: text, line count, SHA-256, encoding, line endings, and for .cs the assembly and MonoScript class. Read only."
+    return _unity("script_read", path=path, startLine=startLine, endLine=endLine, maxLines=maxLines)
+
+
+def uy_script_symbols(path: str, nonPublic: bool = None) -> dict:
+    "The types a .cs file declares, with their lines, each matched to the compiled type: kind, base type, declared members with signatures and lines. compiled false when the compiler has not built it. Read only."
+    return _unity("script_symbols", path=path, nonPublic=nonPublic)
+
+
+def uy_script_find(query: str, regex: bool = None, caseSensitive: bool = None, folder: str = None, extensions: list = None, limit: int = None) -> dict:
+    "Search the project's scripts (default .cs under Assets) for text or a regex: path, line, column, line text. Scanning no file fails; no match is an answer with scannedFiles. Read only."
+    return _unity("script_find", query=query, regex=regex, caseSensitive=caseSensitive, folder=folder, extensions=extensions, limit=limit)
+
+
+def uy_editor_log_tail(lines: int = None, contains: str = None, sinceOffset: int = None) -> dict:
+    "The editor's own log file (Editor.log or its -logFile): the last lines, or what is new past sinceOffset (pass the last reply's offset), filtered by text. Holds startup, imports and compiler output the console never saw. Answers during a stall. Read only."
+    return _unity("editor_log_tail", lines=lines, contains=contains, sinceOffset=sinceOffset)
+
+
+def uy_menu_items_list(contains: str = None, root: str = None, source: str = None, limit: int = None) -> dict:
+    "The editor's menu items: [MenuItem] methods (path, priority, shortcut, method, assembly, validate, context) and Unity's built-in submenus, filtered by text or top menu. Listing only. Read only."
+    return _unity("menu_items_list", contains=contains, root=root, source=source, limit=limit)
+
+
+def uy_console_log_write(message: str, type: str = None) -> dict:
+    "Write a line to the editor console as Log, Warning or Error, so a step of the work shows in order with Unity's own lines. Read back from the console record. Saves nothing."
+    return _unity("console_log_write", message=message, type=type)
+
+
+def uy_editor_prefs_get(keys: list, type: str = None) -> dict:
+    "Read EditorPrefs keys as string, int, float or bool: exists and value each. EditorPrefs is the person's per-user store and cannot say a key's type: the wrong type reads the default. Read only."
+    return _unity("editor_prefs_get", keys=keys, type=type)
+
+
+def uy_editor_prefs_set(key: str, type: str = None, value=None, delete: bool = None) -> dict:
+    "Set or delete one EditorPrefs key as string, int, float or bool, read back as that type. The person's per-user store, shared by all their projects, so scratch mode refuses it (full mode only)."
+    return _unity("editor_prefs_set", key=key, type=type, value=value, delete=delete)
+
+
+def uy_analyzers_get(kind: str = None) -> dict:
+    "The Roslyn analyzers and source generators the project compiles with: DLLs labeled RoslynAnalyzer, each assembly's analyzer list and ruleset, csc.rsp and .ruleset files. Read only."
+    return _unity("analyzers_get", kind=kind)
+
+
+def uy_reload_report(limit: int = None) -> dict:
+    "Each script compile (duration, assemblies with error and warning counts) and domain reload (duration) since the editor started, kept across reloads, with the reload count. Read only."
+    return _unity("reload_report", limit=limit)
+
+
+def uy_unity_api_search(query: str, kind: str = None, assemblies: str = None, includeObsolete: bool = None, limit: int = None) -> dict:
+    "Search the API loaded in this editor by name: public types and members with signatures, assembly, static, obsolete. Type.Member narrows to one type. Unity's assemblies by default, or project or packages. Read only."
+    return _unity("unity_api_search", query=query, kind=kind, assemblies=assemblies, includeObsolete=includeObsolete, limit=limit)
+
+
+def uy_editor_windows_list(contains: str = None) -> dict:
+    "The editor windows that exist now: type, title, docked, focused, maximized, position. A batch-mode editor usually has none and says batchMode. Read only."
+    return _unity("editor_windows_list", contains=contains)
+
+
+def uy_play_time_scale_set(timeScale: float = None, fixedDeltaTime: float = None, maximumDeltaTime: float = None) -> dict:
+    "In play mode, set Time.timeScale (0 to 100), fixedDeltaTime and maximumDeltaTime for this play session only; leaving play restores the project's values. Refused not-playing in edit mode. Read back."
+    return _unity("play_time_scale_set", timeScale=timeScale, fixedDeltaTime=fixedDeltaTime, maximumDeltaTime=maximumDeltaTime)
+
+
+def uy_play_step(frames: int = None) -> dict:
+    "In paused play mode, run 1 to 1000 whole frames and stay paused. Read back: Time.frameCount moves by exactly the frames asked. Refused not-playing and not-paused."
+    return _unity("play_step", frames=frames)
+
+
+def uy_image_stats(path: str, region: list = None) -> dict:
+    "Measure a PNG or JPG (Assets/, Packages/ or Library/MifBridge/captures/): size, per-channel mean, min, max, std dev, luminance, distinct colors, alpha coverage, dominant colors, blank. No graphics device needed. Read only."
+    return _unity("image_stats", path=path, region=region)
+
+
+def uy_image_compare(a: str, b: str, tolerance: float = None) -> dict:
+    "Compare two same-size PNG or JPG images pixel by pixel: identical, mean and max difference, RMSE, PSNR, pixels differing past tolerance and their box. Different sizes answer ok false. Read only."
+    return _unity("image_compare", a=a, b=b, tolerance=tolerance)
+
+
+def uy_capture_object(target: dict, view: str = None, name: str = None, width: int = None, height: int = None, padding: float = None, background: dict = None, allowBlank: bool = None) -> dict:
+    "Render one GameObject from a side (front, back, left, right, top, bottom, iso) with a hidden camera fitted to its drawn bounds, to a PNG under Library/MifBridge/captures. A uniform image fails unless allowBlank. Needs a graphics device: -nographics refuses by name."
+    return _unity("capture_object", target=target, view=view, name=name, width=width, height=height, padding=padding, background=background, allowBlank=allowBlank)
+
+
+def uy_capture_multiview(target: dict, views: list = None, name: str = None, width: int = None, height: int = None, padding: float = None, background: dict = None, allowBlank: bool = None) -> dict:
+    "Render one GameObject from several sides in one call (default front, right, top, iso), one PNG each under Library/MifBridge/captures. A uniform view fails unless allowBlank. Needs a graphics device: -nographics refuses by name."
+    return _unity("capture_multiview", target=target, views=views, name=name, width=width, height=height, padding=padding, background=background, allowBlank=allowBlank)
+
+
+def uy_capture_canvas(target: dict, name: str = None, width: int = None, height: int = None, background: dict = None, allowBlank: bool = None) -> dict:
+    "Render a uGUI Canvas to a PNG at a chosen resolution: overlay canvases through a hidden camera, put back and read back after. A uniform image fails unless allowBlank. Needs a graphics device: -nographics refuses by name."
+    return _unity("capture_canvas", target=target, name=name, width=width, height=height, background=background, allowBlank=allowBlank)
+# ------------------------------------------------------------------ 1.5 growth batch E: animation, Timeline and tests
+def uy_anim_controller_lint(target: dict, layer=None) -> dict:
+    "Check an Animator Controller for what plays wrong or never plays: unreachable states, states with no motion, empty blend trees, transitions with no condition and no exit time, undeclared or wrongly typed parameters, machines with no default, parameters nothing reads. Each finding names layer, path and rule. Read only."
+    return _unity("anim_controller_lint", target=target, layer=layer)
+
+
+def uy_clip_curves_copy(source: dict, target: dict, paths: list = None, bindings: list = None, mode: str = None, objectCurves: bool = None, events: bool = None) -> dict:
+    "Copy curves from one clip into another exactly (tangents, weights, object-reference curves, optionally events), picked by path prefix or path|Type|property; mode merge keeps the target's other curves, replace clears them. Nothing matched fails. Undoable. Read back key by key."
+    return _unity("clip_curves_copy", source=source, target=target, paths=paths, bindings=bindings, mode=mode, objectCurves=objectCurves, events=events)
+
+
+def uy_clip_paths_remap(target: dict, renames: list, root: dict = None, overwrite: bool = None) -> dict:
+    "Move a clip's curves from one object path to another, exact or a whole subtree (prefix), as after renaming or reparenting a bone. A path already animated is refused unless overwrite; root checks each new path exists. Undoable. Read back."
+    return _unity("clip_paths_remap", target=target, renames=renames, root=root, overwrite=overwrite)
+
+
+def uy_clip_bindings_check(target: dict, root: dict, limit: int = None) -> dict:
+    "Check every curve of a clip against the object that plays it: does the path name an object, does it have the component, the component the property. Each unresolved binding says why with the nearest names. Read only."
+    return _unity("clip_bindings_check", target=target, root=root, limit=limit)
+
+
+def uy_clip_time_edit(target: dict, trim: dict = None, rebase: bool = None, scale: float = None, offset: float = None, events: bool = None) -> dict:
+    "Move a clip in time: trim to {start, end} (a key made at each cut), rebase the trim to 0, scale every time (tangents rescaled) and offset. Keys, object keys and events move. A key before 0 is refused. Undoable. Read back."
+    return _unity("clip_time_edit", target=target, trim=trim, rebase=rebase, scale=scale, offset=offset, events=events)
+
+
+def uy_clip_curves_reduce(target: dict, tolerance: float = None, bindings: list = None, dryRun: bool = None) -> dict:
+    "Remove keys a clip's float curves do not need, each measured against the original curve so the error stays within tolerance (default 0.001). dryRun reports only. Undoable. Read back by dense sampling."
+    return _unity("clip_curves_reduce", target=target, tolerance=tolerance, bindings=bindings, dryRun=dryRun)
+
+
+def uy_playable_graph_info(target: dict = None, build: bool = None, limit: int = None) -> dict:
+    "The PlayableGraphs the editor holds, or one director's or Animator's graph walked: playables with type, time, speed, state and weighted inputs, and outputs. build makes a director's graph to read and takes it down. An Animator has a graph in play mode only."
+    return _unity("playable_graph_info", target=target, build=build, limit=limit)
+
+
+def uy_timeline_track_types(hidden: bool = None) -> dict:
+    "Every track type the project can put on a timeline (kind, type, binding type, clip types, hidden), and its marker and clip asset types. Needs com.unity.timeline. Read only."
+    return _unity("timeline_track_types", hidden=hidden)
+
+
+def uy_timeline_infinite_clip_set(target: dict, track: str, create: str = None, curvesFrom: dict = None, offsetPosition: list = None, offsetEulerAngles: list = None, preExtrapolation: str = None,
+                                  postExtrapolation: str = None, clear: bool = None) -> dict:
+    "An Animation track's infinite clip: create it (optionally with a clip's curves), set its offsets and extrapolation, or clear it; with nothing asked it reads. A track with clips is refused. Needs com.unity.timeline. Read back from the file."
+    return _unity("timeline_infinite_clip_set", target=target, track=track, create=create, curvesFrom=curvesFrom, offsetPosition=offsetPosition, offsetEulerAngles=offsetEulerAngles,
+                  preExtrapolation=preExtrapolation, postExtrapolation=postExtrapolation, clear=clear)
+
+
+def uy_test_cancel(runId: str = None) -> dict:
+    "Cancel the test run that is going (default the one the kept results say is running); test_results then says state cancelled and the runner is free. No run going is refused not-running. Needs com.unity.test-framework."
+    return _unity("test_cancel", runId=runId)
+
+
+def uy_test_categories_get(mode: str = None, refresh: bool = None, category: str = None, limit: int = None, timeoutSeconds: float = 60) -> dict:
+    "The test categories the runner finds, each with its count, and how many tests have none; with category, its tests by full name. No test fails. Needs com.unity.test-framework. Read only."
+    end = time.time() + timeoutSeconds
+    while True:
+        r = _unity("test_categories_get", mode=mode, refresh=refresh, category=category, limit=limit)
+        refresh = None
+        if not (isinstance(r, dict) and r.get("pending")):
+            return r
+        if time.time() >= end:
+            return dict(r, ok=False, timedOut=True, error="the test runner gave no list in %s s." % timeoutSeconds)
+        time.sleep(0.2)
+
+
+def uy_scene_assert(asserts: list) -> dict:
+    "Check the loaded scenes against assertions (an object exists, is active, has a component, a property equals or lies in a range, a world position, a count of matching objects) and say which hold, each with expected and actual. allPassed says if all did. Read only."
+    return _unity("scene_assert", asserts=asserts)
+
+
+# ------------------------------------------------------------------ 1.5 growth batch H: UI Toolkit, uGUI controls and 2D
+def uy_ui_dropdown_set(target: dict, options: list = None, value: int = None, notify: bool = None) -> dict:
+    "Set a uGUI Dropdown's or TMP_Dropdown's options (strings or {text, image}) and selected value, refresh the caption and read options, value and caption back. A value past the options is refused first. Undoable."
+    return _unity("ui_dropdown_set", target=target, options=options, value=value, notify=notify)
+
+
+def uy_ui_input_field_set(target: dict, values: dict, notify: bool = None) -> dict:
+    "Set a uGUI InputField's or TMP_InputField's contentType, lineType, characterLimit, validation, caret, readOnly and then text, as the field's own validation takes it; text it filters answers verified:false with what it holds. Undoable."
+    return _unity("ui_input_field_set", target=target, values=values, notify=notify)
+
+
+def uy_ui_slider_set(target: dict, minValue: float = None, maxValue: float = None, wholeNumbers: bool = None, direction: str = None, value: float = None, notify: bool = None) -> dict:
+    "Set a uGUI Slider's range, whole-number mode, direction and value (range first, value last); a value the Slider clamps answers verified:false. Answers the normalized position. Undoable."
+    return _unity("ui_slider_set", target=target, minValue=minValue, maxValue=maxValue, wholeNumbers=wholeNumbers, direction=direction, value=value, notify=notify)
+
+
+def uy_ui_toggle_set(target: dict, group: dict = None, leaveGroup: bool = None, isOn: bool = None, toggleTransition: str = None, graphic: dict = None, notify: bool = None) -> dict:
+    "Set a uGUI Toggle's state, transition, checkmark and ToggleGroup (group first, or leaveGroup); every toggle of the group is read back, since turning one on turns the rest off. Undoable."
+    return _unity("ui_toggle_set", target=target, group=group, leaveGroup=leaveGroup, isOn=isOn, toggleTransition=toggleTransition, graphic=graphic, notify=notify)
+
+
+def uy_tmp_glyph_check(font: str, text: str, searchFallbacks: bool = None) -> dict:
+    "Which characters of a string a TextMeshPro font asset cannot draw, with or without its fallbacks, never adding any to a dynamic atlas: missing characters and code points, population mode, character count. Read only."
+    return _unity("tmp_glyph_check", font=font, text=text, searchFallbacks=searchFallbacks)
+
+
+def uy_uitk_style_resolved_get(target: dict, name: str = None, properties: list = None) -> dict:
+    "One element of a live UIDocument as the panel resolved its style from every sheet, class and inline value: each IResolvedStyle property (or those named), its classes and the sheets above it. Read only."
+    return _unity("uitk_style_resolved_get", target=target, name=name, properties=properties)
+
+
+def uy_uitk_element_set(path: str, name: str, attributes: dict = None, addClasses: list = None, removeClasses: list = None) -> dict:
+    "Change one named element of a UXML file: set or remove attributes, add or remove classes; reimported and read back from the file and from a clone of the imported tree. An edit the importer flags is rolled back."
+    return _unity("uitk_element_set", path=path, name=name, attributes=attributes, addClasses=addClasses, removeClasses=removeClasses)
+
+
+def uy_uitk_stylesheet_link(path: str, styleSheet: str, remove: bool = None) -> dict:
+    "Link a USS into a UXML file (a Style element at the top) or unlink it, reimport and read the tree's own style sheet list back. Linking one already linked changes nothing and says so."
+    return _unity("uitk_stylesheet_link", path=path, styleSheet=styleSheet, remove=remove)
+
+
+def uy_uitk_click(target: dict, name: str, kind: str = None) -> dict:
+    "Send a press to one element of a live UIDocument: pointer (down and up at its centre), click (a ClickEvent) or submit (a NavigationSubmitEvent); answers what it received, whether a Button's clicked fired and a value before and after. Nothing is saved."
+    return _unity("uitk_click", target=target, name=name, kind=kind)
+
+
+def uy_grid_set(target: dict, cellSize: list = None, cellGap: list = None, cellLayout: str = None, cellSwizzle: str = None) -> dict:
+    "Set a Grid's cell size, gap, layout and swizzle, read back with cell (1,1)'s world position before and after. Undoable."
+    return _unity("grid_set", target=target, cellSize=cellSize, cellGap=cellGap, cellLayout=cellLayout, cellSwizzle=cellSwizzle)
+
+
+def uy_tile_palette_create(folder: str, name: str, cellLayout: str = None, cellSizing: str = None, cellSize: list = None, cellSwizzle: str = None, tiles: list = None) -> dict:
+    "Make a Tile Palette as the Tile Palette window does and paint tiles into it at cells; read back from a fresh load (Grid layout, cell size, every painted cell). Needs com.unity.2d.tilemap."
+    return _unity("tile_palette_create", folder=folder, name=name, cellLayout=cellLayout, cellSizing=cellSizing, cellSize=cellSize, cellSwizzle=cellSwizzle, tiles=tiles)
+
+
+def uy_tile_rule_create(path: str, rules: list, defaultSprite: dict = None, defaultColliderType: str = None, overwrite: bool = None) -> dict:
+    "Make a Rule Tile from a default sprite and ordered rules (neighbours this or notThis by direction, sprites, output, collider, transform); read back rule by rule. Needs com.unity.2d.tilemap.extras."
+    return _unity("tile_rule_create", path=path, rules=rules, defaultSprite=defaultSprite, defaultColliderType=defaultColliderType, overwrite=overwrite)
+
+
+def uy_sprite_atlas_pack(atlases: list, add: list = None, remove: list = None, buildTarget: str = None) -> dict:
+    "Add or remove packables of existing Sprite Atlases (V1 or V2) and pack them again; read back packables, packed sprite count and, on V2, that every input binds. A V1 atlas is not packed with no graphics device."
+    return _unity("sprite_atlas_pack", atlases=atlases, add=add, remove=remove, buildTarget=buildTarget)
+
+
+def uy_sprite_mask_set(target: dict, values: dict, add: bool = None) -> dict:
+    "Add or set a Sprite Mask: sprite, alpha cutoff, sort point, custom range with front and back sorting layers by name and order. An unknown sorting layer is refused first. Undoable. Read back."
+    return _unity("sprite_mask_set", target=target, values=values, add=add)
+
+
+def uy_light2d_set(target: dict, values: dict, add: bool = None) -> dict:
+    "Add or set a URP 2D Light by typed fields (type, color, intensity, falloff, radii, angles, blend style, order, shadows, volumetric); a field this URP lacks refuses with needs-version. Undoable. Read back."
+    return _unity("light2d_set", target=target, values=values, add=add)
+
+
+def uy_pixel_perfect_camera_set(target: dict, values: dict, add: bool = None) -> dict:
+    "Add or set URP's Pixel Perfect Camera on a Camera: assets PPU, reference resolution, crop frame, grid snapping; 2022.3's Experimental type and Unity 6's are both reached. Undoable. Read back."
+    return _unity("pixel_perfect_camera_set", target=target, values=values, add=add)
+# ------------------------------------------------------------------ 1.5 growth, batch K: physics, navigation, render and scene view (PhysicsToolsEndpoints.cs, NavToolsEndpoints.cs, ViewToolsEndpoints.cs)
+def uy_ragdoll_build(target: dict, bones: dict = None, fromAnimator: bool = None, totalMass: float = None, radiusScale: float = None) -> dict:
+    "Build a ragdoll on a skeleton: a Rigidbody, a collider and a CharacterJoint on each of up to eleven bones (pelvis, hips, knees, arms, elbows, spine, head), mass shared by body part, each joint connected to its parent bone with limits by part. Bones from a humanoid Animator (fromAnimator) or named by role. A bone that already has a Rigidbody or a Joint is refused. One undo step. Read back."
+    return _unity("ragdoll_build", target=target, bones=bones, fromAnimator=fromAnimator, totalMass=totalMass, radiusScale=radiusScale)
+
+
+def uy_articulation_get(target: dict) -> dict:
+    "Read an ArticulationBody chain from any of its bodies: the root, and per link its index, joint type, degrees of freedom, locks, x/y/z drives, mass and immovable; and the chain's joint positions. Read only."
+    return _unity("articulation_get", target=target)
+
+
+def uy_physics_contacts_report(seconds: float, bodies: list = None, scene: str = None, step: float = None, involving: list = None, maxPairs: int = None, allowNone: bool = None,
+                               keep: bool = None) -> dict:
+    "Step 3D physics in edit mode as uy_physics_simulate does and report every collider pair that touched: events, enters, stays, exits, the largest impulse and its last contact points. Colliders provide contacts for the run and are put back, bodies too unless keep. No contact fails unless allowNone. Runs alone."
+    return _unity("physics_contacts_report", seconds=seconds, bodies=bodies, scene=scene, step=step, involving=involving, maxPairs=maxPairs, allowNone=allowNone, keep=keep)
+
+
+def uy_wheel_collider_set(target: dict, values: dict = None, add: bool = None) -> dict:
+    "Add or set a WheelCollider: radius, suspensionDistance, center, mass, wheelDampingRate, forceAppPointDistance, suspensionSpring and the forward and sideways friction curves; a wheel with no Rigidbody on or above it gets a warning. Undoable. Read back."
+    return _unity("wheel_collider_set", target=target, values=values, add=add)
+
+
+def uy_cloth_info(target: dict) -> dict:
+    "Read a Cloth: vertex and coefficient counts, how many vertices are pinned (max distance 0) and free, the max distance range, its stiffness, damping, gravity, friction and acceleration settings, and its colliders. Read only."
+    return _unity("cloth_info", target=target)
+
+
+def uy_cloth_set(target: dict, values: dict = None, pin: dict = None, maxDistance: float = None, capsuleColliders: list = None, sphereColliders: list = None, add: bool = None) -> dict:
+    "Add or set a Cloth on a GameObject with a SkinnedMeshRenderer: settings, capsule and sphere colliders, and skinning coefficients (pin the vertices above or below a height, or one max distance for all). Undoable. Read back coefficient by coefficient."
+    return _unity("cloth_set", target=target, values=values, pin=pin, maxDistance=maxDistance, capsuleColliders=capsuleColliders, sphereColliders=sphereColliders, add=add)
+
+
+def uy_effector2d_set(target: dict, kind: str, values: dict = None, trigger: bool = None, add: bool = None) -> dict:
+    "Add or set a 2D effector (area, point, platform, surface or buoyancy) by member name, and mark the object's 2D colliders usedByEffector (trigger sets isTrigger too). Damping is linearDamping and angularDamping on every version. Undoable. Read back."
+    return _unity("effector2d_set", target=target, kind=kind, values=values, trigger=trigger, add=add)
+
+
+def uy_navmesh_areas_set(areas: list) -> dict:
+    "Name and cost the project's navigation areas ([{index, name?, cost?}]; areas 0 to 2 keep their names, Not Walkable has no cost). Saved at once and read back from the file and NavMesh.GetAreaCost. Gated: scratch refuses it."
+    return _unity("navmesh_areas_set", areas=areas)
+
+
+def uy_navmesh_connectivity_report(weld: float = None, minArea: float = None, points: list = None, maxDistance: float = None, limit: int = None) -> dict:
+    "The loaded navmesh's islands: triangles joined through shared vertices, each island's triangles, square meters, bounds and centroid, largest first; with points, the island each one samples onto. More than one island means parts no path joins. No navmesh fails. Read only."
+    return _unity("navmesh_connectivity_report", weld=weld, minArea=minArea, points=points, maxDistance=maxDistance, limit=limit)
+
+
+def uy_volume_stack_evaluate(position: list = None, camera: dict = None, layerMask: int = None, components: list = None, all: bool = None) -> dict:
+    "The Volume stack URP or HDRP would evaluate at a point (position or camera): every Volume blended by priority, weight and blend distance through VolumeManager, each component's parameters with the stack's override state, and the volumes considered. Nothing is written."
+    return _unity("volume_stack_evaluate", position=position, camera=camera, layerMask=layerMask, components=components, all=all)
+
+
+def uy_memory_top_objects(scope: str = None, types: list = None, top: int = None, includeHidden: bool = None) -> dict:
+    "The objects taking the most memory by Profiler.GetRuntimeMemorySizeLong: those the loaded scenes reference (scope scene) or every loaded object of the types asked (scope loaded); the top N with bytes and asset path, and totals by type. Scanning nothing fails. Read only."
+    return _unity("memory_top_objects", scope=scope, types=types, top=top, includeHidden=includeHidden)
+
+
+def uy_sceneview_get() -> dict:
+    "The Scene view camera: pivot, rotation, size, camera distance and position, orthographic, 2D mode, gizmos, and the open Scene view count. A batch editor has no Scene view window and refuses no-window by name. Read only."
+    return _unity("sceneview_get")
+
+
+def uy_sceneview_set(pivot: list = None, rotation: list = None, size: float = None, orthographic: bool = None, in2D: bool = None, frame: dict = None) -> dict:
+    "Move the Scene view camera without animation: pivot, rotation, size, orthographic, 2D mode, or frame an object. View state only. A batch editor refuses no-window by name. Read back from the view."
+    return _unity("sceneview_set", pivot=pivot, rotation=rotation, size=size, orthographic=orthographic, in2D=in2D, frame=frame)
+
+
+def uy_scene_visibility_set(action: str, targets: list = None, descendants: bool = None) -> dict:
+    "Hide or show objects in the editor, isolate them or exit isolation, or disable and enable picking (SceneVisibilityManager): per-user view state, not scene data; active state is unchanged. Read back per target."
+    return _unity("scene_visibility_set", action=action, targets=targets, descendants=descendants)
+# ------------------------------------------------------------------ 1.5 growth batch L: input devices and wrappers, builds around the player, package sources
+def uy_input_devices_list(device=None, controls: bool = None, layouts: bool = None, limit: int = None) -> dict:
+    "The Input System's devices in this editor: id, name, layout, path, native or simulated, enabled, usages, control count; with device and controls, that device's controls and their current values; with layouts, every registered layout name. Read only."
+    return _unity("input_devices_list", device=device, controls=controls, layouts=layouts, limit=limit)
+
+
+def uy_input_device_simulate(action: str, layout: str = None, name: str = None, device=None) -> dict:
+    "Add a simulated Input System device of a registered layout (Gamepad, Keyboard, Mouse, Touchscreen, a project layout) to this editor, remove or reset one this bridge added, or list them. A native device is never touched; nothing is saved. Read back by device id."
+    return _unity("input_device_simulate", action=action, layout=layout, name=name, device=device)
+
+
+def uy_input_press(device, control: str, value=None, release: bool = None) -> dict:
+    "Drive a simulated device's control (a button, key, axis, or a Vector2 as [x,y]) to a value through the Input System's event queue and read back its state before processors (after is the processed value, a stick's dead zone applied); route says whether the event or a direct state write applied it. Only devices uy_input_device_simulate added. Nothing is saved."
+    return _unity("input_press", device=device, control=control, value=value, release=release)
+
+
+def uy_input_wrapper_generate(asset: str, path: str = None, className: str = None, namespace: str = None, setImporter: bool = None, waitCompile: bool = True) -> dict:
+    "Gated, off by default (MIF_BRIDGE_ALLOW_SCRIPTS=1 at editor launch, and full mode). Generate an .inputactions asset's C# wrapper class with the Input System's own generator, compiled against its assembly before it is written (refused with the errors otherwise), a replaced wrapper backed up; setImporter also ticks Generate C# Class on the asset. Read back by sha256."
+    marks = _code_marks()
+    return _after_code(marks, _unity("input_wrapper_generate", asset=asset, path=path, className=className, namespace=namespace, setImporter=setImporter), waitCompile)
+
+
+def uy_player_log_read(previous: bool = None, lines: int = None, sinceOffset: int = None, contains: str = None, company: str = None, product: str = None) -> dict:
+    "Read a built player's Player.log (or Player-prev.log) from AppData/LocalLow/<company>/<product>, the folder Application.persistentDataPath names unless company and product are given: the last lines or what is new past sinceOffset, filtered, with exception and error line counts. A missing log fails, naming the path; a -batchmode player writes none unless -logFile names one. Read only."
+    return _unity("player_log_read", previous=previous, lines=lines, sinceOffset=sinceOffset, contains=contains, company=company, product=product)
+
+
+def uy_link_xml_create(path: str, assemblies: list, merge: bool = None) -> dict:
+    "Write a link.xml under Assets that keeps assemblies, types, fields or methods from managed code stripping; every assembly and type is looked up first (a missing one refused with didYouMean); merge adds to an existing file. Read back by parsing the file."
+    return _unity("link_xml_create", path=path, assemblies=assemblies, merge=merge)
+
+
+def uy_build_size_diff(action: str, name: str = None, against: str = None, limit: int = None) -> dict:
+    "Snapshot the latest build report's sizes (total, every file, every packed asset) under a name, list snapshots, or compare the latest build (or a snapshot) against one: total delta, files and assets added, removed, grown and shrunk, largest first. Kept in Library; changes no project data."
+    return _unity("build_size_diff", action=action, name=name, against=against, limit=limit)
+
+
+def uy_build_hooks_list(projectOnly: bool = None, kind: str = None) -> dict:
+    "Every build callback registered: implementers of the build pipeline's preprocess, postprocess, scene, shader, assembly-filter, script-DLL, linker and target-change interfaces, and [PostProcessBuild] and [PostProcessScene] methods, with assembly and whether the project compiles it. Nothing is instantiated. Read only."
+    return _unity("build_hooks_list", projectOnly=projectOnly, kind=kind)
+
+
+def uy_registry_set(action: str, name: str, url: str = None, scopes: list = None) -> dict:
+    "Off by default (MIF_BRIDGE_ALLOW_PACKAGES=1 at editor launch, and full mode). Add, replace or remove a scoped registry in Packages/manifest.json (name, http or https URL, scopes); the manifest is backed up first and read back from disk, then Package Manager resolves."
+    return _unity("registry_set", action=action, name=name, url=url, scopes=scopes)
+
+
+def uy_package_embed(name: str = None, status: bool = None, waitSeconds: float = 300) -> dict:
+    "Off by default (MIF_BRIDGE_ALLOW_PACKAGES=1 at editor launch, and full mode). Embed a registry or git package into Packages/ to edit it in place; waits across the reload for the outcome (state embedded, failed or lost, with source and folder). status:true reads the last embed's outcome."
+    r = _unity("package_embed", name=name, status=status)
+    if status or not (isinstance(r, dict) and r.get("ok") and r.get("pending")) or not waitSeconds:
+        return r
+    end = time.time() + waitSeconds
+    last = r
+    while time.time() < end:
+        time.sleep(1.0)
+        uy_wait_idle(RELOAD_WAIT, 2.0)
+        s = _unity("package_embed", status=True)
+        if isinstance(s, dict) and s.get("ok") and s.get("state") not in (None, "running"):
+            return s
+        last = s
+    return dict(last if isinstance(last, dict) else {}, ok=False, timedOut=True, error="the embed gave no outcome in %s s; read it later with status:true." % waitSeconds)
+
+
+def uy_package_samples_import(name: str, sample: str = None, override: bool = None, waitCompile: bool = True) -> dict:
+    "List a package's samples (name, description, imported, where they go), or, off by default (MIF_BRIDGE_ALLOW_PACKAGES=1, full mode), import one into Assets/Samples as the Package Manager window does; an imported sample is refused unless override. Read back: imported, with its files."
+    marks = _code_marks() if sample else None
+    r = _unity("package_samples_import", name=name, sample=sample, override=override)
+    return _after_code(marks, r, waitCompile) if marks else r
+# ------------------------------------------------------------------ 1.5 growth batch J: Localization and Netcode for GameObjects (package satellites)
+def uy_loc_settings_create(path: str = None, makeActive: bool = None, replace: bool = None) -> dict:
+    "Create a Localization Settings asset and make it the project's active one, or with makeActive false only create it; refused when settings are already active unless replace is true. Read back from disk and the active settings. Gated: full mode only. Needs com.unity.localization."
+    return _unity("loc_settings_create", path=path, makeActive=makeActive, replace=replace)
+
+
+def uy_loc_locale_add(code: str, folder: str = None, remove: bool = None) -> dict:
+    "Add a locale to the project by its culture code (en, fr, pt-BR): a Locale asset registered through the package's AddLocale, or with remove true unregister it and delete its asset. An unknown code is refused. Read back from the project's locales. Gated: full mode only. Needs com.unity.localization."
+    return _unity("loc_locale_add", code=code, folder=folder, remove=remove)
+
+
+def uy_loc_table_create(name: str, folder: str = None, locales: list = None) -> dict:
+    "Create a string table collection (shared data plus one StringTable per locale) for the given locale codes or every project locale. An existing name is refused. Read back: found by name, one table per locale on disk. Gated: full mode only. Needs com.unity.localization."
+    return _unity("loc_table_create", name=name, folder=folder, locales=locales)
+
+
+def uy_loc_entry_set(collection: str, entries: list) -> dict:
+    "Add, change, rename or remove keys of a string table collection: entries [{key, values {code: text}, smart?, rename?, remove?}], up to 1000. Every key and locale is checked before anything is written and each value read back from its table. Undoable. Needs com.unity.localization."
+    return _unity("loc_entry_set", collection=collection, entries=entries)
+
+
+def uy_loc_entries_get(collection: str = None, keys: list = None, locales: list = None, limit: int = None) -> dict:
+    "Read a string table collection: its locales and each key with id, text per locale, smart flags and the locales missing text. Filter by keys or locales. With no collection, list every collection. Empty fails. Read only. Needs com.unity.localization."
+    return _unity("loc_entries_get", collection=collection, keys=keys, locales=locales, limit=limit)
+
+
+def uy_loc_import_csv(collection: str, file: str, preview: bool = None) -> dict:
+    "Import a CSV (a Key column, optional Id, one column per locale named like English(en)) into a string table collection through the package's own importer; preview reads it and writes nothing. Read back cell by cell. The file must be inside the project. Undoable. Needs com.unity.localization."
+    return _unity("loc_import_csv", collection=collection, file=file, preview=preview)
+
+
+def uy_loc_component_bind(target: dict, collection: str, key: str, textComponent: str = None) -> dict:
+    "Bind a GameObject to a localized string: add or reuse a LocalizeStringEvent pointed at a collection's key, wired to a text component's text setter (named, else the first Text, TMP_Text or TextMesh; none wires nothing). Read back: the table and entry reference and the listener. Undoable. Needs com.unity.localization."
+    return _unity("loc_component_bind", target=target, collection=collection, key=key, textComponent=textComponent)
+
+
+def uy_netcode_manager_setup(target: dict = None, name: str = None, parent: dict = None, address: str = None, port: int = None, listenAddress: str = None, playerPrefab=None,
+                             settings: dict = None, list: bool = None) -> dict:
+    "Create a NetworkManager with a UnityTransport, or change one (target): transport address, port and listen address, the player prefab (it must have a NetworkObject; null clears it), and NetworkConfig and manager fields through settings (TickRate, ConnectionApproval, EnableSceneManagement, ProtocolVersion, RunInBackground, LogLevel; NetworkTopology on 2.x). Each value read back; list answers the names. Undoable. Needs com.unity.netcode.gameobjects."
+    return _unity("netcode_manager_setup", target=target, name=name, parent=parent, address=address, port=port, listenAddress=listenAddress, playerPrefab=playerPrefab,
+                  settings=settings, list=list)
+
+
+def uy_netcode_object_set(target: dict, remove: bool = None, settings: dict = None, list: bool = None) -> dict:
+    "Add a NetworkObject to a GameObject or a prefab asset's root, or remove it, and set its fields through settings (SynchronizeTransform, SpawnWithObservers, DontDestroyWithOwner, AutoObjectParentSync, ...). A prefab is saved and answers its GlobalObjectIdHash. Each value read back. Needs com.unity.netcode.gameobjects."
+    return _unity("netcode_object_set", target=target, remove=remove, settings=settings, list=list)
+
+
+def uy_netcode_prefabs_set(list: str, add: list = None, remove: list = None, manager: dict = None) -> dict:
+    "Add prefabs {asset|guid} to or remove them from a NetworkPrefabsList asset (made at its path when missing) and optionally hand the list to a NetworkManager. A prefab without a NetworkObject on its root is refused no-network-object. Read back: the list's prefabs and the manager's lists. Needs com.unity.netcode.gameobjects."
+    return _unity("netcode_prefabs_set", list=list, add=add, remove=remove, manager=manager)
+
+
+def uy_netcode_transform_set(target: dict, remove: bool = None, settings: dict = None, list: bool = None) -> dict:
+    "Add a NetworkTransform to a GameObject with a NetworkObject on it or above it, or remove it, and set which position, rotation and scale axes sync, thresholds, local space, interpolation and (2.x) AuthorityMode through settings. Each value read back; a 2.x-only name on 1.x is refused needs-version. Undoable. Needs com.unity.netcode.gameobjects."
+    return _unity("netcode_transform_set", target=target, remove=remove, settings=settings, list=list)
+
+
+def uy_netcode_animator_set(target: dict, animator: dict = None, remove: bool = None, settings: dict = None, list: bool = None) -> dict:
+    "Add a NetworkAnimator to a GameObject with an Animator and a NetworkObject on it or above it, or remove it, pointed at that Animator (or animator), with fields through settings (AuthorityMode on 2.x). Read back: the Animator it drives and each value. Undoable. Needs com.unity.netcode.gameobjects."
+    return _unity("netcode_animator_set", target=target, animator=animator, remove=remove, settings=settings, list=list)
+
+
+def uy_netcode_audit(folder: str = None, scenes: bool = None) -> dict:
+    "Check a networked setup in the loaded scenes and the prefabs under a folder: manager count and transport, a player prefab without a NetworkObject, NetworkBehaviours with no NetworkObject on them or above, nested NetworkObjects in a prefab, prefabs no list holds, repeated GlobalObjectIdHash. Each finding names the object. Nothing scanned fails. Read only. Needs com.unity.netcode.gameobjects."
+    return _unity("netcode_audit", folder=folder, scenes=scenes)
+
+
+def uy_netcode_session_status(manager: dict = None) -> dict:
+    "A NetworkManager's session: in play mode host, server or client, local client id, connected clients and server time; in edit mode playing false with its configuration (transport address and port, tick rate, player prefab, prefab lists). No manager fails notFound. Read only. Needs com.unity.netcode.gameobjects."
+    return _unity("netcode_session_status", manager=manager)
+
+
+def uy_netcode_session_control(action: str, manager: dict = None) -> dict:
+    "In play mode start a NetworkManager as host, server or client (action startHost, startServer, startClient) or shut it down, then read the session back. Outside play mode refused not-playing: a NetworkManager runs only in play mode's player loop. Saves nothing. Needs com.unity.netcode.gameobjects."
+    return _unity("netcode_session_control", action=action, manager=manager)
 
 
 TOOLS = {name: fn for name, fn in sorted(globals().items()) if name.startswith("uy_") and callable(fn)}

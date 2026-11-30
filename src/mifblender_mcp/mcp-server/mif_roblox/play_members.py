@@ -1,3 +1,4 @@
+# Copyright 2026 Mifsopo. All Rights Reserved.
 """rbx_play_probe kind "members" (spec: "Extend rbx_play_probe: kind members, typed reads, calls and watches inside the play
 test" and "cause steps, so events fire"): the MCP half.
 

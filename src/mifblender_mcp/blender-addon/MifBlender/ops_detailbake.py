@@ -170,9 +170,11 @@ def _island_of_faces(me, uv):
     return [find(i) for i in range(len(parent))]
 
 
-def _uv_raster(obj, uv_name, w, h):
+def _uv_raster(obj, uv_name, w, h, loop_values=None, into=None):
     """(island id per texel, -1 outside every triangle; the polygon's island ids; the UV layer). Texel centres are tested
-    against each loop triangle."""
+    against each loop triangle. With loop_values ((loops, k) numbers, one row per face corner) and into ((h, w, k)), each
+    inside texel also gets those values interpolated at its centre over its triangle (barycentric) - a mesh's positions
+    carried into texel space for bake_gradient_mask (ops_bakeplus)."""
     np = _np()
     me = obj.data
     uv = me.uv_layers[uv_name].data if uv_name else (me.uv_layers.active or me.uv_layers[0]).data
@@ -186,7 +188,8 @@ def _uv_raster(obj, uv_name, w, h):
     uvs = np.empty(len(me.loops) * 2, dtype=np.float32)
     uv.foreach_get("uv", uvs)
     uvs = uvs.reshape(-1, 2)
-    tri = uvs[tl.reshape(-1, 3)] * np.array([w, h], dtype=np.float32)
+    tl3 = tl.reshape(-1, 3)
+    tri = uvs[tl3] * np.array([w, h], dtype=np.float32)
     ids = np.full((h, w), -1, dtype=np.int32)
     for t in range(nt):
         a, b, c = tri[t]
@@ -205,6 +208,11 @@ def _uv_raster(obj, uv_name, w, h):
         if inside.any():
             sub = ids[y0:y1 + 1, x0:x1 + 1]
             sub[inside] = isl[tp[t]]
+            if loop_values is not None:
+                b1, b2 = np.broadcast_to(l1, inside.shape)[inside], np.broadcast_to(l2, inside.shape)[inside]
+                la, lb, lc = loop_values[tl3[t, 0]], loop_values[tl3[t, 1]], loop_values[tl3[t, 2]]
+                into[y0:y1 + 1, x0:x1 + 1][inside] = (b1[:, None] * la + b2[:, None] * lb
+                                                      + (1.0 - b1 - b2)[:, None] * lc)
     return ids, isl, uv
 
 
@@ -1068,6 +1076,8 @@ def _status(jid):
         return {"jobId": jid, "running": True, "bake": st}
     if not st.get("complete"):
         raise MifOpError("the bake job ended without every map: %s" % (st.get("error") or st))
+    from . import ops_undo                                      # noqa: PLC0415
+    ops_undo.poll_writes("recipe_detail_bake")                  # this poll draws into the session: it keeps its step
     try:
         job["result"] = dict(_finish(job, st), jobId=jid, complete=True)
     except MifOpError as exc:

@@ -1,3 +1,4 @@
+# Copyright 2026 Mifsopo. All Rights Reserved.
 """Roblox Open Cloud from the MCP side: the Assets API (POST /assets/v1/assets, then GET /assets/v1/operations/{id}).
 
 The person's own API key is read from a file only (MIF_ROBLOX_OPENCLOUD_KEY_FILE, default
@@ -562,12 +563,84 @@ def log_damage():
     _rows_, bad, err = read_log()
     if not bad and not err:
         return None
-    return {"ok": False, "ran": False, "refusedRule": "log-damaged", "logDamaged": True, "badLines": bad[:20],
-            "uploadsLog": uploads_log(),
-            "error": err or ("uploads.jsonl has %d line(s) that are not a record (line %s): the duplicate guards read that "
-                             "log, so nothing was sent" % (len(bad), ", ".join(str(n) for n in bad[:20]))),
-            "steps": ["open %s, fix or delete the named line(s) (each record is one JSON object per line), then call again"
-                      % uploads_log()]}
+    out = {"ok": False, "ran": False, "refusedRule": "log-damaged", "logDamaged": True, "badLines": bad[:20],
+           "uploadsLog": uploads_log(),
+           "error": err or ("uploads.jsonl has %d line(s) that are not a record (line %s): the duplicate guards read that "
+                            "log, so nothing was sent" % (len(bad), ", ".join(str(n) for n in bad[:20]))),
+           "steps": ["open %s, fix or delete the named line(s) (each record is one JSON object per line), then call again"
+                     % uploads_log()]}
+    if not err and _nul_plan()[0]:
+        out["repairable"] = True
+        out["steps"] = ["every damaged line is NUL bytes in front of a whole record (an interrupted write): call again with "
+                        "repair_log true to strip only those NULs, after a byte-identical .bak copy of the log"]
+    return out
+
+
+def _nul_plan():
+    """(repairable, new bytes, lines repaired) for uploads.jsonl. Repairable only when every line that is not a record is
+    one or more NUL bytes followed by a line that parses as a record, and the repaired log parses whole."""
+    try:
+        with open(uploads_log(), "rb") as fh:
+            data = fh.read()
+    except OSError:
+        return False, None, []
+    lines = data.split(b"\n")
+    fixed, out = [], []
+    for n, raw in enumerate(lines, 1):
+        body = raw.rstrip(b"\r")
+        if not body.strip():
+            out.append(raw)
+            continue
+        try:
+            ok = isinstance(json.loads(body.decode("utf-8")), dict)
+        except (ValueError, UnicodeDecodeError):
+            ok = False
+        if ok:
+            out.append(raw)
+            continue
+        if not body.startswith(b"\x00"):
+            return False, None, []
+        cut = raw.lstrip(b"\x00")
+        try:
+            ok = isinstance(json.loads(cut.rstrip(b"\r").decode("utf-8")), dict)
+        except (ValueError, UnicodeDecodeError):
+            ok = False
+        if not ok:
+            return False, None, []
+        fixed.append({"line": n, "nulBytes": len(raw) - len(cut)})
+        out.append(cut)
+    return bool(fixed), b"\n".join(out), fixed
+
+
+def repair_log():
+    """Strip the leading NUL bytes an interrupted write left in front of whole records in uploads.jsonl (FOUND
+    2026-11-27: 719 NULs before line 1531 refused every upload on the machine for five days). Only when every damaged line
+    is that shape: a timestamped .bak, byte-identical, is written first, the repaired log is parsed again line by line, and
+    anything else still damaged refuses with nothing written. Never raises."""
+    import shutil
+    import time
+    ok, data, fixed = _nul_plan()
+    if not ok:
+        return {"ok": False, "repaired": False, "refusedRule": "log-damaged",
+                "error": "uploads.jsonl has damage other than NUL bytes in front of a whole record; it was not changed. "
+                         "Open %s and fix or delete the named line(s)" % uploads_log()}
+    path = uploads_log()
+    bak = "%s.%s.bak" % (path, time.strftime("%Y%m%dT%H%M%S"))
+    try:
+        shutil.copyfile(path, bak)
+        tmp = path + ".repair.tmp"
+        with open(tmp, "wb") as fh:
+            fh.write(data)
+        os.replace(tmp, path)
+    except OSError as exc:
+        return {"ok": False, "repaired": False, "error": "the repair could not be written (%s); the log is as it was"
+                % type(exc).__name__, "backup": bak}
+    rows, bad, err = read_log()
+    if bad or err:
+        shutil.copyfile(bak, path)
+        return {"ok": False, "repaired": False, "error": "after the repair line(s) %s still did not parse; the log was put "
+                "back from %s" % (bad[:20], bak), "backup": bak}
+    return {"ok": True, "repaired": True, "lines": fixed, "records": len(rows), "backup": bak, "uploadsLog": path}
 
 
 def prior_unknown(digest, display_name):

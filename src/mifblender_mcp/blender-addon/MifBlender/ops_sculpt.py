@@ -471,7 +471,7 @@ def op_mask_extract(params):
 
 # --------------------------------------------------------------------------------------------------- mesh_filter
 _MFILTER_KEYS = {"object", "filter", "strength", "iterations", "useMask", "vertexGroup", "center", "seed",
-                 "shapePreservation", "currentVertex"}
+                 "shapePreservation", "currentVertex", "distance", "radius"}
 _MFILTERS = ("SMOOTH", "SURFACE_SMOOTH", "INFLATE", "SCALE", "SPHERE", "RANDOM", "RELAX", "RELAX_FACE_SETS",
              "SHARPEN", "ENHANCE_DETAILS", "ERASE_DISPLACEMENT")
 
@@ -497,6 +497,12 @@ def op_mesh_filter(params):
     params: object, filter, strength (0-1, default 0.5), iterations (1-200, default 1), useMask, vertexGroup, center
     ([x, y, z] local), seed. Shape keys are refused (the keys would pull the base back). Reply: verticesMoved,
     maxDisplacement (world units), the world box before and after.
+
+    BY A DISTANCE AND TO A RADIUS (2026-11-29): `distance` (INFLATE only, mesh units, negative shrinks) moves each
+    vertex exactly that far along its normal per iteration in place of strength x the mean edge length - Blender's
+    Shrink/Fatten - and is refused beside strength; `radius` (SPHERE only, mesh units, above 0) pulls toward the sphere
+    of that radius about center instead of the mean radius, by strength - Blender's To Sphere. Both scale by the mask
+    and the vertex group, as strength does.
     """
     import random
     reject_unknown(params, _MFILTER_KEYS, "mesh_filter")
@@ -508,6 +514,17 @@ def op_mesh_filter(params):
         raise MifOpError("ERASE_DISPLACEMENT erases sculpted detail toward a Multires level, and this filter runs on the "
                          "mesh itself, with no lower level to erase toward. Use a Multires modifier's levels "
                          "(subdivide_multires) instead. %s" % tail)
+    distance = take_float(params, "distance")
+    sph_radius = take_float(params, "radius")
+    if distance is not None and kind != "INFLATE":
+        raise MifOpError("distance moves vertices along their normals, which is INFLATE's; %s does not read it. %s"
+                         % (kind, tail))
+    if distance is not None and params.get("strength") is not None:
+        raise MifOpError("distance replaces strength x the mean edge length for INFLATE; pass one of them. %s" % tail)
+    if sph_radius is not None and kind != "SPHERE":
+        raise MifOpError("radius is the sphere SPHERE pulls toward; %s does not read it. %s" % (kind, tail))
+    if sph_radius is not None and sph_radius <= 0.0:
+        raise MifOpError("radius must be above 0, not %r. %s" % (sph_radius, tail))
     strength = take_float(params, "strength", default=0.5)
     its = take_int(params, "iterations", default=1)
     if not 0.0 <= strength <= 1.0 or not 1 <= its <= 200:
@@ -554,7 +571,7 @@ def op_mesh_filter(params):
     lo = Vector([min(c[k] for c in co) for k in range(3)])
     hi = Vector([max(c[k] for c in co) for k in range(3)])
     ctr = Vector(finite_floats(list(params["center"]), "center")) if params.get("center") is not None else (lo + hi) / 2
-    radius = sum((c - ctr).length for c in co) / n
+    radius = sph_radius if sph_radius is not None else sum((c - ctr).length for c in co) / n
     rng = random.Random(take_int(params, "seed", default=1))
 
     def avg(cs, i):
@@ -597,7 +614,10 @@ def op_mesh_filter(params):
             nrm = normals(co)
             for i in range(n):
                 if w[i] > 0.0:
-                    k = strength * w[i] * unit * (1.0 if kind == "INFLATE" else rng.uniform(-1.0, 1.0))
+                    if distance is not None:
+                        k = distance * w[i]
+                    else:
+                        k = strength * w[i] * unit * (1.0 if kind == "INFLATE" else rng.uniform(-1.0, 1.0))
                     co[i] = co[i] + nrm[i] * k
         elif kind == "SCALE":
             for i in range(n):
@@ -627,7 +647,9 @@ def op_mesh_filter(params):
         flat = [x for c in co for x in c]
         me.vertices.foreach_set("co", flat)
         me.update()
-    out = {"object": obj.name, "filter": kind, "strength": strength, "iterations": its, "verticesMoved": len(moved),
+    out = {"object": obj.name, "filter": kind, "strength": None if distance is not None else strength,
+           "distance": distance, "radius": round(radius, 9) if kind == "SPHERE" else None,
+           "iterations": its, "verticesMoved": len(moved),
            "maxDisplacement": round(worst, 6), "boxBefore": box(start), "boxAfter": box(co),
            "masked": sum(1 for x in w if x <= 0.0),
            "native": "mesh-space filter, not Blender's sculpt.mesh_filter (which segfaults headless)"}
@@ -1001,7 +1023,7 @@ def op_groom_attach(params):
 _GS_KEYS = {"object", "name", "mode", "center", "radius", "falloff", "strength", "vector", "factor", "iterations",
             "length", "count", "seed"}
 _GS_MODES = ("COMB", "LENGTH", "SMOOTH", "CUT", "PUFF", "PINCH", "SLIDE", "DENSITY")
-_GS_KEY_MODES = {"vector": ("COMB", "SLIDE"), "factor": ("LENGTH",), "iterations": ("SMOOTH",), "length": ("CUT",),
+_GS_KEY_MODES = {"vector": ("COMB", "SLIDE"), "factor": ("LENGTH",), "iterations": ("SMOOTH",), "length": ("CUT", "LENGTH"),
                  "count": ("DENSITY",), "seed": ("DENSITY",)}
 
 
@@ -1098,6 +1120,8 @@ def op_groom_stroke(params):
                                SLIDE: world metres the ROOT moves at full weight, then put back on the surface; the
                                strand keeps its shape and its surface_uv_coordinate follows
       factor (> 0)             LENGTH: each strand's length times factor (1 + (factor - 1) x weight), every segment scaled
+      length (world m, > 0)    LENGTH, in place of factor: each strand set to this length (each its own factor, length /
+                               its length, blended by weight the same way) - longer and shorter strands alike
       iterations (1-100)       SMOOTH: Laplacian passes on the inner points, blended by weight; roots and tips held
       length (world m, > 0)    CUT: a strand longer than this is trimmed toward it by weight - points past the cut are
                                removed and the last one placed on it (Curves.resize_curves; 4.4 and later)
@@ -1152,6 +1176,13 @@ def op_groom_stroke(params):
         if mode == "COMB":
             vec = inv3 @ vec
     elif mode == "LENGTH":
+        if params.get("factor") is not None and params.get("length") is not None:
+            raise MifOpError("LENGTH takes factor (a multiple) or length (world metres each strand is set to), not "
+                             "both. %s" % tail)
+        if params.get("length") is not None:
+            cut_len = finite_float(params["length"], "length")
+            if not cut_len > 0:
+                raise MifOpError("length is above 0. %s" % tail)
         factor = finite_float(params.get("factor", 1.0), "factor")
         if not factor > 0:
             raise MifOpError("factor is above 0. %s" % tail)
@@ -1227,7 +1258,15 @@ def _groom_stroke_apply(obj, cu, mode, center, radius, falloff, strength, mw, mw
             for i, v in zip(s, new):
                 pos[i] = v
         elif mode == "LENGTH":
-            f = 1.0 + (factor - 1.0) * w
+            if cut_len is not None:
+                # LENGTH TO A FIGURE (wave 2, 2026-11-29): a linear map scales every segment's world length by the
+                # factor its local one gets, so factor = target / world length sets the strand to the target exactly
+                wl = sum(((mw @ pos[s[i]]) - (mw @ pos[s[i - 1]])).length for i in range(1, len(s)))
+                if wl <= 1e-12:
+                    continue
+                f = 1.0 + (cut_len / wl - 1.0) * w
+            else:
+                f = 1.0 + (factor - 1.0) * w
             root = Vector(pos[s[0]])
             segs = [pos[s[i]] - pos[s[i - 1]] for i in range(1, len(s))]
             cur = root
@@ -1346,6 +1385,12 @@ def _groom_stroke_apply(obj, cu, mode, center, radius, falloff, strength, mw, mw
         out.update(pointsBefore=points0, pointsAfter=len(cu.points), strandsBefore=curves0, strandsAfter=len(cu.curves))
     if mode in ("PUFF", "PINCH"):
         out["lengthsKept"] = True
+    if mode == "LENGTH" and cut_len is not None:
+        # READ BACK in world metres off the written points, the stroked strands only
+        wl = [sum(((mw @ pos1[s[i + 1]]) - (mw @ pos1[s[i]])).length for i in range(len(s) - 1))
+              for ci, s in enumerate(strands1) if ci in weights]
+        out.update(targetLength=cut_len, strokedWorldLengthMin=round(min(wl), 6) if wl else None,
+                   strokedWorldLengthMax=round(max(wl), 6) if wl else None)
     for k in ("trimmed", "added", "removed", "uvUpdated", "templateNote", "uvNote"):
         if k in extra:
             out[k] = extra[k]

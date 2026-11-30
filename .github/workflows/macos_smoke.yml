@@ -1,0 +1,31 @@
+# By hand only (Actions > macos-smoke > Run workflow): never on a push, a pull request or a schedule. It proves the
+# macOS ctypes readers in childproc load and answer on a real Mac runner - libSystem's libproc and Mach host calls -
+# without Blender: memory_bytes and started for this process, and available_memory_bytes. Read rights only, no secrets.
+name: macos-smoke
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  childproc:
+    runs-on: macos-14
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          persist-credentials: false
+      - name: childproc's macOS readers answer
+        run: |
+          python3 - <<'PY'
+          import os, sys
+          sys.path.insert(0, "src/mifblender_mcp/blender-addon/MifBlender")
+          import childproc
+          assert childproc.IS_MACOS, sys.platform
+          pid = os.getpid()
+          mem, avail, born = childproc.memory_bytes(pid), childproc.available_memory_bytes(), childproc.started(pid)
+          print("memory_bytes", mem, "available_memory_bytes", avail, "started", born)
+          assert isinstance(mem, int) and mem > 1_000_000, mem
+          assert isinstance(avail, int) and avail > 0, avail
+          assert isinstance(born, int) and born > 0, born
+          assert pid in childproc._parents(), "this process is not in the parent table"
+          PY

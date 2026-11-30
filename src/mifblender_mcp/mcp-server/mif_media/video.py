@@ -1,3 +1,4 @@
+# Copyright 2026 Mifsopo. All Rights Reserved.
 """Video and picture reads through the user's own ffprobe and ffmpeg: a clip's facts, frames from it, and a GIF or WebP
 turned into a PNG this server can show.
 

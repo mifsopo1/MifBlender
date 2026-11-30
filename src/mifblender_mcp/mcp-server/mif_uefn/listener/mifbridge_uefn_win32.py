@@ -1,3 +1,4 @@
+# Copyright 2026 Mifsopo. All Rights Reserved.
 """Windows process and window helpers for the UEFN backend - one copy, used on both sides.
 
 The MCP server imports it as mif_uefn.listener.mifbridge_uefn_win32 (process image of a port's owner); the in-UEFN listener

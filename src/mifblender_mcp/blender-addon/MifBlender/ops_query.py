@@ -48,7 +48,8 @@ from .ops_common import (MifOpError, bone_segment, edit_mode_stale, finite_float
                          reject_unknown, require_editable, rnd, shared_data_note, take, take_bool,
                          take_float, take_int, drawn_instances, instances_note)
 
-_RAY_KEYS = {"origin", "direction", "target", "object", "name", "objects", "distance", "evaluated", "rays", "allHits"}
+_RAY_KEYS = {"origin", "direction", "target", "object", "name", "objects", "distance", "evaluated", "rays", "allHits",
+             "frame"}
 # EVERY HIT ALONG A RAY (allHits, 2026-10-08): at most this many per ray, each cast restarted just past the last hit.
 _MAX_HITS_PER_RAY = 256
 _HIT_STEP = 1e-5
@@ -216,6 +217,11 @@ def op_ray_cast(params):
                           layers needed it (2026-10-08): a strand point under a lined hood crosses lining then
                           shell, and the first hit alone cannot tell under from in the wall. Each cast restarts
                           1e-5 past the last hit, at most 256 hits a ray; a ray that reaches 256 says so (truncated)
+      frame               the frame origin, direction and target (each ray's too) are given in (2026-11-26), as
+                          object_info's bounds take it: an object's name (or "self", the cast object), {object},
+                          {armature, bone}, {quaternion: [w,x,y,z]} or {euler: [x,y,z]} - its axes and origin, without
+                          scale, so a distance is the same in both. A part's own frame casts along its length without
+                          converting. The hits stay WORLD and gain frameLocation and frameNormal; frame names it
     """
     reject_unknown(params, _RAY_KEYS, "ray_cast")
     all_hits = take_bool(params, "allHits", default=False)
@@ -276,6 +282,22 @@ def op_ray_cast(params):
             raise MifOpError("'%s' is a %s. Only a MESH can be ray cast against directly; "
                              "omit 'object' to cast against the whole scene."
                              % (name, obj.type))
+    # THE FRAME (2026-11-26): the rays come in its axes and are turned to world here, before anything is cast. No scale
+    # in it (object_info's _info_frame drops it), so a range and a distance mean the same in both.
+    frame_m = frame_shown = None
+    if params.get("frame") is not None:
+        from .ops_scene import _info_frame                     # noqa: PLC0415 - object_info's frame, one reader
+        raw_frame = params["frame"]
+        if raw_frame == "self" and obj is None:
+            raise MifOpError("frame \"self\" is the cast object's own frame, and no object was named. Nothing was cast.")
+        try:
+            frame_m, frame_shown = _info_frame(raw_frame, obj)
+        except MifOpError as exc:
+            raise MifOpError("%s Nothing was cast." % str(exc).rstrip(".")) from None
+        rot = frame_m.to_3x3()
+        batch = [(frame_m @ o, (rot @ d).normalized()) for o, d in batch]
+        frame_inv = frame_m.inverted()
+        frame_rot_inv = frame_inv.to_3x3()
     depsgraph = bpy.context.evaluated_depsgraph_get()
 
     # ONE CASTER PER CALL, MADE ONCE. A batch shares the depsgraph, the inverse matrix and - on the base form - the
@@ -343,6 +365,9 @@ def op_ray_cast(params):
     def fmt(raw, origin):
         loc, nrm, extra = raw
         out = {"location": rnd(list(loc)), "normal": rnd(list(nrm))}
+        if frame_m is not None:
+            out["frameLocation"] = rnd(list(frame_inv @ loc))
+            out["frameNormal"] = rnd(list((frame_rot_inv @ nrm).normalized()))
         out.update(extra)
         out["distance"] = round((loc - origin).length, 6)
         return out
@@ -375,6 +400,9 @@ def op_ray_cast(params):
         rows.append(row)
 
     out = {"ok": True, "space": "WORLD", "against": against}
+    if frame_m is not None:
+        out["frame"] = frame_shown
+        out["inputSpace"] = "FRAME"
     if single:
         row = rows[0]
         del row["ray"]
@@ -919,7 +947,9 @@ _SELF_KEYS ={"object", "name", "material", "slot", "axis", "direction", "angle",
 
 # SELECT BY TRAIT (2026-10-06): mesh_quality lists only the first 50 of each defect, and nothing listed the interior
 # faces at all. Each trait is read from how many faces share each of a face's edges - the same count mesh_quality uses.
-FACE_TRAITS = ("NON_MANIFOLD", "INTERIOR", "LOOSE", "BOUNDARY", "DEGENERATE")
+# ENCLOSED (2026-11-29): every edge shared by MORE than two faces - Blender's Select Interior Faces, a wall left inside a
+# solid by a join. Not INTERIOR, which is a face whose every edge has exactly two faces (an ordinary manifold face).
+FACE_TRAITS = ("NON_MANIFOLD", "INTERIOR", "LOOSE", "BOUNDARY", "DEGENERATE", "ENCLOSED")
 # mesh_quality's own degenerate-face area, in square metres (world)
 _DEGENERATE_FACE_AREA = 1e-9
 
@@ -991,7 +1021,9 @@ def op_select_faces(params):
       trait (str)             NON_MANIFOLD (on an edge not shared by exactly two faces: a boundary or a crowded edge),
                               INTERIOR (every edge shared by exactly two faces), LOOSE (sharing no edge with another
                               face), BOUNDARY (on an edge of one face) or DEGENERATE (world area under mesh_quality's
-                              1e-9 m2) - the full list mesh_quality caps at 50 (2026-10-06)
+                              1e-9 m2) - the full list mesh_quality caps at 50 (2026-10-06); ENCLOSED (every edge
+                              shared by more than two faces: Blender's Select Interior Faces, a wall left inside a
+                              solid by a join - 2026-11-29)
       requireAll (bool)       AND all criteria (default) or OR them
       limit (int)             cap on returned indices, 0 for all of them. The COUNT is always exact.
       evaluated (bool)        test the modifier result rather than the base mesh. Default FALSE here, unlike the
@@ -1155,7 +1187,7 @@ def op_select_faces(params):
     hits, per_reason = [], {}
     crowded = None
     users = None
-    if non_manifold is not None or trait in ("NON_MANIFOLD", "INTERIOR", "LOOSE", "BOUNDARY"):
+    if non_manifold is not None or trait in ("NON_MANIFOLD", "INTERIOR", "LOOSE", "BOUNDARY", "ENCLOSED"):
         users = {}
         for poly in mesh.polygons:
             for key in poly.edge_keys:
@@ -1210,7 +1242,8 @@ def op_select_faces(params):
             else:
                 shared = [users[k] for k in poly.edge_keys]
                 hit = {"NON_MANIFOLD": any(n != 2 for n in shared), "INTERIOR": all(n == 2 for n in shared),
-                       "LOOSE": all(n == 1 for n in shared), "BOUNDARY": any(n == 1 for n in shared)}[trait]
+                       "LOOSE": all(n == 1 for n in shared), "BOUNDARY": any(n == 1 for n in shared),
+                       "ENCLOSED": all(n > 2 for n in shared)}[trait]
             results.append(("trait", hit))
         for label, passed in results:
             if passed:

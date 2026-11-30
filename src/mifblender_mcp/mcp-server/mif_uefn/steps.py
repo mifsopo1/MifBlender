@@ -1,3 +1,4 @@
+# Copyright 2026 Mifsopo. All Rights Reserved.
 """Typed UEFN ops written as sequences of Epic tool calls, so they run on either transport (spec 1.5, 2026-11-25).
 
     ListenerCalls  each step is one `call` op through MifBridge's listener in UEFN, so the listener's gate, catalog
@@ -639,9 +640,16 @@ def _d_verse_build(T, a):
         back = T.read(VERSE + ".ReadFile", {"path": path})
         if isinstance(back, str) and back.rstrip("\n") != content.rstrip("\n"):
             return {"written": path, "mismatch": ["the file read back differs from the content sent"]}
+    return dict(verse_diagnostics(T), written=path if content is not None else None)
+
+
+def verse_diagnostics(T):
+    """BuildAll, its diagnostics 1-based with the source line quoted (UN11: Epic's are 0-based): {clean, errors,
+    diagnostics} - or clean None with a mismatch when BuildAll answered no list. uefn_verse_build, uefn_verse_edit,
+    uefn_verse_migrate and uefn_verse_test all build through this one."""
     diags = T.call(VERSE + ".BuildAll", {})
     if not isinstance(diags, list):
-        return {"written": path if content is not None else None, "clean": None, "errors": None, "diagnostics": None,
+        return {"clean": None, "errors": None, "diagnostics": None,
                 "mismatch": ["BuildAll answered %s, not its list of diagnostics; the build's result is unknown"
                              % ("nothing" if diags is None else type(diags).__name__)]}
     out, cache = [], {}
@@ -659,8 +667,7 @@ def _d_verse_build(T, a):
                     "column": sp.get("startCharacter", 0) + 1, "message": (d.get("message") or "").strip(),
                     "source": src})
     errors = [d for d in out if d["severity"] == "Error"]
-    return {"written": path if content is not None else None, "clean": not errors, "errors": len(errors),
-            "diagnostics": out}
+    return {"clean": not errors, "errors": len(errors), "diagnostics": out}
 
 
 def _entity_rows(rows):
@@ -726,11 +733,35 @@ def _d_call(T, a):
             filled = CAT.fill_partial(args, partial, T.read(getter, gargs))
         except CAT.Invalid as e:
             raise StepError("refused", str(e), name)
+    state = row.get("stateRead") if row["mode"] == "write" and row.get("verify") == "state" else None
+    s_args, s_lacks, s_before = (CAT.state_read_args(state, args) + (None,)) if state else (None, None, None)
+    if s_args is not None:
+        try:
+            s_before = T.read(state["read"], s_args)
+        except StepError as e:
+            if e.kind != "error":
+                raise
+            s_before = {"readError": str(e)[:200]}
     value = T.call(name, args, destroy=bool(row.get("destructive")))
     out = {"tool": name, "mode": row["mode"], "value": value, "filledFromCurrent": filled or None, "mismatch": []}
     if row["mode"] != "write":
         return out
-    if getter:
+    if state and s_args is None:
+        out.update(readback=None, readbackThrough=state["read"], verified=False,
+                   verification="unverified: %s reads it back from the call's %s, and the call named none"
+                                % (state["read"], s_lacks))
+    elif state:
+        s_after, s_err = None, None
+        try:
+            s_after = T.read(state["read"], s_args)
+        except StepError as e:
+            if e.kind != "error":
+                raise
+            s_err = str(e)[:300]
+        ok, bad, how = CAT.judge_state(state, args, s_before, s_after, s_err)
+        out.update(readback={"before": s_before, "after": s_after}, readbackThrough=state["read"], mismatch=bad,
+                   verified=ok, verification=how)
+    elif getter:
         got = T.read(getter, gargs)
         compared, bad = CAT.compare_readback(args, gschema, got)
         out.update(readback=got, readbackThrough=getter, compared=compared, mismatch=bad,
@@ -1536,3 +1567,638 @@ def island_check(T, folder="", max_assets=2000, max_meshes=300, max_textures=300
             "mismatch": [c.get("detail") or "%s: Epic's validator did not check every asset sent" % c["check"]
                          for c in checks if c["status"] == "fail" and (c["check"] == "scan" or c.get("unreadBatches")
                                                                        or c.get("numChecked", 0) < c.get("sent", 0))]}
+
+
+# ---------------------------------------------------------------- brand-template rules (spec 1.5, 2026-11-26)
+# An island built on a licensed brand template answers to the brand's published rules on top of the usual ones, and a
+# failed moderation round costs days. Each rule below is Epic's own sentence, read on its page on 2026-11-26 (the pages
+# carry no date of their own). Only LEGO's rules are published as level rules today; the other brand pages (Star Wars,
+# Squid Game, TMNT, The Walking Dead Universe, KPop Demon Hunters) were not read for this check.
+BRAND_RULES_READ = "2026-11-26"
+BRAND_RULES = {
+    "noScale": {"page": "Epic, Working with LEGO Islands in Fortnite Creative",
+                "url": "https://dev.epicgames.com/documentation/fortnite/working-with-lego-islands-in-fortnite-creative",
+                "says": "LEGO assets can't be scaled. Fortnite building props (walls, floors, and other similar props) "
+                        "also can't be scaled on a LEGO Island."},
+    "noOverlap": {"page": "Epic, Working with LEGO Islands in Fortnite Creative",
+                  "url": "https://dev.epicgames.com/documentation/fortnite/working-with-lego-islands-in-fortnite-creative",
+                  "says": "In UEFN you can overlap LEGO Elements, but this will cause your island to fail Epic's "
+                          "moderation process."},
+    "textInputDevices": {"page": "Epic, Working with LEGO Islands in Fortnite Creative",
+                         "url": "https://dev.epicgames.com/documentation/fortnite/working-with-lego-islands-in-fortnite-"
+                                "creative",
+                         "says": "Islands with devices that support text input and that spawn items go through an "
+                                 "extra review process."},
+    "noModification": {"page": "Epic, LEGO Brand Rules in Fortnite",
+                       "url": "https://dev.epicgames.com/documentation/fortnite/lego-brand-rules-in-fortnite",
+                       "says": "Do not change or otherwise modify the shape of any existing LEGO brick, element or "
+                               "other LEGO content, for example, by stretching, cropping or recoloring"},
+}
+# The devices Epic's page names for extra review: the Billboard (text input) and the Item Spawner (spawns items).
+FLAGGED_DEVICES = (("billboard", "Billboard device (text input)"), ("itemspawner", "Item Spawner (spawns items)"),
+                   ("item_spawner", "Item Spawner (spawns items)"))
+# The actors the overlap rule is checked among by default: brick and prop meshes. Landscape, volumes, lights and
+# devices span or sit inside other things by design, so their bounds are not taken as an overlap.
+OVERLAP_CLASS_WORDS = ("staticmesh", "building", "prop", "brick")
+FORTNITE_PROJECTS = ("Documents/Fortnite Projects", "OneDrive/Documents/Fortnite Projects")
+
+
+def project_file(content_root, project=""):
+    """The open project's .uefnproject: the one named, else the one in the person's Fortnite Projects folders whose
+    root plugin is the content root's mount ('/3ebeb2fc-...' is the root plugin's name - measured on a 43.10 project,
+    its .uefnproject's plugins[0] with bIsRoot). Returns (path or None, what was searched)."""
+    if project:
+        p = project
+        if os.path.isdir(p):
+            hits = [os.path.join(p, f) for f in os.listdir(p) if f.lower().endswith(".uefnproject")]
+            p = hits[0] if len(hits) == 1 else None
+        return (p if p and os.path.isfile(p) and p.lower().endswith(".uefnproject") else None), [project]
+    want = (content_root or "").strip("/")
+    home = os.environ.get("USERPROFILE") or os.path.expanduser("~")
+    roots = [os.path.join(home, *r.split("/")) for r in FORTNITE_PROJECTS]
+    if os.environ.get("OneDrive"):
+        roots.append(os.path.join(os.environ["OneDrive"], "Documents", "Fortnite Projects"))
+    searched = []
+    for r in dict.fromkeys(roots):
+        if not os.path.isdir(r):
+            continue
+        searched.append(r)
+        for d in os.listdir(r):
+            full = os.path.join(r, d)
+            if not os.path.isdir(full):
+                continue
+            for f in os.listdir(full):
+                if not f.lower().endswith(".uefnproject"):
+                    continue
+                try:
+                    with open(os.path.join(full, f), encoding="utf-8-sig") as fh:
+                        j = json.load(fh)
+                except (OSError, ValueError):
+                    continue
+                if any(isinstance(pl, dict) and pl.get("bIsRoot") and pl.get("name") == want
+                       for pl in j.get("plugins") or []):
+                    return os.path.join(full, f), searched
+    return None, searched
+
+
+def brand_of(project_json):
+    """The brand-template evidence a .uefnproject carries: (brand or None, the fields read). MEASURED: a project made
+    from a blank template (43.10) holds epicApp "" and featureSet "". NOT MEASURED: the values a brand template writes,
+    so any non-empty one is taken as the brand and named, and the live row UB170 records them."""
+    j = project_json if isinstance(project_json, dict) else {}
+    fields = {k: j.get(k) for k in ("epicApp", "featureSet")}
+    brand = next((str(v) for v in fields.values() if isinstance(v, str) and v.strip()), None)
+    return brand, fields
+
+
+def _box(v):
+    if not isinstance(v, dict):
+        return None
+    lo, hi = v.get("min"), v.get("max")
+    try:
+        return tuple(float(lo[c]) for c in "xyz"), tuple(float(hi[c]) for c in "xyz")
+    except (TypeError, KeyError, ValueError):
+        return None
+
+
+def _overlap_depth(a, b):
+    """The smallest overlap along x, y and z of two boxes (negative when they are apart)."""
+    return min(min(a[1][i], b[1][i]) - max(a[0][i], b[0][i]) for i in range(3))
+
+
+def brand_check(T, project="", tolerance_cm=1.0, overlap_classes=None, limit=2000, scale_tolerance=1e-3):
+    """The brand-template rules checked in the open level: actors off unit scale, pairs of brick and prop actors whose
+    bounds overlap past tolerance_cm, and devices of the kinds Epic reviews by hand - each named and located, each rule
+    cited with its page and the date it was read. Refused, not passed, for a project not on a brand template. Read only.
+    Needs the listener: over Epic's MCP the level's actors come back without paths (FindActors), so nothing could be
+    located."""
+    if isinstance(tolerance_cm, bool) or not isinstance(tolerance_cm, (int, float)) or not 0 <= tolerance_cm <= 1000:
+        raise StepError("refused", "tolerance_cm must be a number 0-1000")
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 5000:
+        raise StepError("refused", "limit must be an integer 1-5000")
+    if overlap_classes is not None and (not isinstance(overlap_classes, list) or not all(
+            isinstance(c, str) and c for c in overlap_classes)):
+        raise StepError("refused", "overlap_classes must be a list of class-name words")
+    if not hasattr(T, "typed"):
+        raise StepError("refused", "uefn_brand_check needs MifBridge's listener in UEFN: over Epic's MCP the level's "
+                        "actors come back without paths, so no actor could be named and located. Nothing was read; "
+                        "call uefn_install (or set MIF_UEFN_TRANSPORT=listener)")
+    root = T.content_root()
+    pfile, searched = project_file(root, project)
+    if not pfile:
+        raise StepError("refused", "the open project's .uefnproject was not found (content root %s; searched %s); pass "
+                        "project with its path" % (root, searched or "no Fortnite Projects folder"))
+    try:
+        with open(pfile, encoding="utf-8-sig") as fh:
+            pj = json.load(fh)
+    except (OSError, ValueError) as e:
+        raise StepError("refused", "%s does not read as a project file: %s" % (pfile, e))
+    brand, fields = brand_of(pj)
+    if not brand:
+        raise StepError("refused", "%s is not on a brand template (epicApp and featureSet are empty, as in a project made "
+                        "from a blank template), so the brand rules do not apply; nothing was checked or passed"
+                        % os.path.basename(pfile))
+    found = T.typed("find", {"label_prefix": "", "limit": limit})
+    actors = [a for a in found.get("actors") or [] if isinstance(a, dict) and a.get("path")]
+    if not actors:
+        raise StepError("error", "the level answered no actors (%s): an empty scan checks nothing" % json.dumps(
+            {k: found.get(k) for k in ("count", "returned")}))
+    words = [w.lower() for w in (overlap_classes or OVERLAP_CLASS_WORDS)]
+    scaled, flagged, boxes, unread = [], [], [], []
+    for a in actors:
+        cls = str(a.get("class") or "")
+        xf = a.get("xform") or {}
+        sc, loc = xf.get("scale") or {}, xf.get("location")
+        if sc and any(abs(float(sc.get(c, 1.0)) - 1.0) > scale_tolerance for c in "xyz"):
+            scaled.append({"label": a.get("label"), "path": a["path"], "class": cls, "scale": sc, "location": loc})
+        low = (cls + " " + str(a.get("label") or "")).lower()
+        kind = next((what for w, what in FLAGGED_DEVICES if w in low.replace(" ", "")), None)
+        if kind:
+            flagged.append({"label": a.get("label"), "path": a["path"], "class": cls, "kind": kind, "location": loc})
+        if any(w in cls.lower() for w in words):
+            try:
+                b = _box(T.read(ACTOR + ".GetActorBounds", {"actor": ref(a["path"])}))
+            except StepError as e:
+                unread.append({"path": a["path"], "error": str(e)[:160]})
+                continue
+            if b is None:
+                unread.append({"path": a["path"], "error": "GetActorBounds answered no box"})
+                continue
+            boxes.append((a, b))
+    boxes.sort(key=lambda ab: ab[1][0][0])
+    pairs = []
+    for i, (a, ba) in enumerate(boxes):
+        for b, bb in boxes[i + 1:]:
+            if bb[0][0] > ba[1][0] - tolerance_cm:
+                break
+            depth = _overlap_depth(ba, bb)
+            if depth > tolerance_cm:
+                pairs.append({"a": {"label": a.get("label"), "path": a["path"]},
+                              "b": {"label": b.get("label"), "path": b["path"]}, "depthCm": round(depth, 2),
+                              "at": [round((max(ba[0][k], bb[0][k]) + min(ba[1][k], bb[1][k])) / 2, 1)
+                                     for k in range(3)]})
+    pairs.sort(key=lambda p: -p["depthCm"])
+    checks = [
+        {"rule": "noScale", "status": "fail" if scaled else "pass", "count": len(scaled), "actors": scaled[:200],
+         "checked": len(actors), "source": dict(BRAND_RULES["noScale"], read=BRAND_RULES_READ)},
+        {"rule": "noOverlap", "status": "fail" if pairs else "pass", "count": len(pairs), "pairs": pairs[:200],
+         "checkedAmong": len(boxes), "classWords": words, "toleranceCm": tolerance_cm, "unread": unread[:50] or None,
+         "detail": "world bounding boxes overlapping by more than toleranceCm on every axis; a box is coarser than the "
+                   "mesh, so a pair here is a candidate, and Epic's own overlap validator in UEFN has the last word",
+         "source": dict(BRAND_RULES["noOverlap"], read=BRAND_RULES_READ)},
+        {"rule": "textInputDevices", "status": "warn" if flagged else "pass", "count": len(flagged),
+         "devices": flagged[:200], "detail": "these pass only after Epic's extra review; matched on class and label",
+         "source": dict(BRAND_RULES["textInputDevices"], read=BRAND_RULES_READ)},
+    ]
+    return {"project": pfile, "brand": brand, "brandFields": fields, "actors": len(actors),
+            "truncated": found.get("truncated") or None, "checks": checks,
+            "passed": all(c["status"] != "fail" for c in checks),
+            "notChecked": {"noModification": dict(BRAND_RULES["noModification"], read=BRAND_RULES_READ,
+                                                  why="a recolour or crop is a change to the asset, which a level "
+                                                      "read does not see"),
+                           "aiConversation": "AI conversation features are not allowed on brand islands; no Epic "
+                                             "page was read for it here, so it is not checked or cited",
+                           "otherBrands": "only LEGO's level rules were read; other brand templates' pages were not",
+                           "whichAssetsAreLego": "the scale and overlap rules name LEGO elements and building props; "
+                                                 "which asset is one is not read, so every scaled actor is listed"},
+            "mismatch": ["%d actor(s) could not be bounded" % len(unread)] if unread and not boxes else []}
+
+
+# ---------------------------------------------------------------- one performance report (spec 1.5, 2026-11-26)
+SESSION = "ValkyrieFortniteToolset.SessionToolset"
+SPATIAL = "SpatialProfilerToolset.ProfilerToolset"
+INSIGHTS_TARGETS = "InsightsToolset.InsightsTargetToolset"
+TIMING = "InsightsToolset.TimingProfilerToolset"
+SNAPSHOT = "InsightsToolset.MemorySnapshotToolset"
+# The units the spatial profiler's metrics declare (ListMetrics: "bytes for memory, microseconds for time, empty for a
+# count"); the report's two tables are these two.
+PERF_UNITS = {"microseconds": "frameTime", "bytes": "memory"}
+
+
+def _rows(v):
+    return [r for r in v or [] if isinstance(r, dict)] if isinstance(v, list) else []
+
+
+def perf_report(T, sample_seconds=0, capture_seconds=0, snapshot=False, top=10, sleep=time.sleep):
+    """One report from the profilers Epic exposes, on a running session: the spatial profiler's worst locations by
+    frame time and by memory (its acquired sources' time and memory metrics, stats and hotspots), and - when asked - a
+    timing capture of each session process (Verse sampling on the server where the build offers it) and a memory
+    snapshot of the local client, each file named, capture status read before and after. Reads only, unless
+    sample_seconds, capture_seconds or snapshot asks for the writes that collect."""
+    for k, v, hi in (("sample_seconds", sample_seconds, 600), ("capture_seconds", capture_seconds, 600),
+                     ("top", top, 100)):
+        if isinstance(v, bool) or not isinstance(v, int) or not 0 <= v <= hi:
+            raise StepError("refused", "%s must be an integer 0-%d" % (k, hi))
+    if not isinstance(snapshot, bool):
+        raise StepError("refused", "snapshot must be true or false")
+    if top < 1:
+        raise StepError("refused", "top must be at least 1")
+    status = T.read(SESSION + ".GetSessionStatus", {})
+    if status != "Connected":
+        raise StepError("refused", "uefn_perf_report needs a running session, and GetSessionStatus answers %r: start "
+                        "one with uefn_session start (the profilers read the session's client and server). Nothing "
+                        "was read or collected" % (status,))
+    out = {"session": status, "gameState": T.read(SESSION + ".GetGameState", {}), "notRead": {}}
+    out["samplingBefore"] = T.read(SPATIAL + ".GetSamplingStatus", {})
+    if sample_seconds:
+        clients = _rows(T.read(SPATIAL + ".ListClients", {}))
+        acquired = []
+        for c in clients:
+            if c.get("bIsAlive") and not c.get("bIsAcquired") and not c.get("bIsSameProcess") and c.get("instanceId"):
+                got = T.call(SPATIAL + ".AcquireSource", {"instanceId": c["instanceId"]})
+                acquired.append({"client": c.get("displayName"), "source": (got or {}).get("label")
+                                 if isinstance(got, dict) else got})
+        T.call(SPATIAL + ".StartSampling", {})
+        sleep(sample_seconds)
+        T.call(SPATIAL + ".StopSampling", {})
+        out["sampled"] = {"seconds": sample_seconds, "acquired": acquired}
+    tables = {"frameTime": [], "memory": []}
+    stats_rows, sources_with_data = [], 0
+    sources = _rows(T.read(SPATIAL + ".ListSources", {}))
+    for s in sources:
+        handle = s.get("handle")
+        if not isinstance(handle, dict):
+            continue
+        metrics = _rows(T.read(SPATIAL + ".ListMetrics", {"source": handle}))
+        had = False
+        for m in metrics:
+            table = PERF_UNITS.get(m.get("unit"))
+            if not table or not m.get("bHasData") or not isinstance(m.get("metric"), dict):
+                continue
+            had = True
+            st = T.read(SPATIAL + ".GetMetricStats", {"source": handle, "metric": m["metric"]}) or {}
+            hot = _rows(T.read(SPATIAL + ".GetMetricHotspots", {"source": handle, "metric": m["metric"],
+                                                                "maxResults": top}))
+            stats_rows.append({"source": s.get("label"), "metric": m.get("label"), "unit": m.get("unit"),
+                               "threshold": m.get("thresholdValue") if m.get("bHasThreshold") else None,
+                               "stats": st.get("stats") if isinstance(st, dict) else st})
+            for h in hot:
+                tables[table].append({"source": s.get("label"), "metric": m.get("label"), "unit": m.get("unit"),
+                                      "value": h.get("value"), "location": h.get("location"),
+                                      "overBudget": h.get("bExceedsThreshold")})
+        sources_with_data += had
+    for k in tables:
+        tables[k] = sorted(tables[k], key=lambda r: -(r["value"] if isinstance(r["value"], (int, float)) else 0))[:top]
+    out.update(worstFrameTime=tables["frameTime"], worstMemory=tables["memory"], metricStats=stats_rows,
+               sources=[{"label": s.get("label"), "alive": s.get("bIsAlive"), "remote": s.get("bIsRemote"),
+                         "state": s.get("state"), "locationSamples": s.get("numLocationSamples")} for s in sources])
+    targets = _rows(T.read(INSIGHTS_TARGETS + ".ListTargets", {}))
+    out["targets"] = [{"instanceId": t.get("instanceId"), "name": t.get("displayName"), "server": t.get("bIsServer"),
+                       "capturing": t.get("bIsCapturing")} for t in targets]
+    verse = T.read(TIMING + ".GetRecordedChannels", {"kind": "Server"})
+    out["verseTiming"] = {"offered": isinstance(verse, list) and "verse" in verse, "serverChannels": verse}
+    captures = []
+    if capture_seconds:
+        started = []
+        for t in targets:
+            iid = t.get("instanceId")
+            can = T.read(TIMING + ".CanCapture", {"instanceId": iid}) or {}
+            row = {"target": t.get("displayName"), "server": t.get("bIsServer"),
+                   "before": T.read(TIMING + ".GetCaptureStatus", {"instanceId": iid})}
+            if not (isinstance(can, dict) and can.get("bCanUse")):
+                row["skipped"] = (can or {}).get("reason") if isinstance(can, dict) else "CanCapture answered %r" % can
+                captures.append(row)
+                continue
+            T.call(TIMING + ".StartCapture", {"instanceId": iid})
+            started.append((iid, row))
+        sleep(capture_seconds)
+        for iid, row in started:
+            row["file"] = T.call(TIMING + ".StopCapture", {"instanceId": iid})
+            row["after"] = T.read(TIMING + ".GetCaptureStatus", {"instanceId": iid})
+            captures.append(row)
+    out["captures"] = captures or None
+    snap = None
+    if snapshot:
+        local = [t for t in targets if not t.get("bIsServer")]
+        for t in local:
+            can = T.read(SNAPSHOT + ".CanSnapshot", {"instanceId": t.get("instanceId")}) or {}
+            if isinstance(can, dict) and can.get("bCanUse"):
+                snap = {"target": t.get("displayName"),
+                        "file": T.call(SNAPSHOT + ".TakeSnapshot", {"instanceId": t.get("instanceId")})}
+                break
+        if snap is None:
+            snap = {"skipped": "no client target answered CanSnapshot true (only local clients are supported)"}
+        out["notRead"]["largestObjects"] = ("the snapshot file records every loaded UObject and its memory, and no "
+                                            "Epic tool reads one back; open it in Unreal Insights")
+    out["snapshot"] = snap
+    out["capturesListed"] = T.read(INSIGHTS_TARGETS + ".ListCaptures", {})
+    out["samplingAfter"] = T.read(SPATIAL + ".GetSamplingStatus", {})
+    if out["verseTiming"]["offered"] and not capture_seconds:
+        out["notRead"]["verseTiming"] = "Verse sampling is in a server timing capture: pass capture_seconds"
+    bad = []
+    if not sources_with_data:
+        bad.append("no spatial profiler source holds time or memory samples (%d source(s)): an empty report measured "
+                   "nothing - pass sample_seconds to collect, or sample from the Spatial Profiler panel"
+                   % len(sources))
+    for c in captures:
+        if "file" in c and not c["file"]:
+            bad.append("the capture of %s named no file" % c.get("target"))
+    out["mismatch"] = bad
+    return out
+
+
+# ---------------------------------------------------------------- a widget from a layout description (spec 1.5)
+UMG = "UMGToolSet.UMGToolSet"
+WSA = "WidgetStaticAnalysisToolset.WidgetStaticAnalysisToolset"
+VFIELDS = "VerseFieldsToolset.VerseFieldsToolset"
+APPT = "EditorToolset.EditorAppToolset"
+UI_NODE_KEYS = {"name", "class", "text", "position", "size", "anchors", "alignment", "children"}
+UI_FIELD_KEYS = {"name", "type", "default", "bind"}
+UI_BIND_KEYS = {"widget", "property", "mode"}
+UI_LAYOUT_KEYS = ("position", "size", "anchors", "alignment")
+UI_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+
+
+def _xy(v, where):
+    if not isinstance(v, dict) or set(v) != {"x", "y"}:
+        raise StepError("refused", "%s must be {x, y}, both given" % where)
+    return {"x": _num(v["x"], where + ".x"), "y": _num(v["y"], where + ".y")}
+
+
+def _ui_nodes(node, parent=None, where="tree", out=None):
+    """The tree flattened depth-first, each node checked: keys, a valid unique name, a class, layout as {x, y}."""
+    out = [] if out is None else out
+    if not isinstance(node, dict):
+        raise StepError("refused", "%s must be an object" % where)
+    unknown = sorted(set(node) - UI_NODE_KEYS)
+    if unknown:
+        raise StepError("refused", "%s: unknown key %s (accepted: %s)" % (where, ", ".join(unknown),
+                                                                         ", ".join(sorted(UI_NODE_KEYS))))
+    name, cls = node.get("name"), node.get("class")
+    if not isinstance(name, str) or not UI_NAME.match(name):
+        raise StepError("refused", "%s.name must be an identifier (letters, digits, underscore), got %r" % (where, name))
+    if not isinstance(cls, str) or not cls:
+        raise StepError("refused", "%s.class is required (a widget class name such as CanvasPanel or TextBlock)" % where)
+    if "text" in node and not isinstance(node["text"], str):
+        raise StepError("refused", "%s.text must be a string" % where)
+    layout = {}
+    for k in UI_LAYOUT_KEYS:
+        if k == "anchors" and k in node:
+            a = node[k]
+            if not isinstance(a, dict) or set(a) != {"min", "max"}:
+                raise StepError("refused", "%s.anchors must be {min: {x, y}, max: {x, y}}" % where)
+            layout[k] = {"min": _xy(a["min"], where + ".anchors.min"), "max": _xy(a["max"], where + ".anchors.max")}
+        elif k in node:
+            layout[k] = _xy(node[k], "%s.%s" % (where, k))
+    kids = node.get("children") or []
+    if not isinstance(kids, list):
+        raise StepError("refused", "%s.children must be a list" % where)
+    out.append({"name": name, "class": cls, "parent": parent, "text": node.get("text"), "layout": layout})
+    for i, k in enumerate(kids):
+        _ui_nodes(k, name, "%s.children[%d]" % (where, i), out)
+    return out
+
+
+def _short_class(path):
+    return str(path or "").rsplit(".", 1)[-1].rsplit("/", 1)[-1]
+
+
+def _layout_values(layout):
+    """CanvasPanelSlot's LayoutData from position, size, anchors and alignment (UE's FAnchorData names)."""
+    data = {}
+    if "position" in layout or "size" in layout:
+        p, s = layout.get("position") or {"x": 0.0, "y": 0.0}, layout.get("size") or {"x": 100.0, "y": 30.0}
+        data["Offsets"] = {"Left": p["x"], "Top": p["y"], "Right": s["x"], "Bottom": s["y"]}
+    if "anchors" in layout:
+        a = layout["anchors"]
+        data["Anchors"] = {"Minimum": {"X": a["min"]["x"], "Y": a["min"]["y"]},
+                           "Maximum": {"X": a["max"]["x"], "Y": a["max"]["y"]}}
+    if "alignment" in layout:
+        data["Alignment"] = {"X": layout["alignment"]["x"], "Y": layout["alignment"]["y"]}
+    return {"LayoutData": data}
+
+
+def _exported_numbers(text, keys):
+    """Numbers named in an exported struct value: (Left=10.000000,Top=5.000000,...) -> {Left: 10.0, ...}."""
+    out = {}
+    for k in keys:
+        m = re.search(r"\b%s=(-?[0-9.]+(?:[eE]-?[0-9]+)?)" % k, str(text or ""))
+        if m:
+            out[k] = float(m.group(1))
+    return out
+
+
+def _set_listed(T, obj, values):
+    """ObjectToolset.SetProperties for names UEFN lists on the object (its allow-list), or the reason it cannot."""
+    allowed = _allow_list(T.read(OBJECT + ".ListProperties", {"instance": ref(obj)}))
+    keys = {}
+    for k in values:
+        hit = next((n for n in allowed if n.lower() == k.lower()), None)
+        if hit is None:
+            return "%s is not a property UEFN lists on %s (listed: %s)" % (k, obj.rsplit(".", 1)[-1],
+                                                                          ", ".join(allowed)[:200])
+        keys[k] = hit
+    T.call(OBJECT + ".SetProperties", {"instance": ref(obj), "values": json.dumps({keys[k]: v for k, v in
+                                                                                    values.items()})})
+    return None
+
+
+def ui_build(T, folder, name, tree, fields=None, parent_class="/Script/UMG.UserWidget", render=False,
+             capture_dir=None):
+    """A Widget Blueprint built from a layout description: the tree (panels, text, images, buttons) with canvas
+    layout, Verse fields and the widget properties each drives, compiled, then read back through the static-analysis
+    tools (the tree, slots, properties and connections). Every class, field type and binding is checked BEFORE the first
+    write; a class UEFN offers but refuses at AddWidget is listed (refusedClasses) and its subtree skipped."""
+    folder, name = _text({"folder": folder}, "folder"), _text({"name": name}, "name")
+    if not folder.startswith("/"):
+        root = T.content_root()
+        if not root:
+            raise StepError("refused", "folder must be a full content path: the project's content root could not be "
+                            "read")
+        folder = root.rstrip("/") + "/" + folder.strip("/")
+    folder = folder.rstrip("/")
+    if not UI_NAME.match(name):
+        raise StepError("refused", "name must be an identifier (letters, digits, underscore)")
+    nodes = _ui_nodes(tree)
+    by_name = {}
+    for n in nodes:
+        if n["name"] in by_name:
+            raise StepError("refused", "two widgets are named %s; names must be unique" % n["name"])
+        by_name[n["name"]] = n
+    fields = fields or []
+    if not isinstance(fields, list):
+        raise StepError("refused", "fields must be a list")
+    for i, f in enumerate(fields):
+        if not isinstance(f, dict) or sorted(set(f) - UI_FIELD_KEYS):
+            raise StepError("refused", "fields[%d]: unknown key %s (accepted: %s)" % (
+                i, sorted(set(f) - UI_FIELD_KEYS) if isinstance(f, dict) else "-", ", ".join(sorted(UI_FIELD_KEYS))))
+        if not isinstance(f.get("name"), str) or not UI_NAME.match(f["name"]) or not isinstance(f.get("type"), str):
+            raise StepError("refused", "fields[%d] needs a name (identifier) and a type" % i)
+        if "default" in f and not isinstance(f["default"], str):
+            raise StepError("refused", "fields[%d].default must be a string (Verse's default text)" % i)
+        for j, b in enumerate(f.get("bind") or []):
+            if not isinstance(b, dict) or sorted(set(b) - UI_BIND_KEYS) or not isinstance(b.get("widget"), str) \
+                    or not isinstance(b.get("property"), str):
+                raise StepError("refused", "fields[%d].bind[%d] needs widget and property (and optional mode)" % (i, j))
+            if b["widget"] not in by_name:
+                raise StepError("refused", "fields[%d].bind[%d]: no widget %s in the tree" % (i, j, b["widget"]))
+    if not isinstance(render, bool):
+        raise StepError("refused", "render must be true or false")
+    # Everything checked against the running UEFN before the first write.
+    offered = {}
+    for c in T.read(UMG + ".ListWidgetClasses", {"filter": ""}) or []:
+        p = refpath((c or {}).get("widgetClass")) if isinstance(c, dict) else None
+        if p:
+            offered[_short_class(p).lower()] = {"path": p, "panel": bool(c.get("bIsPanel"))}
+    missing = sorted({n["class"] for n in nodes if _short_class(n["class"]).lower() not in offered})
+    if missing:
+        raise StepError("refused", "UEFN does not offer the widget class(es) %s (ListWidgetClasses); nothing was "
+                        "made. Offered here: %s" % (", ".join(missing), ", ".join(sorted(
+                            _short_class(v["path"]) for v in offered.values()))[:600]))
+    for n in nodes:
+        n["classPath"] = offered[_short_class(n["class"]).lower()]["path"]
+        parent = by_name.get(n["parent"]) if n["parent"] else None
+        if parent and not offered[_short_class(parent["class"]).lower()]["panel"]:
+            raise StepError("refused", "%s is a child of %s, which is not a panel (cannot hold children)"
+                            % (n["name"], parent["name"]))
+        if n["layout"] and not (parent and _short_class(parent["classPath"]) == "CanvasPanel"):
+            raise StepError("refused", "%s gives position, size, anchors or alignment, which a widget takes only "
+                            "inside a CanvasPanel; its parent is %s" % (n["name"], parent["class"] if parent else
+                                                                         "none (it is the root)"))
+    if fields:
+        sup = T.read(VFIELDS + ".GetSupportedVerseFieldTypes", {}) or {}
+        types_ok = (sup.get("fieldTypes") if isinstance(sup, dict) else None) or []
+        bad = [f["type"] for f in fields if f["type"] not in types_ok]
+        if bad:
+            raise StepError("refused", "Verse field type(s) %s are not accepted by this UEFN (GetSupportedVerseField"
+                            "Types: %s); nothing was made" % (", ".join(bad), ", ".join(types_ok)))
+    wbp_pkg = "%s/%s" % (folder, name)
+    if T.read(ASSET + ".Exists", {"path": wbp_pkg}):
+        raise StepError("refused", "%s already exists; uefn_ui_build makes a new Widget Blueprint and does not edit "
+                        "one in place" % wbp_pkg)
+    # The writes.
+    wbp = refpath(T.call(UMG + ".CreateWidgetBlueprint", {"folderPath": folder, "assetName": name,
+                                                          "parentClass": ref(parent_class)}))
+    if not wbp:
+        raise StepError("error", "CreateWidgetBlueprint answered no blueprint for %s" % wbp_pkg)
+    made, refused, skipped, set_bad = {}, [], set(), []
+    for n in nodes:
+        if n["parent"] in skipped or (n["parent"] and n["parent"] not in made):
+            skipped.add(n["name"])
+            continue
+        args = {"widgetBlueprint": ref(wbp), "widgetClass": ref(n["classPath"]), "widgetDisplayName": n["name"]}
+        if n["parent"]:
+            args["parentWidget"] = ref(made[n["parent"]]["widget"])
+        try:
+            info = T.call(UMG + ".AddWidget", args)
+        except StepError as e:
+            if e.kind != "error":
+                raise
+            refused.append({"widget": n["name"], "class": n["classPath"], "error": str(e)[:300]})
+            skipped.add(n["name"])
+            continue
+        w = refpath((info or {}).get("widget")) if isinstance(info, dict) else None
+        if not w:
+            refused.append({"widget": n["name"], "class": n["classPath"], "error": "AddWidget answered no widget"})
+            skipped.add(n["name"])
+            continue
+        made[n["name"]] = {"widget": w, "slot": refpath(info.get("slot")), "name": info.get("widgetName")}
+        if n["text"] is not None:
+            why = _set_listed(T, w, {"Text": n["text"]})
+            if why:
+                set_bad.append("%s: text not set (%s)" % (n["name"], why))
+        if n["layout"]:
+            slot = made[n["name"]]["slot"]
+            why = _set_listed(T, slot, _layout_values(n["layout"])) if slot else "AddWidget answered no slot"
+            if why:
+                set_bad.append("%s: layout not set (%s)" % (n["name"], why))
+    bound = []
+    for f in fields:
+        spec = {"type": f["type"]}
+        if f.get("default"):
+            spec["defaultValue"] = f["default"]
+        T.call(VFIELDS + ".AddVerseField", {"widgetBlueprint": ref(wbp), "fieldName": f["name"], "spec": spec})
+        for b in f.get("bind") or []:
+            if b["widget"] not in made:
+                set_bad.append("%s: not bound to %s, which was not made" % (f["name"], b["widget"]))
+                continue
+            a = {"widgetBlueprint": ref(wbp), "verseFieldName": f["name"], "targetWidget": ref(made[b["widget"]]["widget"]),
+                 "widgetPropertyPath": b["property"]}
+            if b.get("mode"):
+                a["mode"] = b["mode"]
+            bound.append({"field": f["name"], "widget": b["widget"], "property": b["property"],
+                          "binding": T.call(VFIELDS + ".BindWidgetPropertyToVerseField", a)})
+    compiled = T.call(UMG + ".CompileWidgetBlueprint", {"widgetBlueprint": ref(wbp)})
+    # The read-back, through the static-analysis tools (not the tools that wrote).
+    desc = T.read(WSA + ".DescribeWidget", {"widgetBlueprint": ref(wbp)}) or {}
+    rows = {str(r.get("widgetName")): r for r in (desc.get("widgets") or []) if isinstance(r, dict)}
+    paths = {refpath(r.get("widget")): str(r.get("widgetName")) for r in rows.values()}
+    bad = list(set_bad)
+    tree_back = []
+    for n in nodes:
+        if n["name"] not in made:
+            continue
+        r = rows.get(n["name"])
+        if r is None:
+            bad.append("%s is not in the tree DescribeWidget reads back" % n["name"])
+            continue
+        got_parent = paths.get(refpath(r.get("parent")))
+        cls = refpath(r.get("widgetClassPath"))
+        row = {"name": n["name"], "class": _short_class(cls), "parent": got_parent, "depth": r.get("depth")}
+        if _short_class(cls) != _short_class(n["classPath"]):
+            bad.append("%s reads back as %s, not %s" % (n["name"], cls, n["classPath"]))
+        if got_parent != n["parent"]:
+            bad.append("%s reads back under %s, not %s" % (n["name"], got_parent, n["parent"]))
+        props = {p.get("propertyName"): p.get("exportedValue") for p in r.get("properties") or [] if isinstance(p, dict)}
+        if n["text"] is not None:
+            row["text"] = props.get("Text")
+            if n["text"] not in str(props.get("Text") or ""):
+                bad.append("%s's Text reads back %r, not %r" % (n["name"], props.get("Text"), n["text"]))
+        if n["layout"]:
+            slot = {p.get("propertyName"): p.get("exportedValue") for p in r.get("slotProperties") or []
+                    if isinstance(p, dict)}
+            got = _exported_numbers(slot.get("LayoutData"), ("Left", "Top", "Right", "Bottom", "X", "Y"))
+            row["layoutData"] = slot.get("LayoutData")
+            want = _layout_values(n["layout"])["LayoutData"].get("Offsets") or {}
+            off = [k for k, v in want.items() if k not in got or abs(got[k] - v) > 0.01]
+            if off:
+                bad.append("%s's slot reads back %r; %s differ" % (n["name"], slot.get("LayoutData"), ", ".join(off)))
+        tree_back.append(row)
+    vf = T.read(VFIELDS + ".ListVerseFields", {"widgetBlueprint": ref(wbp)}) if fields else None
+    listed = {str(x.get("name")): x for x in vf or [] if isinstance(x, dict)}
+    for f in fields:
+        if f["name"] not in listed:
+            bad.append("Verse field %s is not listed after the build" % f["name"])
+        elif str(listed[f["name"]].get("type")) != f["type"]:
+            bad.append("Verse field %s reads back as %s, not %s" % (f["name"], listed[f["name"]].get("type"), f["type"]))
+    conn = T.read(WSA + ".GetWidgetConnectionMap", {"widgetBlueprint": ref(wbp)}) if bound else None
+    crow = [c for c in ((conn or {}).get("connections") or []) if isinstance(c, dict)]
+    for b in bound:
+        if not any(c.get("widget") == b["widget"] and b["field"] in str(c.get("connectionName")) for c in crow):
+            bad.append("the binding of %s to %s.%s is not in GetWidgetConnectionMap" % (b["field"], b["widget"],
+                                                                                         b["property"]))
+    if compiled is not True:
+        bad.append("CompileWidgetBlueprint answered %r" % (compiled,))
+    if refused:
+        bad.append("UEFN refused %d widget(s) at AddWidget: %s" % (len(refused), ", ".join(
+            "%s (%s)" % (r["widget"], _short_class(r["class"])) for r in refused)))
+    out = {"widgetBlueprint": wbp, "compiled": compiled, "tree": tree_back, "refusedClasses": refused or None,
+           "skipped": sorted(skipped - {r["widget"] for r in refused}) or None, "verseFields": list(listed.values())
+           or None, "bindings": bound or None, "connections": crow or None, "saved": False, "mismatch": bad,
+           "notBuilt": {"verseSnippet": "the Verse that shows the widget and sets its fields is not generated yet",
+                        "animations": "not made here; uefn_ui_animate adds them to this blueprint",
+                        "update": "this makes a new Widget Blueprint; uefn_ui_edit edits an existing one"}}
+    if render:
+        try:
+            img = T.read(APPT + ".CaptureAssetImage", {"assetPath": wbp_pkg})
+        except StepError as e:
+            if e.kind != "error":
+                raise
+            img = {"error": str(e)[:200]}
+        data = img.get("data") if isinstance(img, dict) else None
+        if not data:
+            out["render"] = {"rendered": False, "why": "CaptureAssetImage answered no image (%s)" % json.dumps(
+                img, default=str)[:200]}
+        else:
+            import base64
+            raw = base64.b64decode(data)
+            if raw[:8] != b"\x89PNG\r\n\x1a\n" or not capture_dir:
+                out["render"] = {"rendered": False, "bytes": len(raw), "mimeType": img.get("mimeType"),
+                                 "why": "the image is not a PNG" if capture_dir else "no capture folder"}
+            else:
+                os.makedirs(capture_dir, exist_ok=True)
+                path = os.path.join(capture_dir, "%s.png" % name)
+                with open(path, "wb") as fh:
+                    fh.write(raw)
+                out["render"] = {"rendered": True, "file": path, "bytes": len(raw)}
+    return out

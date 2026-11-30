@@ -1,3 +1,4 @@
+# Copyright 2026 Mifsopo. All Rights Reserved.
 """A Blender action baked into per-bone world deltas and played on a skinned Bone rig in Roblox.
 
 WHY. A Model upload brings no animation (RB1026), and rbx_anim_from_blender drives Motor6D joints, not the Bones of a

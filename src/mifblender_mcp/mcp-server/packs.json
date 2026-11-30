@@ -63,6 +63,7 @@
     "bl_list_previews",
     "bl_list_recent_operators",
     "bl_list_scenes",
+    "bl_load_image",
     "bl_manage_external_data",
     "bl_object_info",
     "bl_object_relations",
@@ -72,6 +73,7 @@
     "bl_redo",
     "bl_remap_datablock",
     "bl_rename_object",
+    "bl_request_status",
     "bl_run_python",
     "bl_save_file",
     "bl_scene_info",
@@ -85,6 +87,7 @@
     "bl_transform_object",
     "bl_undo",
     "bl_undo_history",
+    "bl_undo_settings",
     "bl_unlink_objects"
    ],
    "rules": [
@@ -314,18 +317,15 @@
     "bl_loop_cut",
     "bl_mark_seams",
     "bl_merge_vertices",
-    "bl_mesh_from_outline",
     "bl_mesh_quality",
     "bl_mesh_sections",
     "bl_objects_overlap",
     "bl_offset_edges",
-    "bl_push_out_of",
     "bl_ray_cast",
     "bl_relax_loop",
     "bl_rip_edges",
     "bl_select_edges",
     "bl_select_faces",
-    "bl_set_uv_layer",
     "bl_set_vertex_color",
     "bl_slide_edges",
     "bl_snap_to_surface",
@@ -333,7 +333,6 @@
     "bl_transform_selection",
     "bl_uv_info",
     "bl_uv_stitch",
-    "bl_uv_straighten_islands",
     "bl_uv_transform_islands",
     "bl_vertex_info"
    ],
@@ -383,7 +382,6 @@
     "bl_add_procedural_texture",
     "bl_assign_material_to_faces",
     "bl_bake_hidden_face_map",
-    "bl_bake_texture",
     "bl_build_lod_chain",
     "bl_channel_pack_image",
     "bl_create_image",
@@ -411,7 +409,6 @@
     "bl_set_material_texture",
     "bl_set_material_volume",
     "bl_set_vertex_color_by_rule",
-    "bl_spray_text_art",
     "bl_transfer_face_materials",
     "bl_unwrap_organic",
     "bl_uv_move_vertices",
@@ -514,6 +511,7 @@
     "bl_link_group_nodes",
     "bl_list_group_nodes",
     "bl_list_node_groups",
+    "bl_mesh_from_outline",
     "bl_normal_map_convention",
     "bl_read_mesh_data",
     "bl_remove_node",
@@ -523,7 +521,8 @@
     "bl_set_mesh_attribute",
     "bl_set_mesh_vertices",
     "bl_set_node_property",
-    "bl_spin_mesh"
+    "bl_spin_mesh",
+    "bl_spray_text_art"
    ],
    "requires": [
     "blender_core"
@@ -602,16 +601,27 @@
   },
   "blender_lighting": {
    "title": "Blender: Lights, Cameras & World",
-   "description": "Lighting and framing: lights and their shadows, IES, linking and influence, light probes, cameras and panoramas, aiming, the world, and the viewport's view and shading.",
+   "description": "Lighting and framing: lights and their shadows, IES, gobos, linking and influence, light probes, a power budget and a light meter, emissive panels; cameras and panoramas, aiming, framing on objects or a third, orbit rigs, shake and occlusion; the world - HDRI and its grade, sky, gradient, fog, measured as light - and the viewport.",
    "backend": "blender",
    "tools": [
     "bl_aim_object",
     "bl_bake_light_probe",
+    "bl_camera_frame_object",
+    "bl_camera_frustum_check",
+    "bl_camera_occlusion_report",
+    "bl_camera_rig_orbit",
+    "bl_camera_shake",
+    "bl_camera_subject_framing",
     "bl_create_camera",
     "bl_create_light",
     "bl_create_light_probe",
     "bl_create_world",
     "bl_frame_viewport",
+    "bl_light_emissive_mesh",
+    "bl_light_exposure_meter",
+    "bl_light_gobo",
+    "bl_light_linking_report",
+    "bl_light_power_budget",
     "bl_list_cameras",
     "bl_list_lights",
     "bl_list_worlds",
@@ -628,12 +638,31 @@
     "bl_set_viewport_shading",
     "bl_set_viewport_view",
     "bl_set_world",
-    "bl_world_info"
+    "bl_solve_exposure",
+    "bl_world_ambient_probe",
+    "bl_world_fog_volume",
+    "bl_world_gradient",
+    "bl_world_hdri_adjust",
+    "bl_world_info",
+    "bl_world_sky_texture"
    ],
    "requires": [
     "blender_core"
    ],
    "rules": [
+    {
+     "rule": "bl_light_exposure_meter uses Cycles' light: a point gives power/(4 pi) x cos/d^2, a spot the same inside its cone with no extra cosine, a sun strength x cos. On Blender 3.6 an area light gives pi/4 of 4.2's light for one power. exposureForMidGrey makes a grey card read 0.18.",
+     "tools": [
+      "bl_light_exposure_meter"
+     ]
+    },
+    {
+     "rule": "bl_camera_frame_object keeps the camera's direction and moves it to the nearest place where every vertex fits inside the margin; read allInside and marginsAfter, then bl_camera_frustum_check for what else the frame holds, cuts or clips.",
+     "tools": [
+      "bl_camera_frame_object",
+      "bl_camera_frustum_check"
+     ]
+    },
     {
      "rule": "Cycles alone renders IES profiles (bl_set_light_ies) and bl_set_world use_as_light; EEVEE alone reads bl_set_light diffuse_factor/specular_factor and bl_set_light_shadow filter_radius/jitter. Replies flag this in engineHonoursIES, inertUnderThisEngine or measuredNoEffect.",
      "tools": [
@@ -743,7 +772,6 @@
     "bl_rename_bones",
     "bl_set_action",
     "bl_set_bone_pose",
-    "bl_set_bone_properties",
     "bl_set_bone_rest",
     "bl_set_constraint",
     "bl_set_frame_range",
@@ -835,7 +863,7 @@
   },
   "blender_rigging": {
    "title": "Blender: Control Rigs",
-   "description": "Build a control rig: add a Rigify metarig or bone sample at a size, set rig types and parameters, bone collections and their UI rows, generate and regenerate with the refusals Rigify does not make, IK/FK snapping; FK and IK controls over an existing deform skeleton; the armature's display options; the rig's pose library - pose assets stored and applied at a blend or flipped. Bones, poses, weights and keys are blender_animation.",
+   "description": "Build a control rig: add a Rigify metarig or bone sample at a size, set rig types and parameters, bone collections and their UI rows, generate and regenerate with the refusals Rigify does not make, IK/FK snapping; FK and IK controls over an existing deform skeleton; the armature's display options; the rig's pose library - pose assets stored and applied at a blend or flipped; a skin's weights, an armature and its shape keys audited, a shape key split into its two sides, the pose cleared to rest, the weights checked across the mirror and the vertices a heat bind left empty filled, each bone bent in a range-of-motion test, the skeleton profiled; a particle system kept as a mesh. Bones, poses, weights and keys are blender_animation.",
    "backend": "blender",
    "tools": [
     "bl_add_control_rig",
@@ -854,16 +882,26 @@
     "bl_generate_rigify_rig",
     "bl_normalize_weights",
     "bl_paint_weights",
+    "bl_particles_to_mesh",
     "bl_points_inside",
     "bl_pose_coverage",
     "bl_push_out_for_poses",
     "bl_recipe_fit_outfit",
     "bl_refine_hands",
+    "bl_rig_audit",
+    "bl_rig_clear_pose",
+    "bl_rig_deform_test",
+    "bl_rig_skeleton_profile",
+    "bl_rig_weight_repair",
+    "bl_rig_weight_report",
     "bl_rigify_snap",
     "bl_set_armature_properties",
     "bl_set_bone_collections",
+    "bl_set_bone_properties",
     "bl_set_point_positions",
     "bl_set_rigify_type",
+    "bl_shape_key_delta_report",
+    "bl_shape_key_split_sides",
     "bl_transfer_shape_keys",
     "bl_wrap_to_target"
    ],
@@ -889,21 +927,82 @@
      "tools": [
       "bl_set_bone_collections"
      ]
+    },
+    {
+     "rule": "bl_rig_weight_report counts a vertex group as an influence only when it names a deform bone: a vertex weighted only to a bone with deform off is unweighted, and the weights are listed under weightsOnNonDeformBones. Fix sums and influence counts with bl_normalize_weights.",
+     "tools": [
+      "bl_rig_weight_report",
+      "bl_normalize_weights"
+     ]
+    },
+    {
+     "rule": "A constraint whose target object was deleted keeps reading valid and does nothing; bl_rig_audit lists it under invalidConstraints, with side bones that have no partner or sit out of mirror (offBy, rollOffDeg) and extra deform roots.",
+     "tools": [
+      "bl_rig_audit"
+     ]
+    },
+    {
+     "rule": "bl_rig_clear_pose does not key: a cleared channel an action animates is named in animatedChannels and takes its keyed value back at the next frame change. Key a rest pose at a frame with bl_key_pose reset.",
+     "tools": [
+      "bl_rig_clear_pose",
+      "bl_key_pose"
+     ]
+    },
+    {
+     "rule": "Read bl_shape_key_delta_report before an export or a mirror: it names keys that move nothing (keysMoveNothing) and copies (identicalKeys). bl_shape_key_split_sides makes <key>_L (+X) and <key>_R (-X), a vertex on the plane half to each; maxSumError 0 means they add back.",
+     "tools": [
+      "bl_shape_key_delta_report",
+      "bl_shape_key_split_sides"
+     ]
+    },
+    {
+     "rule": "bl_rig_weight_repair fills only the vertices no deform bone holds - what a failed heat bind leaves - and keeps every other weight: on a strip with an empty middle ring, DIFFUSE gave each vertex half the ring below and half the ring above.",
+     "tools": [
+      "bl_rig_weight_repair"
+     ]
+    },
+    {
+     "rule": "bl_rig_deform_test bends each bone each way and puts the pose back, unkeyed. A vertex that moves though it lies nearest a bone outside the bent chain is a weightLeak; one in the chain that stays put is verticesLeftBehind - fix with bl_rig_weight_repair.",
+     "tools": [
+      "bl_rig_deform_test",
+      "bl_rig_weight_repair"
+     ]
+    },
+    {
+     "rule": "bl_particles_to_mesh reads the system as it evaluates at the current frame: an emitter's particles become world-space points with velocity, size and age; hair goes through Blender's Convert, which refuses an emitter. The emitter is not changed.",
+     "tools": [
+      "bl_particles_to_mesh"
+     ]
     }
    ]
   },
   "blender_motion": {
    "title": "Blender: Motion Editing",
-   "description": "Edit motion that is already keyed: motion paths of objects and bones with their points and spacing, a pose change spread over frames with a falloff, keys smoothed, thinned or blended, one thing's world transform matched to another's at frames, an action's slots split, merged or given to a second user, and an existing NLA strip edited; Grease Pencil drawing - objects, layers, strokes on frames, stroke and fill materials. Keys, actions, new NLA strips and drivers are blender_animation.",
+   "description": "Edit motion that is already keyed: motion paths of objects and bones with their points and spacing, a pose change spread over frames with a falloff, keys smoothed, thinned or blended, one thing's world transform matched to another's at frames, an action's slots split, merged or given to a second user, and an existing NLA strip edited; Grease Pencil drawing - objects, layers, strokes on frames, stroke and fill materials. Keys, actions, new NLA strips and new drivers are blender_animation; drivers diagnosed, edited, copied and baked to keys, keys inserted in bulk or re-sampled, and actions trimmed, looped, renamed, merged, cut into clips at markers or audited are here, with planted feet checked for sliding and two poses compared.",
    "backend": "blender",
    "tools": [
+    "bl_anim_action_merge",
+    "bl_anim_action_trim",
+    "bl_anim_audit",
+    "bl_anim_clips_by_markers",
+    "bl_anim_foot_slide_report",
+    "bl_anim_insert_keys_bulk",
+    "bl_anim_loop_cycle",
+    "bl_anim_pose_diff",
+    "bl_anim_rename_channels",
+    "bl_anim_sample",
     "bl_bake_grease_pencil",
     "bl_create_grease_pencil",
     "bl_draw_grease_pencil_strokes",
+    "bl_driver_bake",
+    "bl_driver_copy",
+    "bl_driver_diagnose",
+    "bl_driver_edit",
     "bl_edit_action_slots",
     "bl_edit_grease_pencil_strokes",
     "bl_extract_root_motion",
     "bl_filter_keys",
+    "bl_gp_to_curve",
     "bl_match_world_transform",
     "bl_motion_paths",
     "bl_pose_seams",
@@ -914,6 +1013,8 @@
     "bl_set_grease_pencil_layers",
     "bl_set_grease_pencil_material",
     "bl_set_keying_set",
+    "bl_set_lineart",
+    "bl_set_linestyle_modifiers",
     "bl_set_nla_strip",
     "bl_set_nla_track",
     "bl_spread_pose",
@@ -925,30 +1026,75 @@
    ],
    "rules": [
     {
+     "rule": "To make a drawn line into geometry - a tube, a Follow Path path, a profile - use bl_gp_to_curve: one spline per stroke in world space, closed where the stroke is. bl_convert_object's Grease Pencil targets go the other way. bevel_depth keeps each point's width on 4.3+.",
+     "tools": [
+      "bl_gp_to_curve",
+      "bl_convert_object"
+     ]
+    },
+    {
      "rule": "Read where an object is from bl_evaluate_at_frame's top-level location, rotationEuler and scale (the world matrix). A data_paths entry such as 'location' is the object's own channel: keys and drivers move it, a parent, constraint or rigid body never does.",
      "tools": [
       "bl_evaluate_at_frame"
      ]
     },
     {
-     "rule": "A bone's local Y runs along the bone from head to tail, so rotating about Y only twists it; bend it about local X or Z (on a chain laid along +X, local X is the hinge). bl_set_bone_pose values are in that bone space.",
+     "rule": "A bone's local Y runs head to tail: a turn about Y only twists; bend about X or Z. A pose bone starts in QUATERNION mode, where euler keys do nothing (bl_set_keyframe's rotationModeNote): key the quaternion or set rotation_mode first (bl_set_bone_pose, bl_create_armature).",
      "tools": [
-      "bl_set_bone_pose"
+      "bl_set_bone_pose",
+      "bl_set_keyframe",
+      "bl_create_armature"
      ]
     },
     {
-     "rule": "A pose bone starts in QUATERNION mode, where rotation_euler keys do nothing (see rotationModeNote from bl_set_keyframe). Key rotation_quaternion, or set an Euler mode first: rotation_mode in bl_set_bone_pose, rotationMode per bone in bl_create_armature. Switching keeps the pose.",
+     "rule": "A driver reading zero: bl_driver_diagnose says why (a lost target, path or bone, an unknown name), and bl_driver_edit fixes it in place - set_variables re-points a variable whose object was deleted, rename_variables rewrites the expression's names.",
      "tools": [
-      "bl_set_keyframe",
-      "bl_set_bone_pose",
-      "bl_create_armature"
+      "bl_driver_diagnose",
+      "bl_driver_edit"
+     ]
+    },
+    {
+     "rule": "Key many properties or frames with one bl_anim_insert_keys_bulk call: every row is checked before the first key, keys go onto the curve without writing the property frame by frame, and maxReadbackError reads each curve back. A vector without index takes [x, y, z] per frame.",
+     "tools": [
+      "bl_anim_insert_keys_bulk"
+     ]
+    },
+    {
+     "rule": "Shorten a clip with bl_anim_action_trim, not by deleting keys: it keys each end where the curve passes, so the motion inside is kept (maxDeviation reads it), and sets the manual range an exporter writes. An NLA strip keeps its own range.",
+     "tools": [
+      "bl_anim_action_trim"
+     ]
+    },
+    {
+     "rule": "A curve on a removed bone, or euler keys on a QUATERNION bone, animates nothing and still exports: run bl_anim_audit after renaming or removing bones and read channelsAnimateNothing and channelsIgnoredByRotationMode.",
+     "tools": [
+      "bl_anim_audit"
+     ]
+    },
+    {
+     "rule": "A loop pops where it wraps unless its end keys match: bl_anim_loop_cycle keys both ends, matches them, adds CYCLES (REPEAT_OFFSET on offset_channels that travel or turn) and reads the seam's pop and slope break. A LINEAR curve keeps its corner at the wrap.",
+     "tools": [
+      "bl_anim_loop_cycle"
+     ]
+    },
+    {
+     "rule": "bl_rename_bones rewrites the action the rig plays, not a clip it does not play (one kept by a fake user): rename that clip's channels with bl_anim_rename_channels bones or prefix, and check_on counts the curves that resolve on the rig.",
+     "tools": [
+      "bl_rename_bones",
+      "bl_anim_rename_channels"
+     ]
+    },
+    {
+     "rule": "bl_driver_bake turns a driver into keys: the driven value read on every frame, the driver removed, the values keyed on the datablock that owns the property (a shape key's on its Key) and re-read - maxError 0 when the keys play what the driver gave.",
+     "tools": [
+      "bl_driver_bake"
      ]
     }
    ]
   },
   "blender_sculpt": {
    "title": "Blender: Sculpting",
-   "description": "Sculpt a mesh: brush strokes along a path, whole-mesh filters (smooth, inflate, relax, sharpen, enhance details) and the cloth filter, the sculpt mask by rule and its extract or slice, face sets, remesh and Multires levels, symmetry checked, snapped or applied, and a vertex region smoothed; smooth organic forms as metaballs and NURBS surfaces.",
+   "description": "Sculpt a mesh: brush strokes along a path or a curve, with a brush texture, whole-mesh filters (smooth, inflate, relax, sharpen, enhance details) and the cloth filter, the sculpt mask by rule and its extract or slice, face sets, remesh and Multires levels, symmetry checked, snapped or applied, and a vertex region smoothed; a detail flood fill, a plane projection and Blender's own interactive brush; an edge loop set onto the surface's flow, loops and rings reported, density mapped, a quad patch filled between drawn strokes; smooth organic forms as metaballs and NURBS surfaces.",
    "backend": "blender",
    "tools": [
     "bl_cell_pattern",
@@ -961,11 +1107,20 @@
     "bl_groom_stroke",
     "bl_mask_extract",
     "bl_mesh_filter",
+    "bl_push_out_of",
     "bl_remesh_mesh",
+    "bl_retopo_density_map",
+    "bl_retopo_edge_flow",
+    "bl_retopo_quad_from_strokes",
+    "bl_retopo_ring_report",
+    "bl_sculpt_brush_settings",
+    "bl_sculpt_detail_flood_fill",
+    "bl_sculpt_line_project",
     "bl_sculpt_mask",
     "bl_sculpt_stroke",
     "bl_sdf_union",
     "bl_set_face_sets",
+    "bl_set_metaball",
     "bl_smooth_vertices",
     "bl_split_plates",
     "bl_subdivide_multires",
@@ -993,6 +1148,1366 @@
      "rule": "Run bl_symmetrize_mesh mode REPORT before a mirror: unmatched above 0 means mirrored weights, keys and bones will pick wrong partners. SNAP with a threshold fixes near pairs in place; SYMMETRIZE NEGATIVE_X copies the -X half onto +X and adds center vertices.",
      "tools": [
       "bl_symmetrize_mesh"
+     ]
+    },
+    {
+     "rule": "Pass bl_retopo_edge_flow the whole loop - its edges, or all its vertices: a vertex's two edges across the loop are the ones not in the set, so a lone vertex has four and is skipped. Read verticesSet and skipped (pole, boundary, ringEnds) before calling the loop set.",
+     "tools": [
+      "bl_retopo_edge_flow"
+     ]
+    },
+    {
+     "rule": "bl_set_face_sets GROW takes every face sharing a vertex with the set, not only an edge: one step from a cube's top takes all four sides. FROM_NORMALS joins faces across edges up to angle (default 60), so a cube is 6 sets at 60 and 1 at 100.",
+     "tools": [
+      "bl_set_face_sets"
+     ]
+    },
+    {
+     "rule": "Read bl_retopo_ring_report's loop ends before a retopo pass: nonQuad ends mark a triangle or n-gon cutting the flow, pole ends the 3- and 5-valence vertices. A grid's border loops stop at its corners (valence 2, a pole); a tube's rims close.",
+     "tools": [
+      "bl_retopo_ring_report"
+     ]
+    },
+    {
+     "rule": "bl_remesh_mesh VOXEL target_faces derives the size, but the count steps with the voxel grid: a 2-unit cube gave 486 or 726 faces, never 600. Read settings.attempts and withinTolerance; the run closest to the target is the one kept.",
+     "tools": [
+      "bl_remesh_mesh"
+     ]
+    },
+    {
+     "rule": "bl_sculpt_brush_settings radius is a radius on every build - 5.0+ stores the diameter, written doubled. From 4.3 no sculpt brush exists until sculpt mode is entered, and direction and a brush choice need sculpt mode: pass object. Choosing one is refused on 4.4.",
+     "tools": [
+      "bl_sculpt_brush_settings"
+     ]
+    },
+    {
+     "rule": "bl_sculpt_detail_flood_fill runs on the mesh, not Blender's operator (it crashed headless 3.6, 4.4 and 5.0). Masked edges stay, so a full mask splits nothing - read edgesOverDetail after; boundary edges split but never collapse.",
+     "tools": [
+      "bl_sculpt_detail_flood_fill"
+     ]
+    },
+    {
+     "rule": "bl_retopo_quad_from_strokes takes 2 strokes as rails or 4 as the sides in order, each starting where the last ended (one drawn the other way is turned round). Read strokesReversed and cornerGaps; with object, a shared side's points weld to its vertices - 11 on a 10-quad side.",
+     "tools": [
+      "bl_retopo_quad_from_strokes"
+     ]
+    }
+   ]
+  },
+  "blender_uv": {
+   "title": "Blender: UV Layout",
+   "description": "Tidy and audit a UV layout after the unwrap: a symmetric mesh's UVs copied across its mirror plane (stacked or a tile over), islands aligned on an edge or centre and distributed evenly, islands found outside a tile and wrapped back, UDIM tiles reported and islands assigned to them, UVs snapped to a texture's texel grid, UVs pinned for the next unwrap, overlaps measured exactly, and each face's stretch written as an attribute.",
+   "backend": "blender",
+   "tools": [
+    "bl_set_uv_layer",
+    "bl_uv_align",
+    "bl_uv_mirror_islands",
+    "bl_uv_out_of_bounds",
+    "bl_uv_overlap_report",
+    "bl_uv_pin_islands",
+    "bl_uv_snap_to_pixels",
+    "bl_uv_straighten_islands",
+    "bl_uv_stretch_attribute",
+    "bl_uv_udim_tiles"
+   ],
+   "requires": [
+    "blender_core"
+   ],
+   "rules": [
+    {
+     "rule": "bl_uv_mirror_islands stacks the copied half on the same texels by default, and the copy reads mirrored (facesMirroredAfter). For a bake that must see each half, pass offset [1, 0] - the copy lands one tile over - and move it back after.",
+     "tools": [
+      "bl_uv_mirror_islands"
+     ]
+    },
+    {
+     "rule": "bl_uv_unwrap's CYLINDER, SPHERE, CAMERA and RESET are projections written as they fall and take no pack: a CYLINDER layout reaches past u 1 where a face crosses the seam. bl_uv_pack it after for a lightmap channel.",
+     "tools": [
+      "bl_uv_unwrap",
+      "bl_uv_pack"
+     ]
+    },
+    {
+     "rule": "bl_uv_out_of_bounds wrap moves islands by whole tiles, which changes nothing on a tiling texture. A straddling island still straddles after it (after.islandsStraddling) - scale or pack it instead. Each row's udim names its UDIM tile.",
+     "tools": [
+      "bl_uv_out_of_bounds"
+     ]
+    },
+    {
+     "rule": "bl_uv_align moves whole islands by their bounding boxes. distribute keeps the outermost two islands and evens the gaps between, so it needs 3 islands, or 2 with gap; align and distribute go together on different axes.",
+     "tools": [
+      "bl_uv_align"
+     ]
+    },
+    {
+     "rule": "bl_uv_snap_to_pixels rounds each UV corner to the texture's texel grid, so a face under a texel across can collapse to no UV area (facesCollapsed). Pass whole true to move an island drawn to texels as one piece instead; snap CENTER puts a swatch on texel centres.",
+     "tools": [
+      "bl_uv_snap_to_pixels"
+     ]
+    },
+    {
+     "rule": "bl_uv_info counts island pairs that only touch; bl_uv_overlap_report clips the triangles and gives the shared area and faces, folds included. A lightmap layer wants lightmapClean true there: two squares crossed by a quarter of one share 0.0625 of the tile.",
+     "tools": [
+      "bl_uv_overlap_report",
+      "bl_uv_info"
+     ]
+    },
+    {
+     "rule": "Pinned UVs (bl_uv_pin_islands) hold through bl_uv_relax and an ANGLE, CONFORMAL or MINIMUM_STRETCH unwrap; SMART and LIGHTMAP cut their own islands and ignore pins. Pin the corners to keep, relax, then CLEAR - pins stay on the layer until cleared.",
+     "tools": [
+      "bl_uv_pin_islands",
+      "bl_uv_relax"
+     ]
+    }
+   ]
+  },
+  "blender_bake": {
+   "title": "Blender: Bake Tools",
+   "description": "Work on a bake's images: sample an image into a color attribute through the UVs (the reverse of baking a color attribute with bl_bake_texture VERTEX_COLOR), dilate a baked map's margin past its UV islands, denoise a low-sample bake with the compositor's Denoise node, run an image through any compositor node group, make its mip chain (normal maps renormalized, alpha-tested coverage kept), and bake a linear or radial gradient mask; edit an image as an image - its settings, levels, hue, blur, flips, turns, crops, tiling, a seamless texture, its dominant colours and its UDIM tiles.",
+   "backend": "blender",
+   "tools": [
+    "bl_bake_denoise_image",
+    "bl_bake_dilate_margin",
+    "bl_bake_gradient_mask",
+    "bl_bake_mip_chain",
+    "bl_bake_texture",
+    "bl_bake_texture_to_vertex_color",
+    "bl_comp_apply_to_image",
+    "bl_image_adjust",
+    "bl_image_make_seamless",
+    "bl_image_palette",
+    "bl_image_set_tiles",
+    "bl_image_transform",
+    "bl_set_image_properties"
+   ],
+   "requires": [
+    "blender_core"
+   ],
+   "rules": [
+    {
+     "rule": "A color attribute holds linear color; an 8-bit sRGB image holds encoded values. bl_bake_texture_to_vertex_color decodes them (transfer says so), so a texel baked from linear 0.5 reads 0.5 again, and bl_bake_texture VERTEX_COLOR writes it back as sRGB 0.735.",
+     "tools": [
+      "bl_bake_texture_to_vertex_color",
+      "bl_bake_texture"
+     ]
+    },
+    {
+     "rule": "bl_bake_dilate_margin grows a map's colors past its UV islands one texel a pass, the inside untouched: a 16 x 16 island on a 32 map grown 2 texels covers 20 x 20. Run it after painting or resizing a bake, before mip maps bleed the background into the seams.",
+     "tools": [
+      "bl_bake_dilate_margin"
+     ]
+    },
+    {
+     "rule": "bl_bake_denoise_image runs on every build from 3.6; its scratch compositor is checked once a session on a known image, refused by name if that fails. Read noiseRatio and meanAfter: a denoise lowers the first and keeps the second; outside the UV islands the source's texels stay.",
+     "tools": [
+      "bl_bake_denoise_image"
+     ]
+    },
+    {
+     "rule": "A lightmap is bl_bake_texture DIFFUSE with pass_filter [DIRECT, INDIRECT] - the light without the albedo - on its own UV layer (uv_layer). [DIRECT] alone follows Lambert: a sun 60 degrees off the normal bakes 0.5 of one overhead.",
+     "tools": [
+      "bl_bake_texture"
+     ]
+    },
+    {
+     "rule": "bl_comp_apply_to_image runs a compositor node group on an image in a scratch scene, 3.6-5.2: an Invert group turns float (0.2, 0.4, 0.6) into (0.8, 0.6, 0.4). The group must read its image input and feed its Group Output, or it is refused; an 8-bit sRGB image comes back encoded.",
+     "tools": [
+      "bl_comp_apply_to_image"
+     ]
+    },
+    {
+     "rule": "bl_bake_mip_chain halves each side per level with a 2 x 2 box filter in linear light, so every level keeps the mean - a 64 x 64 image's 1 x 1 level is its mean. Pass normal_map for a normal map (unit vectors kept) and alpha_cutoff for a cut-out map (coverage kept).",
+     "tools": [
+      "bl_bake_mip_chain"
+     ]
+    },
+    {
+     "rule": "bl_bake_gradient_mask LINEAR is 0 at start and 1 at end: a 2 m wall with UVs (x / 2, z / 2), z 0 to 2, bakes (y + 0.5) / 64 in row y of a 64 image. space OBJECT moves the mask with the mesh; texels off the UVs stay alpha 0 for bl_bake_dilate_margin.",
+     "tools": [
+      "bl_bake_gradient_mask",
+      "bl_bake_dilate_margin"
+     ]
+    },
+    {
+     "rule": "bl_image_make_seamless OFFSET_BLEND blends an image with its half-offset copy toward the edges: a 64-wide ramp's step across the wrap falls from 63 times its inside step to 0.91, tiling as bl_image_stats tiling reads it. MIRROR doubles the size and tiles exactly.",
+     "tools": [
+      "bl_image_make_seamless",
+      "bl_image_stats"
+     ]
+    },
+    {
+     "rule": "bl_image_transform and bl_image_adjust work on the stored pixels, (0, 0) bottom left, never resampled or decoded: rotate is counter-clockwise as viewed, so a 64 x 32 ramp along x turned 90 is 32 x 64 rising upward. corners names where each corner came from.",
+     "tools": [
+      "bl_image_transform",
+      "bl_image_adjust"
+     ]
+    },
+    {
+     "rule": "bl_image_set_tiles fills a new UDIM tile with Blender's Fill Tile and reads Image.tiles back. Image.pixels reaches only the first tile: bl_image_stats tile 1002 on an unsaved image read tile 1001. Check a new tile's size in tiles.",
+     "tools": [
+      "bl_image_set_tiles",
+      "bl_image_stats"
+     ]
+    }
+   ]
+  },
+  "blender_print": {
+   "title": "Blender: 3D Printing",
+   "description": "Make a model printable: will a slicer take it (closed, manifold, not crossing itself), walls against the nozzle, overhangs and the orientation with the least support, real size in millimetres, hollowing with drain holes, splitting for the bed with dowel pins, screw posts and opening parts with hinges, and 3MF or STL out.",
+   "backend": "blender",
+   "tools": [
+    "bl_print_mounts",
+    "bl_print_openings",
+    "bl_print_orient",
+    "bl_print_overhangs",
+    "bl_print_scale",
+    "bl_print_shell",
+    "bl_print_split",
+    "bl_print_wall_thickness"
+   ],
+   "requires": [
+    "blender_core"
+   ],
+   "rules": [
+    {
+     "rule": "Print sizes are millimetres: one Blender unit is the scene's unit scale x 1000 mm, so 0.04 in a metre scene is 40 mm. Read mmPerUnit in each reply, and size a model with bl_print_scale (fit_mm, or between two points with distance_mm) rather than by eye.",
+     "tools": [
+      "bl_print_scale"
+     ]
+    },
+    {
+     "rule": "Run bl_mesh_quality print_ready before the other print tools: an open or inside-out mesh has no walls, so bl_print_wall_thickness counts its faces as unmeasured, not passed. Thin faces group by shared edges - a slab's top and bottom are two regions.",
+     "tools": [
+      "bl_mesh_quality",
+      "bl_print_wall_thickness"
+     ]
+    },
+    {
+     "rule": "Score support before printing: bl_print_overhangs gives the area past the angle, bl_print_orient the direction with the least, and apply puts that face on the bed with matchesPrediction to check.",
+     "tools": [
+      "bl_print_overhangs",
+      "bl_print_orient"
+     ]
+    },
+    {
+     "rule": "Put a bl_print_openings hinge on the outer edge, as a real one: an axis inside the solid lets the part turn about 5 degrees before it meets the body. Read swingDegrees, one way and the other, before calling a door done.",
+     "tools": [
+      "bl_print_openings"
+     ]
+    },
+    {
+     "rule": "bl_print_split cuts equal slices that fit the volume less margin_mm and keeps every part closed; check allFit and allWatertight. For text or binary STL pass stl_ascii to bl_export_scene; a .3mf carries millimetres and one object per mesh.",
+     "tools": [
+      "bl_print_split",
+      "bl_export_scene"
+     ]
+    },
+    {
+     "rule": "Mating parts take fit, on the diameter for PLA: press 0.0 mm held tight in print; slide 0.2 and loose 0.4 are starting points to test. bl_print_split pins default to press, bl_print_openings to slide (press is refused on a hinge); fit diameterMm is measured off the hole and pin.",
+     "tools": [
+      "bl_print_split",
+      "bl_print_openings"
+     ]
+    }
+   ]
+  },
+  "blender_offload": {
+   "title": "Blender: Render Offload",
+   "description": "Render a saved scene's frames in chunks here or on the person's own render seats over SSH, routed by measured free memory and the render lock: seats probed for their Blender version and load, the copy packed and checked, every frame checked and copied back.",
+   "backend": "blender",
+   "tools": [
+    "bl_render_offload",
+    "bl_render_seats"
+   ],
+   "requires": [
+    "blender_core"
+   ],
+   "rules": [
+    {
+     "rule": "Run bl_render_seats before bl_render_offload: it reads each seat's Blender version, available memory and running jobs. A seat on another version refuses the whole offload, because a frame rendered there would not be this session's.",
+     "tools": [
+      "bl_render_seats",
+      "bl_render_offload"
+     ]
+    },
+    {
+     "rule": "bl_render_offload renders the SAVED file: save with bl_save_file repoint_session first. A file missing here refuses the call (pink everywhere); one that cannot be packed sends nothing and every chunk renders here. Read remoteClosed and each job's why.",
+     "tools": [
+      "bl_render_offload",
+      "bl_save_file"
+     ]
+    },
+    {
+     "rule": "A bl_render_offload seat chunk that fails any step - its copy check, the render, a frame missing, wrong-sized or blank - is abandoned once and rendered here; the seat's frames never reach output_dir. Read summary.remoteAbandoned, and ok: false when a frame failed here too.",
+     "tools": [
+      "bl_render_offload"
+     ]
+    }
+   ]
+  },
+  "blender_mesh_ops": {
+   "title": "Blender: Mesh Operations",
+   "description": "Face, edge and vertex edits by index on a Blender mesh: poke faces to a centre vertex, rotate an edge to the other diagonal, beautify a triangulated region, make warped faces planar, bevel and slide vertices, randomize them by seed, cut crossing faces into each other, number the connected pieces into an attribute, compare two meshes, and measure what each modifier in a stack adds and costs - each with the counts read back.",
+   "backend": "blender",
+   "tools": [
+    "bl_beautify_faces",
+    "bl_bevel_vertices",
+    "bl_island_ids_attribute",
+    "bl_make_faces_planar",
+    "bl_mesh_diff",
+    "bl_mesh_intersect",
+    "bl_modifier_cost",
+    "bl_poke_faces",
+    "bl_randomize_vertices",
+    "bl_rotate_edges",
+    "bl_slide_vertices"
+   ],
+   "requires": [
+    "blender_core"
+   ],
+   "rules": [
+    {
+     "rule": "bl_poke_faces gives a face of n corners 1 vertex and n edges and makes it n triangles: a cube poked whole is 14 vertices, 36 edges, 24 faces. Omit faces to poke every face; offset moves each centre along its face's normal.",
+     "tools": [
+      "bl_poke_faces"
+     ]
+    },
+    {
+     "rule": "bl_rotate_edges turns only an edge with exactly two faces and keeps every count; a square's diagonal 0-2 becomes 1-3. Find the edge with bl_select_edges, and read rotated for the new edge index - the old index is gone.",
+     "tools": [
+      "bl_rotate_edges",
+      "bl_select_edges"
+     ]
+    },
+    {
+     "rule": "bl_beautify_faces takes triangles only: triangulate first with bl_clean_mesh. method AREA evens a flat region (a sliver pair's smallest angle 5.7 -> 11.4 degrees); ANGLE turns only where the surface folds, and on a flat region turns nothing.",
+     "tools": [
+      "bl_beautify_faces",
+      "bl_clean_mesh"
+     ]
+    },
+    {
+     "rule": "bl_make_faces_planar moves corners, so neighbouring faces change shape too. Read maxDeviationAfter and stillNonPlanar; raise iterations when faces that share corners stay over tolerance. Flattening one set of vertices onto one plane is bl_relax_loop mode FLATTEN.",
+     "tools": [
+      "bl_make_faces_planar",
+      "bl_relax_loop"
+     ]
+    },
+    {
+     "rule": "bl_bevel_vertices cuts a corner off: offset is the distance along each edge, so a cube corner at 0.5 becomes a triangle 0.5 along its three edges (8 -> 10 vertices, 6 -> 7 faces). offset_type DEPTH measures to the new face instead (0.866 along each edge for 0.5).",
+     "tools": [
+      "bl_bevel_vertices"
+     ]
+    },
+    {
+     "rule": "bl_slide_vertices reads every rail before it moves anything, so two neighbours slid at each other by 0.5 meet at the middle. With toward, each vertex takes its edge that leads most that way; one with none stays and is listed in notMoved.",
+     "tools": [
+      "bl_slide_vertices"
+     ]
+    },
+    {
+     "rule": "bl_mesh_intersect cuts crossing faces into each other and deletes nothing: two quads crossing on a line go 8 -> 10 vertices and 2 -> 4 faces, the cut welded (separate NONE). Read changed: false means nothing crossed and nothing was written. To keep one side, use bl_boolean_op.",
+     "tools": [
+      "bl_mesh_intersect",
+      "bl_boolean_op"
+     ]
+    },
+    {
+     "rule": "bl_island_ids_attribute numbers pieces 0, 1, 2 in the order of each piece's lowest index, as an INT attribute; FACE joins faces through shared edges, so faces meeting at one vertex are two pieces. Read it back with bl_set_mesh_attribute action READ.",
+     "tools": [
+      "bl_island_ids_attribute",
+      "bl_set_mesh_attribute"
+     ]
+    },
+    {
+     "rule": "bl_mesh_diff matches vertices by index only when the counts agree (byIndex); nearest compares by position always, and its hausdorff is the largest gap either way. Use space WORLD to count a moved object as changed; LOCAL ignores placement.",
+     "tools": [
+      "bl_mesh_diff"
+     ]
+    },
+    {
+     "rule": "bl_modifier_cost evaluates the stack top down on a copy: Subdivision Surface 2 on a cube is 98 vertices, an Array of 3 below it 294. Counts are exact, ms are this machine's wall clock; a modifier off in the viewport adds nothing unless include_hidden.",
+     "tools": [
+      "bl_modifier_cost"
+     ]
+    }
+   ]
+  },
+  "blender_selection": {
+   "title": "Blender: Mesh Selection",
+   "description": "Work out which vertices, edges or faces to act on: everything linked to a seed, the elements like these, a set grown or shrunk by rings, a region's outline as loops, the shortest path, mirror twins, a vertex group's members, a random share - indices for the editing tools - and hide, duplicate or sort a set in the mesh.",
+   "backend": "blender",
+   "tools": [
+    "bl_duplicate_mesh_elements",
+    "bl_hide_mesh_elements",
+    "bl_select_boundary_loop",
+    "bl_select_by_vertex_group",
+    "bl_select_grow_shrink",
+    "bl_select_linked",
+    "bl_select_mirror",
+    "bl_select_random",
+    "bl_select_shortest_path",
+    "bl_select_similar",
+    "bl_sort_mesh_elements"
+   ],
+   "requires": [
+    "blender_core"
+   ],
+   "rules": [
+    {
+     "rule": "bl_select_linked, bl_select_similar and the other finders only answer indices - nothing is selected or written. Pass them to the tool that acts (bl_assign_material_to_faces, bl_mark_seams). bl_sort_mesh_elements renumbers the mesh, so find indices again after a sort.",
+     "tools": [
+      "bl_select_linked",
+      "bl_select_similar",
+      "bl_assign_material_to_faces",
+      "bl_mark_seams",
+      "bl_sort_mesh_elements"
+     ]
+    },
+    {
+     "rule": "bl_select_linked with domain FACE and delimit SEAM, MATERIAL or UV stops at those edges: a 4 x 4 grid split by material at its middle column gives 8 faces from one seed, and all 16 with no delimit.",
+     "tools": [
+      "bl_select_linked"
+     ]
+    },
+    {
+     "rule": "Get edge indices from bl_select_shortest_path (its edges) or bl_select_boundary_loop (a face region's outline, as ordered loops), then mark or bevel them. A path's ties go to the lower index, so the same mesh gives the same path.",
+     "tools": [
+      "bl_select_shortest_path",
+      "bl_select_boundary_loop"
+     ]
+    },
+    {
+     "rule": "bl_select_mirror works in the object's own axes and names every element with no twin (unmatched): use it to find where a mesh is not symmetric before mirroring weights or shape keys.",
+     "tools": [
+      "bl_select_mirror"
+     ]
+    },
+    {
+     "rule": "bl_hide_mesh_elements only hides in edit and sculpt mode - renders and exports still draw hidden faces. A hidden face also hides the edges and vertices only it uses: one corner face of a grid hides 1 vertex and 2 edges.",
+     "tools": [
+      "bl_hide_mesh_elements"
+     ]
+    }
+   ]
+  },
+  "blender_mesh_measure": {
+   "title": "Blender: Mesh Measures & Fits",
+   "description": "Measure a mesh per element into an attribute - valence, face sides, edge length, face area, dihedral angle, curvature, surface distance from seeds - and find elements by an attribute's value; snap vertices to a grid, flatten them onto a plane, set or freeze the texture space, remove faces sealed inside a solid, and split a concave solid into convex collision hulls.",
+   "backend": "blender",
+   "tools": [
+    "bl_convex_decompose",
+    "bl_flatten_vertices",
+    "bl_mesh_measure_attribute",
+    "bl_remove_interior_faces",
+    "bl_select_by_attribute",
+    "bl_set_texture_space",
+    "bl_snap_vertices_to_grid"
+   ],
+   "requires": [
+    "blender_core"
+   ],
+   "rules": [
+    {
+     "rule": "bl_mesh_measure_attribute writes a measure and bl_select_by_attribute turns it into indices: VALENCE not 4 gives a quad mesh's poles, DIHEDRAL with max -45 its concave edges. On a closed mesh totalAngleDefect is 2 pi x eulerCharacteristic: 4 pi on a sphere.",
+     "tools": [
+      "bl_mesh_measure_attribute",
+      "bl_select_by_attribute"
+     ]
+    },
+    {
+     "rule": "bl_set_texture_space auto false freezes the box Generated coordinates use, so a later edit stops sliding a procedural texture. size is a half-width, and a flat mesh's automatic box is 1 deep on its flat axis; read generatedRange after.",
+     "tools": [
+      "bl_set_texture_space"
+     ]
+    },
+    {
+     "rule": "bl_remove_interior_faces finds faces by sight, not topology: a box sealed inside another loses its 6 faces, and with the outer lid open only the inner floor stays hidden. Run dry_run first and read interiorFaces.",
+     "tools": [
+      "bl_remove_interior_faces"
+     ]
+    },
+    {
+     "rule": "bl_convex_decompose needs a closed mesh: an L prism of volume 3 becomes 2 hulls of 1 and 2, where bl_create_collision_hull's one hull holds 3.5. Read excessShare against tolerance; a ring needs several cuts before one helps.",
+     "tools": [
+      "bl_convex_decompose",
+      "bl_create_collision_hull"
+     ]
+    },
+    {
+     "rule": "bl_snap_vertices_to_grid can land two vertices on one point - 1.02 and 0.98 on a 0.1 grid both go to 1.0 - and counts them in newlyCoincident; weld them with bl_merge_vertices or bl_clean_mesh merge_distance.",
+     "tools": [
+      "bl_snap_vertices_to_grid",
+      "bl_merge_vertices",
+      "bl_clean_mesh"
+     ]
+    }
+   ]
+  },
+  "blender_scene_tools": {
+   "title": "Blender: Scene Tools & Audits",
+   "description": "Select objects by rule, align or space them by their bounds and drop them onto a floor or a mesh; snap them to a grid, stand them on a surface, mirror them across a plane without negative scale, keep their visual transform; rescale a whole scene; link, move and order collections; set the editor's snapping and tool settings; audit a whole scene before an export: totals, dependencies and dangling references, colliding names, data that does nothing, mirrored, stretched or sheared scales, and pivots, rotations and parent inverses an exporter writes.",
+   "backend": "blender",
+   "tools": [
+    "bl_apply_visual_transform",
+    "bl_link_collection",
+    "bl_mirror_object",
+    "bl_object_align",
+    "bl_object_array",
+    "bl_object_drop_to_floor",
+    "bl_object_scatter",
+    "bl_object_select_by_rule",
+    "bl_orient_to_surface",
+    "bl_rescale_scene",
+    "bl_scene_dependency_report",
+    "bl_scene_name_collision_report",
+    "bl_scene_scale_audit",
+    "bl_scene_stats",
+    "bl_scene_transform_audit",
+    "bl_scene_unused_report",
+    "bl_set_cursor",
+    "bl_set_object_properties",
+    "bl_set_tool_settings",
+    "bl_snap_objects_to_grid"
+   ],
+   "requires": [
+    "blender_core"
+   ],
+   "rules": [
+    {
+     "rule": "bl_object_align and bl_object_drop_to_floor measure the evaluated geometry in world space (an empty is its origin) and move location only: a box dropped onto a slope rests on its high corner, not rotated onto it. Read aligned, resting and residual in the reply.",
+     "tools": [
+      "bl_object_align",
+      "bl_object_drop_to_floor"
+     ]
+    },
+    {
+     "rule": "Blender cuts a datablock name at 63 bytes before 5.0 and 255 from 5.0, with no error. bl_scene_name_collision_report lists names at that limit, names equal but for case, .001 suffixes and one name on an object, a material and an image.",
+     "tools": [
+      "bl_scene_name_collision_report"
+     ]
+    },
+    {
+     "rule": "A rotated child of a non-uniformly scaled parent is sheared - its world axes are no longer square (cosine 0.6 at 45 degrees under a 2x stretch), which no location, rotation and scale can hold. bl_scene_scale_audit counts it with negative, zero and uneven scales.",
+     "tools": [
+      "bl_scene_scale_audit"
+     ]
+    },
+    {
+     "rule": "A modifier or constraint that lost its object evaluates as if it were not there, with no error: run bl_scene_dependency_report before an export for those dangling references and targets in no collection. bl_scene_unused_report lists slots no face uses.",
+     "tools": [
+      "bl_scene_dependency_report",
+      "bl_scene_unused_report"
+     ]
+    },
+    {
+     "rule": "bl_set_parent leaves the parent inverse identity, so the child's local transform is its offset from the parent; a parent made in the viewport keeps one. bl_scene_transform_audit counts those, deltas, pivots outside the geometry and unapplied mesh rotation.",
+     "tools": [
+      "bl_scene_transform_audit",
+      "bl_set_parent"
+     ]
+    },
+    {
+     "rule": "bl_object_scatter puts each copy's origin on the surface, so set the source's origin to its base first (bl_set_origin). min_distance holds between origins - read measuredMinDistance - and the same seed gives the same places; bl_object_array's count includes the original.",
+     "tools": [
+      "bl_object_scatter",
+      "bl_set_origin",
+      "bl_object_array"
+     ]
+    },
+    {
+     "rule": "bl_apply_visual_transform writes where constraints put an object into its own transform; a kept Child Of acts again (an empty at (1, 2, 3) goes to (2, 4, 6)), so pass remove_constraints. bl_remove_constraint keep_result applies one constraint and nothing moves.",
+     "tools": [
+      "bl_apply_visual_transform",
+      "bl_remove_constraint"
+     ]
+    },
+    {
+     "rule": "bl_mirror_object flips one local axis and reverses a mesh's faces instead of a negative scale: the determinant stays +1 and the signed volume keeps its sign. Constraints and animated transforms are refused - apply them first with bl_apply_visual_transform.",
+     "tools": [
+      "bl_mirror_object",
+      "bl_apply_visual_transform"
+     ]
+    },
+    {
+     "rule": "bl_rescale_scene scales root objects about the pivot (children follow), their location and scale keys, camera clip and focus, and point, spot and area power by the factor squared. Light radius, simulations and gravity are not scaled: read notScaled.",
+     "tools": [
+      "bl_rescale_scene"
+     ]
+    },
+    {
+     "rule": "bl_link_collection orders a parent's children by unlinking and relinking them, keeping each view layer's exclude and holdout flags; an UNLINK from a collection's only parent is refused. bl_snap_objects_to_grid by BOUNDS_MIN puts a kit piece's corner on the grid.",
+     "tools": [
+      "bl_link_collection",
+      "bl_snap_objects_to_grid"
+     ]
+    }
+   ]
+  },
+  "blender_curves_fx": {
+   "title": "Blender: Curves & Settling",
+   "description": "Edit a curve's splines - type, direction, open or closed, Bezier handles - and its points: subdivide, extend, join, smooth, resample, fit few Bezier points; NURBS weights and orders; measure its length and check its bends in metres; offset a flat curve or combine two by union, difference or intersection; fill a point cloud with points; drop rigid bodies or drape cloth until they come to rest and keep the rest pose, and find the bodies that start inside each other.",
+   "backend": "blender",
+   "tools": [
+    "bl_cloth_settle",
+    "bl_curve_bend_check",
+    "bl_curve_boolean_2d",
+    "bl_curve_extend",
+    "bl_curve_fit_bezier",
+    "bl_curve_make_segment",
+    "bl_curve_measure",
+    "bl_curve_offset_2d",
+    "bl_curve_resample",
+    "bl_curve_smooth",
+    "bl_curve_subdivide",
+    "bl_edit_curve_splines",
+    "bl_edit_nurbs",
+    "bl_point_cloud_points",
+    "bl_rigid_body_overlap_report",
+    "bl_rigid_body_settle"
+   ],
+   "requires": [
+    "blender_core"
+   ],
+   "rules": [
+    {
+     "rule": "A curve's length is the polyline it renders at resolution_u: bl_curve_measure reads a four-point unit circle as 6.2793 at 12 and 6.2836 at 64, against 6.2832. Pass a higher resolution to measure closer, and read lengthM in metres, not units.",
+     "tools": [
+      "bl_curve_measure"
+     ]
+    },
+    {
+     "rule": "bl_edit_curve_splines reverse is Blender's Switch Direction: points reverse, each Bezier point's handles swap and every tilt is negated. A Follow Path then runs the other way; bl_set_curve writes the curve's settings, this its splines.",
+     "tools": [
+      "bl_edit_curve_splines",
+      "bl_set_curve"
+     ]
+    },
+    {
+     "rule": "Settled is a speed, not a position: the settle tools stop once the fastest point stays under settle_speed for settle_frames. Read settled and lastSpeed from bl_rigid_body_settle or bl_cloth_settle; a world with a baked cache is refused - free it with bl_bake_physics clear first.",
+     "tools": [
+      "bl_rigid_body_settle",
+      "bl_cloth_settle",
+      "bl_bake_physics"
+     ]
+    },
+    {
+     "rule": "Before simulating, run bl_rigid_body_overlap_report: bodies that start inside each other are thrown apart on the first frames. TOUCHING is resting contact and fine; INTERSECTING or INSIDE pairs need moving, or a bl_rigid_body_settle drop from clear positions.",
+     "tools": [
+      "bl_rigid_body_overlap_report",
+      "bl_rigid_body_settle"
+     ]
+    },
+    {
+     "rule": "bl_curve_subdivide keeps a Bezier curve's shape exactly (de Casteljau). Its handles become ALIGNED, since AUTO ones would be recomputed and move it. bl_curve_measure lengths then differ by float32 noise, about 1e-5 m on 4.5 m at resolution 1024.",
+     "tools": [
+      "bl_curve_subdivide",
+      "bl_curve_measure"
+     ]
+    },
+    {
+     "rule": "A NURBS point's weight pulls the shape toward it: on a 3-point order-3 endpoint curve, middle weight 5 lifts the midpoint from 0.5 to 0.833 of the point's height (2.5 / 3). Set them with bl_edit_nurbs; bl_curve_resample, bl_curve_fit_bezier and bl_curve_bend_check refuse NURBS.",
+     "tools": [
+      "bl_edit_nurbs",
+      "bl_curve_resample",
+      "bl_curve_fit_bezier",
+      "bl_curve_bend_check"
+     ]
+    },
+    {
+     "rule": "A bevelled curve folds into itself where it bends tighter than its tube's radius. bl_curve_bend_check uses that radius as the default limit: a unit circle of four AUTO points bends at about 0.99 m, so a bl_set_curve bevel of 1.5 m fails and 0.1 m passes.",
+     "tools": [
+      "bl_curve_bend_check",
+      "bl_set_curve"
+     ]
+    },
+    {
+     "rule": "bl_curve_offset_2d trims the offset wherever it comes nearer the source than the distance: a 2 x 2 square at -1.2 collapses and is refused, and a dumbbell at -0.3 loses its 0.4 bar and splits in two. A closed spline grows with a positive distance; an open one moves left.",
+     "tools": [
+      "bl_curve_offset_2d"
+     ]
+    },
+    {
+     "rule": "bl_curve_boolean_2d regions are even-odd: a spline inside another is a hole, written clockwise. Check the areas: UNION plus INTERSECTION is areaA + areaB (7 + 1 for two 2 x 2 squares overlapping 1 x 1). An INTERSECTION of shapes that do not meet is refused, not empty.",
+     "tools": [
+      "bl_curve_boolean_2d"
+     ]
+    },
+    {
+     "rule": "bl_point_cloud_points APPEND keeps a cloud's points and radii (3 at 0.2 stay 0.2 beside a new 0.5); REPLACE keeps only the new. Python cannot size a cloud before 5.2, so new data is made by an applied Points node and swapped in: read maxPositionError and readBack.",
+     "tools": [
+      "bl_point_cloud_points"
+     ]
+    }
+   ]
+  },
+  "blender_curve_cache": {
+   "title": "Blender: Lattices, Text, Particles & Caches",
+   "description": "Edit a lattice after it is made; set a text's per-character styles, frames and spacing; split splines off a curve; shape the curve behind a falloff, a particle clump or the view transform and a bevel's custom profile; connect, disconnect and copy hair, and set a boid flock's rules; draw an animated mesh as Grease Pencil; open or edit an Alembic or USD cache, write a PC2 or MDD point cache, or bake frames into shape keys.",
+   "backend": "blender",
+   "tools": [
+    "bl_bake_sim_to_shape_keys",
+    "bl_copy_particle_systems",
+    "bl_edit_curve_mapping",
+    "bl_edit_curve_profile",
+    "bl_edit_lattice",
+    "bl_export_mesh_cache",
+    "bl_gp_from_mesh_animation",
+    "bl_particle_hair_connect",
+    "bl_separate_curve",
+    "bl_set_boids",
+    "bl_set_cache_file",
+    "bl_set_text_format"
+   ],
+   "requires": [
+    "blender_core"
+   ],
+   "rules": [
+    {
+     "rule": "A body change through bl_set_text clears every character's formatting, so set the words first and bl_set_text_format after. Bold and italic draw in font_bold and font_italic, which default to the regular face: styledWithoutFace names the styles that will look plain.",
+     "tools": [
+      "bl_set_text",
+      "bl_set_text_format"
+     ]
+    },
+    {
+     "rule": "Groomed hair follows its own strands, not the surface: disconnect it with bl_particle_hair_connect connect false before moving the emitter's vertices, then connect - rootDistance goes back to 0. Hair never groomed is regrown from the surface each frame either way.",
+     "tools": [
+      "bl_particle_hair_connect"
+     ]
+    },
+    {
+     "rule": "A Bevel or curve profile has no working preset from a tool: setting preset changes the label and not one point, so give bl_edit_curve_profile the shape as points. A curve has no profile until its bevel mode is PROFILE - pass use true on the first edit.",
+     "tools": [
+      "bl_edit_curve_profile"
+     ]
+    },
+    {
+     "rule": "A cache opened by bl_set_cache_file file gets scale 1, velocity '.velocities' and unit SECOND, which Blender's own open left at 0, '' and FRAME - read importerDefaultsApplied. Its objectPaths are the object_path values bl_add_modifier MESH_SEQUENCE_CACHE takes.",
+     "tools": [
+      "bl_set_cache_file",
+      "bl_add_modifier"
+     ]
+    },
+    {
+     "rule": "bl_export_mesh_cache, bl_bake_sim_to_shape_keys and bl_gp_from_mesh_animation step every frame of the range: another object's live simulation (a boid emitter) is refused unless allow_simulation. Each reads its result back - check playbackMatches or maxPointError.",
+     "tools": [
+      "bl_export_mesh_cache",
+      "bl_bake_sim_to_shape_keys",
+      "bl_gp_from_mesh_animation"
+     ]
+    }
+   ]
+  },
+  "blender_sim": {
+   "title": "Blender: Simulation Checks",
+   "description": "Check a simulation before it runs: a cloth starting inside its colliders or itself, a fluid domain's grid and the flows outside it or thinner than its cells, every cache and where it lives on disk, and what blows one up in its first steps; sew cloth panels together and make any object a force field; build a rope of rigid links or a ragdoll from an armature, and bake a cloth into a mesh cache that plays without simulating.",
+   "backend": "blender",
+   "tools": [
+    "bl_bake_mesh_cache",
+    "bl_cloth_intersection_report",
+    "bl_cloth_sewing",
+    "bl_fluid_domain_report",
+    "bl_ragdoll_from_armature",
+    "bl_rope_chain",
+    "bl_set_force_field",
+    "bl_sim_cache_report",
+    "bl_sim_stability_check"
+   ],
+   "requires": [
+    "blender_core"
+   ],
+   "rules": [
+    {
+     "rule": "Run bl_cloth_intersection_report before a drape: a vertex inside a collider, or closer than the cloth's collision distance plus the collider's thickness (0.015 + 0.02 by default), is pushed off at the first step. A sheet 0.02 above a floor has every vertex closer.",
+     "tools": [
+      "bl_cloth_intersection_report"
+     ]
+    },
+    {
+     "rule": "bl_fluid_domain_report sizes the grid as Mantaflow does: the longest side gets resolution_max cells, so a 2 x 1 x 0.5 domain at 32 has 0.0625 cells, 32 x 16 x 8. A flow outside the domain, a LIQUID flow in a GAS domain or a wall under 2 cells thick is listed.",
+     "tools": [
+      "bl_fluid_domain_report"
+     ]
+    },
+    {
+     "rule": "A sewing edge is a loose edge whose ends the cloth pulls together as it steps: bl_cloth_sewing adds one per vertex pair and turns sewing springs on, then bl_cloth_settle closes the seam - two panels 0.2 apart closed with gravity off.",
+     "tools": [
+      "bl_cloth_sewing",
+      "bl_cloth_settle"
+     ]
+    },
+    {
+     "rule": "A disk bake is <name in hex>_<frame>_<index>.bphys in blendcache_<file> beside the saved .blend - save first. bl_sim_cache_report lists each cache's files and bytes, and two fluid domains with one cache folder, which overwrite each other's frames.",
+     "tools": [
+      "bl_sim_cache_report"
+     ]
+    },
+    {
+     "rule": "bl_set_force_field puts a field on any object, a mesh's surface or an existing empty, and checks every value first. min_distance and max_distance switch their own gates on; read useMaxDistance in the reply, since a distance with its gate off limits nothing.",
+     "tools": [
+      "bl_set_force_field"
+     ]
+    },
+    {
+     "rule": "bl_rope_chain hangs equal links along points or a curve, a POINT joint where each pair meets and the end links PASSIVE as anchors; jointGapMax reads 0 as built. 8 links over 4 m swung 40 frames and every joint held within 2 cm.",
+     "tools": [
+      "bl_rope_chain"
+     ]
+    },
+    {
+     "rule": "bl_ragdoll_from_armature makes a body per bone and a Ragdoll COPY_TRANSFORMS on each bone - mute those to animate again. Bodies touching at the start with no joint get a no-collide pair, or they push apart on frame 1. Mass is split by bone length.",
+     "tools": [
+      "bl_ragdoll_from_armature"
+     ]
+    },
+    {
+     "rule": "bl_bake_mesh_cache writes PC2 and a Mesh Cache modifier with frame_start the first frame baked: Mesh Cache plays sample (frame - frame_start) and ignores the file's own start. The cloth stays on the stack, switched off; read playbackMatches.",
+     "tools": [
+      "bl_bake_mesh_cache"
+     ]
+    },
+    {
+     "rule": "Run bl_sim_stability_check before stepping: cloth edges of no length, faces of no area, loose vertices, bodies starting inside each other, joints over 10:1 in mass. A liquid's surface at a frame is bl_convert_object keep_original; a sim to Alembic is bl_export_scene .abc.",
+     "tools": [
+      "bl_sim_stability_check",
+      "bl_convert_object",
+      "bl_export_scene"
+     ]
+    },
+    {
+     "rule": "bl_set_particles or bl_add_particles collection.weights {member: count} sets how many of each collection member a COLLECTION system instances, in proportion, and turns use_count on: 60 particles weighted 3, 1, 0 instanced 45 and 15, none of the third.",
+     "tools": [
+      "bl_set_particles",
+      "bl_add_particles"
+     ]
+    }
+   ]
+  },
+  "blender_checks": {
+   "title": "Blender: Material & Texture Checks",
+   "description": "Judge a material set before it renders or ships: Principled values and texels against the physically based ranges (albedo, metal, alpha, normal wiring), and every image texture's role, color space, file, pixels, power-of-two and size, with the images nothing reads; how heavy each graph is, the UV maps it reads against the meshes using it, and a preview render of one material on a sphere, cube or plane, read back.",
+   "backend": "blender",
+   "tools": [
+    "bl_material_complexity_report",
+    "bl_material_pbr_check",
+    "bl_material_preview_render",
+    "bl_material_texture_audit",
+    "bl_material_uv_usage",
+    "bl_render_noise_report",
+    "bl_render_time_estimate"
+   ],
+   "requires": [
+    "blender_core"
+   ],
+   "rules": [
+    {
+     "rule": "bl_material_preview_render renders under the Standard view: an emission of 0.5 reads 187.5 of 255 at the centre, a matte 0.5 under a 0.5 world reads sRGB(0.25), 137. It renders in a scene of its own and reports datablocksUnchanged.",
+     "tools": [
+      "bl_material_preview_render"
+     ]
+    },
+    {
+     "rule": "An unnamed UV read - an Image Texture with nothing in Vector - takes the mesh's active RENDER UV map, not the one selected for editing; bl_material_uv_usage says renderNotActive, and fails a named map the mesh lacks (missingUvMap) or a mesh with no UV map.",
+     "tools": [
+      "bl_material_uv_usage"
+     ]
+    },
+    {
+     "rule": "bl_material_pbr_check judges base color as 8-bit sRGB on its brightest channel: linear 0.5 is 187.5, linear 0.005 is 15.6 - under the default floor of 30. The ranges are parameters. Read notJudged: an input driven by a node chain is not judged, and not passed.",
+     "tools": [
+      "bl_material_pbr_check"
+     ]
+    },
+    {
+     "rule": "Before Blender 4.2, alpha under 1 does nothing in EEVEE while the blend method is OPAQUE: bl_material_pbr_check fails it as alphaIgnored (bl_set_material_settings blend_method HASHED fixes it). From 4.2 the render method honours alpha and nothing is found.",
+     "tools": [
+      "bl_material_pbr_check",
+      "bl_set_material_settings"
+     ]
+    },
+    {
+     "rule": "A roughness, metallic, normal or height map must be in a data color space (Non-Color): bl_material_texture_audit traces each image node to the socket that decides its role and fails colorSpaceForRole when it is not. bl_set_material_texture sets the space by role.",
+     "tools": [
+      "bl_material_texture_audit",
+      "bl_set_material_texture"
+     ]
+    },
+    {
+     "rule": "An image wired straight into Normal, with no Normal Map node, is read as a world direction: bl_material_pbr_check and bl_material_texture_audit fail it as normalWithoutNormalMap. bl_set_material_texture with input normal puts the Normal Map node between.",
+     "tools": [
+      "bl_material_pbr_check",
+      "bl_material_texture_audit",
+      "bl_set_material_texture"
+     ]
+    }
+   ]
+  },
+  "blender_graphs": {
+   "title": "Blender: Node Graphs as a Whole",
+   "description": "Treat a node graph as one thing: copy any tree as data and build it again in another group, material, world or the compositor, lay a graph out in columns, find a group's inputs that do nothing and the users that set them, and scatter objects over a mesh with Geometry Nodes on every build; turn a modifier stack into one node group proven equal, time a graph node by node along its geometry chain, compare two graphs, and keep closure and bundle items in step with their source.",
+   "backend": "blender",
+   "tools": [
+    "bl_arrange_nodes",
+    "bl_build_node_graph",
+    "bl_diff_node_graphs",
+    "bl_material_to_principled",
+    "bl_modifier_to_geometry_nodes",
+    "bl_node_graph_cost",
+    "bl_node_group_input_usage",
+    "bl_node_tree_cleanup",
+    "bl_scatter_on_surface",
+    "bl_sync_node_signature"
+   ],
+   "requires": [
+    "blender_core"
+   ],
+   "rules": [
+    {
+     "rule": "Copy a node graph in two calls: bl_list_group_nodes spec=true, then bl_build_node_graph with group (a new group) or tree plus replace=true (a material, world, light or the compositor). Read matchesSpec and differences: sockets go by index, so a spec from another build can differ.",
+     "tools": [
+      "bl_list_group_nodes",
+      "bl_build_node_graph"
+     ]
+    },
+    {
+     "rule": "bl_node_group_input_usage calls an input DEAD when only a branch that reaches no output reads it, or a nested group that ignores its own input; a modifier value on a DEAD or UNREAD input is setButIgnored - the value changes nothing.",
+     "tools": [
+      "bl_node_group_input_usage"
+     ]
+    },
+    {
+     "rule": "bl_arrange_nodes puts the output node's column on the right, where the output was, and each node one column left of the furthest node it feeds; frames stay put. Heights are estimated: node dimensions read 0 in a background Blender until the editor draws them.",
+     "tools": [
+      "bl_arrange_nodes"
+     ]
+    },
+    {
+     "rule": "bl_scatter_on_surface density is points per square unit of the surface's own space: 5 on a 4 x 4 plane expects 80. Blender's bundled Scatter on Surface exists only from 5.0; this works from 3.6. distance_min switches to Poisson spacing.",
+     "tools": [
+      "bl_scatter_on_surface"
+     ]
+    },
+    {
+     "rule": "bl_inspect_node_output reads a field output with socket or domain (POINT, FACE...) on the geometry reaching the Group Output. A compositor node is read with tree scene:compositor: one render, linear RGBA. A Viewer node's image is a 256 x 256 placeholder in a background render.",
+     "tools": [
+      "bl_inspect_node_output"
+     ]
+    },
+    {
+     "rule": "bl_modifier_to_geometry_nodes keeps its new group only when the evaluated mesh matches the modifiers' vertex for vertex and face for face, else takes it all back. Before Blender 4.4 the Subdivision Surface node has no limit-surface switch: turn use_limit_surface off to convert.",
+     "tools": [
+      "bl_modifier_to_geometry_nodes"
+     ]
+    },
+    {
+     "rule": "A script that links a closure leaves the Evaluate Closure with no items, and an item named unlike the closure's reads its default with no error - a cube lifted 0, not 6. bl_sync_node_signature (Blender 5.0+) copies the items and keeps links by name.",
+     "tools": [
+      "bl_sync_node_signature"
+     ]
+    },
+    {
+     "rule": "bl_node_graph_cost links a copy's Group Output to each node on the geometry chain in turn: ms is that step's own share. A field node is timed with the node reading it, a zone's inside with its output. Compare times within one reply, never across machines.",
+     "tools": [
+      "bl_node_graph_cost"
+     ]
+    },
+    {
+     "rule": "bl_diff_node_graphs matches nodes by name: settings, socket values by index, links, interface. Pass spec to compare a tree with a saved bl_list_group_nodes spec; a copy made by bl_build_node_graph reads identical.",
+     "tools": [
+      "bl_diff_node_graphs",
+      "bl_list_group_nodes",
+      "bl_build_node_graph"
+     ]
+    },
+    {
+     "rule": "bl_material_to_principled rewrites a Diffuse, Glossy, Glass, Emission, Transparent or Mix / Add Shader surface as one Principled BSDF, no bake: Mix(Transparent, X) by f is alpha f, Mix(Diffuse, Glossy) by a mask is metallic from the mask. Renders match before and after.",
+     "tools": [
+      "bl_material_to_principled"
+     ]
+    }
+   ]
+  },
+  "blender_engine_checks": {
+   "title": "Blender: Engine Hand-off Checks",
+   "description": "Check a hand-off before an engine sees it: a rig against Unity's Humanoid avatar (its 15 required bones, their hierarchy, the T-pose), one action split into clips for one file per clip, a glTF file against the glTF 2.0 rules, a USD stage read without importing, an export imported back to see what the format kept, UEFN placement markers written as a manifest in Unreal's units, a pose, a clip or a placed layout carried to another rig, program or file as JSON, and one call that sends Blender objects to every engine running, each through its own sender, with one row per target.",
+   "backend": "blender",
+   "tools": [
+    "bl_action_json",
+    "bl_anim_clip_split",
+    "bl_gltf_validate",
+    "bl_io_roundtrip_check",
+    "bl_layout_json",
+    "bl_pose_json",
+    "bl_uefn_marker_manifest",
+    "bl_unity_humanoid_check",
+    "bl_usd_stage_report"
+   ],
+   "requires": [
+    "blender_core"
+   ],
+   "rules": [
+    {
+     "rule": "Unity's Humanoid avatar needs 15 bones: Hips, Spine, Head and both UpperLeg, LowerLeg, Foot, UpperArm, LowerArm and Hand, each under its human parent. bl_unity_humanoid_check guesses them by name; pass map where the names do not read, and fix a hierarchy fail in the rig.",
+     "tools": [
+      "bl_unity_humanoid_check"
+     ]
+    },
+    {
+     "rule": "One action holding several moves goes out as one file per clip: bl_anim_clip_split makes a trimmed copy per clip (ranges, or pose markers - clips meet on a frame), the source unchanged, then bl_export_actions writes each with its take named after it.",
+     "tools": [
+      "bl_anim_clip_split",
+      "bl_export_actions"
+     ]
+    },
+    {
+     "rule": "Run bl_gltf_validate on a glTF before handing it over: each error is a glTF 2.0 MUST with its JSON path - POSITION min and max, indices past the vertices, a buffer view past its buffer. A cube written by bl_export_scene validates with no error.",
+     "tools": [
+      "bl_gltf_validate",
+      "bl_export_scene"
+     ]
+    },
+    {
+     "rule": "A USD stage with no metersPerUnit is in centimeters (0.01) and with no upAxis is Y up; bl_export_scene's USD writes 1 and Z. bl_usd_stage_report says which are authored, the default prim (none: a reference to the file composes nothing) and what does not resolve.",
+     "tools": [
+      "bl_usd_stage_report",
+      "bl_export_scene"
+     ]
+    },
+    {
+     "rule": "To know what a format drops for an object, bl_io_roundtrip_check exports it, imports it back and compares: a cube with a material and a shape key keeps all of it through FBX, loses the shape key through OBJ, and the UVs and material too through STL.",
+     "tools": [
+      "bl_io_roundtrip_check"
+     ]
+    },
+    {
+     "rule": "bl_uefn_marker_manifest writes markers in Unreal's frame: Blender (1, 2, 3) m is (100, -200, 300) cm, and an Empty turned 90 degrees about Z is yaw -90. It names markers under 1 cm apart (stacked), mirrored ones (Unreal has no negative-scale device) and ones naming no device.",
+     "tools": [
+      "bl_uefn_marker_manifest"
+     ]
+    },
+    {
+     "rule": "Godot reads a name suffix after -, _ or $ in any case as an instruction: Wall_col gets a collider, Spawn_noimp is dropped. bl_export_scene profile godot lists every hint in the glTF it writes, and a mesh hint on an Empty, which does nothing there.",
+     "tools": [
+      "bl_export_scene"
+     ]
+    },
+    {
+     "rule": "bl_pose_json writes each bone's own channels, so a pose lands the same on a rig whose rests match; flipped mirrors it across X onto the partner bones. bl_action_json IMPORT makes a new action: maxValueError is each curve evaluated at its keys against the file.",
+     "tools": [
+      "bl_pose_json",
+      "bl_action_json"
+     ]
+    },
+    {
+     "rule": "bl_layout_json keeps Blender's metres and world matrix: IMPORT makes objects sharing the named mesh or Empties instancing the named collection, so append the data first. A missing source refuses the whole call unless skip_missing.",
+     "tools": [
+      "bl_layout_json"
+     ]
+    }
+   ]
+  },
+  "blender_subtitles": {
+   "title": "Blender: Subtitles & Ducking",
+   "description": "Subtitles and dialogue in the sequencer: write the text strips as an .srt or .vtt file and read one back into text strips at their own frames, and duck a music strip's volume under dialogue strips with attack and release ramps, read back at every line.",
+   "backend": "blender",
+   "tools": [
+    "bl_vse_audio_ducking",
+    "bl_vse_export_subtitles",
+    "bl_vse_import_subtitles"
+   ],
+   "requires": [
+    "blender_core"
+   ],
+   "rules": [
+    {
+     "rule": "bl_vse_export_subtitles times each text strip from the scene's first frame, frame f at (f - start) / fps to the millisecond: at 24 fps frames 25-48 are 00:00:01,000 --> 00:00:02,000. Muted, empty and out-of-range strips are listed in skipped, not written.",
+     "tools": [
+      "bl_vse_export_subtitles"
+     ]
+    },
+    {
+     "rule": "bl_vse_import_subtitles puts each cue at frame_offset + round(seconds x fps) and stacks a cue that overlaps another one channel up; read channelsUsed. Tags are removed and counted, and a two-line cue draws as two lines in a text strip on every build.",
+     "tools": [
+      "bl_vse_import_subtitles"
+     ]
+    },
+    {
+     "rule": "bl_vse_audio_ducking keys a music strip's own volume down by duck_db (-12 dB is x 0.251) with attack and release ramps, merging lines closer than the ramps; a strip with fades is refused unless replace. Read matches: the curve evaluated at each line.",
+     "tools": [
+      "bl_vse_audio_ducking"
+     ]
+    }
+   ]
+  },
+  "blender_asset_audits": {
+   "title": "Blender: Modifier, LOD & Collision Audits",
+   "description": "Judge what a mesh carries into an engine before export: modifier stacks in an order that changes the result, LOD chains whose levels skip, do not reduce or differ from LOD0 in materials, UV maps, transform or rig, and UCX_/UBX_/USP_/UCP_ collision meshes - closed, convex, within the vertex limit, naming a real mesh and covering it.",
+   "backend": "blender",
+   "tools": [
+    "bl_collision_hull_check",
+    "bl_lod_chain_report",
+    "bl_modifier_order_audit"
+   ],
+   "requires": [
+    "blender_core"
+   ],
+   "rules": [
+    {
+     "rule": "bl_modifier_order_audit flags a Hook or Mesh Deform below a modifier that makes geometry: a hook on a cube's vertex 0 below a level-1 Subdivision Surface moves 1 of 26 vertices, above it 25. On Blender 5.2 a new Hook lands at the top of the stack: read the order.",
+     "tools": [
+      "bl_modifier_order_audit"
+     ]
+    },
+    {
+     "rule": "bl_lod_chain_report reads an FBX LodGroup Empty's children or <name>_LOD<n> beside <name>, triangles off the evaluated mesh; a level over max_ratio (0.75) of the one before is notReducing, and materials or UV maps unlike LOD0's are named.",
+     "tools": [
+      "bl_lod_chain_report"
+     ]
+    },
+    {
+     "rule": "bl_collision_hull_check runs bl_create_collision_hull's own audit on every UCX_/UBX_/USP_/UCP_ mesh and tests the source's vertices against all its hulls at once, so a compound covers what no single hull does. Read sources[].verticesOutside.",
+     "tools": [
+      "bl_collision_hull_check",
+      "bl_create_collision_hull"
+     ]
+    }
+   ]
+  },
+  "blender_utility": {
+   "title": "Blender: Session & Diagnostics",
+   "description": "What a Blender session costs and how it is set up: memory by source - Blender's own total, the process, undo, the heaviest image buffers and mesh attributes - each object's evaluation time and a frame change's, preferences for this session only (never saved), the add-ons and extension repositories installed, a subject rendered from its front, side and top views in one call, the fake users and text blocks a .blend keeps, colour palettes, and an EXR's layers and passes read off its header.",
+   "backend": "blender",
+   "tools": [
+    "bl_addon_conflict_check",
+    "bl_capture_views",
+    "bl_edit_mask",
+    "bl_list_addons",
+    "bl_list_exr_layers",
+    "bl_memory_report",
+    "bl_palette_edit",
+    "bl_performance_profile",
+    "bl_set_fake_user",
+    "bl_set_preferences",
+    "bl_text_block"
+   ],
+   "requires": [
+    "blender_core"
+   ],
+   "rules": [
+    {
+     "rule": "bl_memory_report's blenderBytes is Blender's own allocator total, the status bar figure. An image counts only while its pixels are loaded: a 512 x 512 float canvas holds 512 x 512 x 4 channels x 4 bytes = 4 MiB. A FLOAT point attribute adds 4 bytes a vertex.",
+     "tools": [
+      "bl_memory_report"
+     ]
+    },
+    {
+     "rule": "A SUBSURF last in the stack is subdivided only when its mesh is read, so a depsgraph update alone looks free. bl_performance_profile times the update with one read of the evaluated mesh, so a level-5 cube ranks slower than a plain one - without the read it did not.",
+     "tools": [
+      "bl_performance_profile"
+     ]
+    },
+    {
+     "rule": "bl_set_preferences writes for this session only: it puts the preferences' dirty flag back, so the auto-save on quit keeps nothing this call changed. Script folders, auto-run, online access, Global Undo and MifBlender's own switches are refused, not written.",
+     "tools": [
+      "bl_set_preferences"
+     ]
+    },
+    {
+     "rule": "bl_capture_views frames each axis view with a temporary orthographic camera, the subject's larger side times 1 + 2 x margin across (a 2 m cube at margin 0.05 is 2.2), and removes it after. Other objects inside that frame render too.",
+     "tools": [
+      "bl_capture_views"
+     ]
+    },
+    {
+     "rule": "bl_edit_mask changes an existing mask in place (bl_create_mask only makes new ones), in the same 0-1 space: a SQUARE of size 0.2 at (0.5, 0.5) has corners at 0.4 and 0.6. A layer with keyed points refuses a spline's removal - its keys are stored by index and would move.",
+     "tools": [
+      "bl_edit_mask",
+      "bl_create_mask"
+     ]
+    },
+    {
+     "rule": "bl_addon_conflict_check finds two add-on key map items on one chord with different operators, and a menu entry appended twice. In a background Blender, Blender's own key map holds about 12 items, so a clash with Blender's own keys shows only in a windowed session.",
+     "tools": [
+      "bl_addon_conflict_check"
+     ]
+    },
+    {
+     "rule": "A palette colour is display sRGB on Blender 3.6-4.4 and scene linear from 5.0: bl_palette_edit writes given colours as given and says colorSpace. FROM_IMAGE converts: an 8-bit sRGB pixel of 128 is 0.502 on 4.4 and 0.2159 on 5.0 and later.",
+     "tools": [
+      "bl_palette_edit"
+     ]
+    },
+    {
+     "rule": "A datablock with no user and no fake user is dropped by the next save. bl_set_fake_user keeps any kind - a material, node group or world kept for later - and names in dropsOnSave what a clear leaves with nothing; bl_purge_orphans removes those now.",
+     "tools": [
+      "bl_set_fake_user",
+      "bl_purge_orphans"
+     ]
+    },
+    {
+     "rule": "bl_text_block stores notes in the .blend and runs nothing. A text registered to run when the file opens is never written by it - edit that in Blender's text editor; a Script node's text is refused DELETE.",
+     "tools": [
+      "bl_text_block"
+     ]
+    },
+    {
+     "rule": "bl_list_exr_layers reads an EXR's header without loading it: Layer.Pass.Channel names give the layers and passes a multilayer render holds (ViewLayer.Depth.Z). bl_save_image color_depth 16 writes an RGBA EXR as channels A, B, G, R in HALF, uncompressed.",
+     "tools": [
+      "bl_list_exr_layers",
+      "bl_save_image"
+     ]
+    }
+   ]
+  },
+  "blender_rig_controls": {
+   "title": "Blender: Rig Controls & Set-up",
+   "description": "Controls and switches built from drivers and keys: shape-key slider panels, LOD levels switched by camera distance, functions driver expressions can call, one cycle staggered across many objects, a shape key split by sculpt face sets, Grease Pencil vertex colour, and a camera matched to a picture's vanishing points; armature set-up - bones separated into their own armature, subdivided, turned round or laid along a curve, an armature grown from a Skin modifier, a constrained pose applied, vertex groups ordered and merged, IK pole angles solved and every IK chain reported.",
+   "backend": "blender",
+   "tools": [
+    "bl_anim_cycle_offset",
+    "bl_apply_visual_pose",
+    "bl_armature_from_skin",
+    "bl_bones_along_curve",
+    "bl_camera_match_vanishing",
+    "bl_driver_namespace",
+    "bl_gp_vertex_paint",
+    "bl_ik_chain_report",
+    "bl_ik_pole_angle",
+    "bl_merge_vertex_groups",
+    "bl_object_lod_switch",
+    "bl_rig_face_sliders",
+    "bl_separate_armature",
+    "bl_shape_key_split_face_sets",
+    "bl_sort_vertex_groups",
+    "bl_subdivide_bones",
+    "bl_switch_bone_direction"
+   ],
+   "requires": [
+    "blender_core"
+   ],
+   "rules": [
+    {
+     "rule": "bl_rig_face_sliders drives each key from its bone's local Z after the Limit Location, so a slider pushed past its travel holds the key at 1.0. The drivers are simple expressions (no Python). Animate with bl_key_pose on the slider bones: a driven key's own value is overwritten.",
+     "tools": [
+      "bl_rig_face_sliders",
+      "bl_key_pose"
+     ]
+    },
+    {
+     "rule": "bl_object_lod_switch drives each level's hide_viewport and hide_render from its distance to the camera. Comparisons joined by or are a simple expression; 'a if c else b' is not, and needs Python. Exporters still write every level - an engine switches its own.",
+     "tools": [
+      "bl_object_lod_switch"
+     ]
+    },
+    {
+     "rule": "bl_driver_namespace SET runs the source given, so it is gated by the same preference as bl_run_python. The entry lasts the session; persist keeps it in a text block that only runs where the file's scripts may. Read driversUsing for each driver's value after the change.",
+     "tools": [
+      "bl_driver_namespace",
+      "bl_run_python"
+     ]
+    },
+    {
+     "rule": "bl_anim_cycle_offset gives each object of a shared cycle its own copy (the first keeps the action) and a CYCLES modifier, so at frame 11 offsets 0, 5, 10 of a 20-frame loop play its frames 11, 6, 1. A clip ending off its start value pops at each wrap: bl_anim_loop_cycle first.",
+     "tools": [
+      "bl_anim_cycle_offset",
+      "bl_anim_loop_cycle"
+     ]
+    },
+    {
+     "rule": "bl_camera_match_vanishing needs lines along two world axes, each drawn toward its + end, with the picture's centre as the principal point. A known length (scale_reference) fixes the size; without one the origin is distance units away. Read maxVanishingError after apply.",
+     "tools": [
+      "bl_camera_match_vanishing"
+     ]
+    },
+    {
+     "rule": "bl_separate_armature moves bones to a new armature, but each skinned mesh's Armature modifier still reads the old one, so vertices in the moved bones' groups stop following. Read skinnedMeshesOnMovedBones and add an ARMATURE modifier for the new part (bl_add_modifier).",
+     "tools": [
+      "bl_separate_armature",
+      "bl_add_modifier"
+     ]
+    },
+    {
+     "rule": "bl_switch_bone_direction makes a chain's old tip its root with no parent and clears the parent of every bone hanging off the chain - read parentsCleared and put them back with bl_set_bone_properties parent. Skinned meshes deform from the old rest until re-bound.",
+     "tools": [
+      "bl_switch_bone_direction",
+      "bl_set_bone_properties"
+     ]
+    },
+    {
+     "rule": "bl_subdivide_bones keeps a bone's name on its first segment, so with weights KEEP its whole group deforms with that segment alone and the new ones move nothing. weights SPLIT shares each vertex between the two segments it lies between, its sum kept.",
+     "tools": [
+      "bl_subdivide_bones"
+     ]
+    },
+    {
+     "rule": "A wrong IK pole angle twists the chain about its root-target line: a leg bent toward +Y with its pole in front needs 90 degrees, and 0 swings the knee to -X. bl_ik_pole_angle finds the angle that holds the pose; bl_ik_chain_report lists the chains that cannot work.",
+     "tools": [
+      "bl_ik_pole_angle",
+      "bl_ik_chain_report"
+     ]
+    },
+    {
+     "rule": "bl_apply_visual_pose writes what constraints show into the bones' own channels, but kept constraints act again on top (clear_constraints removes them), and an action keying those channels plays its values back at the next frame change. Key the pose with bl_key_pose.",
+     "tools": [
+      "bl_apply_visual_pose",
+      "bl_key_pose"
+     ]
+    }
+   ]
+  },
+  "blender_keys": {
+   "title": "Blender: Keys, Channels & NLA",
+   "description": "Editing keyed animation in place: key types (breakdowns, extremes), keys snapped to frames or a step, an action played backwards, channel groups filled and removed, whole channels deleted, NLA tweak mode and transition strips, F-curve modifiers changed after they exist, a rotation mode converted with its keys, a scene's keys counted per frame, a motion path kept as a curve, and timeline markers made from keys.",
+   "backend": "blender",
+   "tools": [
+    "bl_convert_rotation_mode",
+    "bl_edit_fcurve_modifier",
+    "bl_group_fcurves",
+    "bl_markers_from_keyframes",
+    "bl_motion_path_to_curve",
+    "bl_nla_transition",
+    "bl_nla_tweak_mode",
+    "bl_remove_fcurves",
+    "bl_reverse_action",
+    "bl_scene_keyframe_summary",
+    "bl_set_keyframe_type",
+    "bl_snap_keyframes"
+   ],
+   "requires": [
+    "blender_core"
+   ],
+   "rules": [
+    {
+     "rule": "Blender 3.6 gives a key inserted through its fast path type MOVING_HOLD (4.2 and later KEYFRAME); bl_set_keyframe_type key_type KEYFRAME with all true resets them. A key's type is how the timeline draws it and never changes the motion.",
+     "tools": [
+      "bl_set_keyframe_type"
+     ]
+    },
+    {
+     "rule": "bl_snap_keyframes sends a half up (2.5 to 3) and moves both handles with each key. Two keys meeting on one frame are refused unless merge true, which keeps the key that was nearer (1.8 over 2.3, both reaching 2).",
+     "tools": [
+      "bl_snap_keyframes"
+     ]
+    },
+    {
+     "rule": "Blender 4.4 and later drop a channel group by itself when its last curve leaves; 3.6 and 4.2 keep it empty. bl_group_fcurves and bl_remove_fcurves name the ones Blender dropped in groupsDroppedByBlender; REMOVE_EMPTY clears the rest.",
+     "tools": [
+      "bl_group_fcurves",
+      "bl_remove_fcurves"
+     ]
+    },
+    {
+     "rule": "bl_nla_tweak_mode reads the mode back: Blender enters only on the active track's selected strip and says nothing otherwise. bl_nla_transition blends across the gap, so at its middle frame strips ending on 5 and starting on 10 play 7.5.",
+     "tools": [
+      "bl_nla_tweak_mode",
+      "bl_nla_transition"
+     ]
+    },
+    {
+     "rule": "bl_convert_rotation_mode keeps each key's rotation exactly (quaternions at 0, 90 and 180 degrees about Z become Euler z 0, pi/2, pi, and back), but between keys the new curves interpolate in another space: read maxBetweenErrorDegrees.",
+     "tools": [
+      "bl_convert_rotation_mode"
      ]
     }
    ]
@@ -1135,6 +2650,7 @@
     "bl_orient_clip",
     "bl_preview_garment",
     "bl_render_animation",
+    "bl_render_batch",
     "bl_render_info",
     "bl_render_pixel_probe",
     "bl_render_status",
@@ -1145,17 +2661,31 @@
     "bl_set_freestyle",
     "bl_set_render_settings",
     "bl_set_sequencer",
+    "bl_set_speaker",
     "bl_set_stereo",
     "bl_set_view_layer",
+    "bl_set_volume",
     "bl_silhouette_stats",
     "bl_solve_camera_from_reference",
     "bl_solve_clip",
-    "bl_track_clip"
+    "bl_track_clip",
+    "bl_vse_gap_report",
+    "bl_vse_retime",
+    "bl_vse_ripple",
+    "bl_vse_sync_check"
    ],
    "requires": [
     "blender_core"
    ],
    "rules": [
+    {
+     "rule": "Set a strip's speed with bl_vse_retime (length round(source frames / speed); Blender's operator lands a frame off on some builds), close gaps with bl_vse_ripple, and run bl_vse_sync_check before a cut: a movie plays a frame per scene frame, its sound in real time.",
+     "tools": [
+      "bl_vse_retime",
+      "bl_vse_ripple",
+      "bl_vse_sync_check"
+     ]
+    },
     {
      "rule": "Look at your work before you judge it: a path in a reply shows you nothing. bl_render_still with return_image true shows the render as an image, about 800 tokens. mif_view_image shows a PNG, BMP, JPG, GIF or WebP on disk: a bl_render_animation frame, a run_python render.",
      "tools": [
@@ -1211,14 +2741,27 @@
       "bl_create_scene",
       "bl_set_color_management"
      ]
+    },
+    {
+     "rule": "bl_render_batch tiles each camera and frame into a contact sheet and refuses frames that step a live simulation (bake with bl_bake_physics first). Before a long render, bl_render_time_estimate fits two timed renders; a frame over 150 s belongs in bl_render_animation.",
+     "tools": [
+      "bl_render_batch",
+      "bl_bake_physics",
+      "bl_render_time_estimate",
+      "bl_render_animation"
+     ]
     }
    ]
   },
   "blender_io": {
    "title": "Blender: Import, Libraries & Generation",
-   "description": "Bringing assets in: scene and mesh import, linked libraries and overrides, asset libraries and marked assets, custom normals and mesh data carried across, and generated assets (gen_*). Exports and the hand-off to Unreal or UEFN are blender_handoff.",
+   "description": "Bringing assets in: scene and mesh import, linked libraries and overrides, asset libraries and marked assets, custom normals and mesh data carried across, and generated assets (gen_*); the backups and autosaves a file can be recovered from, assets bundled into a .blend, a library's catalogs, two .blend files compared, a render farm job file and a sequencer cut as an EDL. Exports and the hand-off to Unreal or UEFN are blender_handoff.",
    "backend": "blender",
    "tools": [
+    "bl_asset_bundle",
+    "bl_asset_catalog",
+    "bl_file_diff",
+    "bl_file_recover",
     "bl_gen_asset",
     "bl_gen_image",
     "bl_gen_mesh",
@@ -1230,17 +2773,19 @@
     "bl_list_asset_libraries",
     "bl_list_libraries",
     "bl_mark_asset",
+    "bl_render_farm_job",
     "bl_set_asset_library",
     "bl_set_custom_normals",
     "bl_set_library",
-    "bl_transfer_mesh_data"
+    "bl_transfer_mesh_data",
+    "bl_vse_export_edl"
    ],
    "requires": [
     "blender_core"
    ],
    "rules": [
     {
-     "rule": "bl_import_mesh defaults to clear_scene=True: right before it imports it deletes the objects of the scene it imports into (clear_scope 'scene', the default), or every scene's with clear_scope 'file'. Pass clear_scene=False to add to what is there; clearedObjects lists what went.",
+     "rule": "bl_import_mesh adds to the scene by default (clear_scene false). clear_scene=True deletes, right before the import, the objects of the scene it imports into (clear_scope 'scene', the default) or every scene's with clear_scope 'file'; clearedObjects lists what went.",
      "tools": [
       "bl_import_mesh"
      ]
@@ -1279,6 +2824,40 @@
       "bl_gen_mesh",
       "bl_gen_texture",
       "bl_gen_asset"
+     ]
+    },
+    {
+     "rule": "After a crash, bl_file_recover lists the .blend1 backups, autosaves and quit.blend newest first, each with the version off its header (read through zstd: from 5.0 Blender saves compressed by default). Open one with bl_open_file, then bl_save_file it where it belongs.",
+     "tools": [
+      "bl_file_recover",
+      "bl_open_file",
+      "bl_save_file"
+     ]
+    },
+    {
+     "rule": "bl_asset_bundle writes assets with everything they use to a new .blend and copies their catalogs beside it. bl_asset_catalog RENAME keeps each UUID, so assets stay in the catalog; REMOVE leaves them unassigned and is refused while assets of this file are in it.",
+     "tools": [
+      "bl_asset_bundle",
+      "bl_asset_catalog"
+     ]
+    },
+    {
+     "rule": "bl_file_diff reads each .blend in a background Blender, so the session is not touched: without against it compares a saved file with the session in memory - objects added, removed and moved field by field. A file and its byte copy read identical.",
+     "tools": [
+      "bl_file_diff"
+     ]
+    },
+    {
+     "rule": "bl_render_farm_job writes a job file and submits nothing. bl_save_file first: the farm renders the .blend on disk. Frames 1-25 in chunks of 10 are 1-10, 11-20 and 21-25, each a blender -b ... -s -e -j -a line; it names missing and absolute-path files a farm machine would lack.",
+     "tools": [
+      "bl_render_farm_job",
+      "bl_save_file"
+     ]
+    },
+    {
+     "rule": "bl_vse_export_edl writes cuts only, non-drop-frame: a strip trimmed by 2 frames starts its source at 00:00:00:02, the first scene frame records at 01:00:00:00 by default, a strip past the range is clipped; transitions, effects and retimed strips are listed as not carried.",
+     "tools": [
+      "bl_vse_export_edl"
      ]
     }
    ]
@@ -1365,6 +2944,25 @@
    "blender_rigging",
    "blender_motion",
    "blender_sculpt",
+   "blender_uv",
+   "blender_bake",
+   "blender_print",
+   "blender_offload",
+   "blender_mesh_ops",
+   "blender_selection",
+   "blender_mesh_measure",
+   "blender_scene_tools",
+   "blender_curves_fx",
+   "blender_curve_cache",
+   "blender_sim",
+   "blender_checks",
+   "blender_graphs",
+   "blender_engine_checks",
+   "blender_subtitles",
+   "blender_asset_audits",
+   "blender_utility",
+   "blender_rig_controls",
+   "blender_keys",
    "blender_physics",
    "blender_render",
    "blender_io",

@@ -2534,6 +2534,12 @@ class editor_override:
         if ws is not None and "sequencer_scene" in ws.bl_rna.properties and ws.sequencer_scene != self.scene:
             self._restore.append((ws, "sequencer_scene", ws.sequencer_scene))
             ws.sequencer_scene = self.scene
+        elif (ws is None or "sequencer_scene" not in ws.bl_rna.properties) and win.scene != self.scene:
+            # BEFORE 5.0 temp_override(scene=...) DOES NOT REACH THE OPERATORS (measured 2026-11-29 on 4.2.17 and
+            # 4.4.0: inside it context.scene still read the window's scene, and sequencer.retiming_segment_speed_set
+            # polled False on a strip of another scene). The window shows `scene` while the override is held instead.
+            self._restore.append((win, "scene", win.scene))
+            win.scene = self.scene
         region = next((r for r in area.regions if r.type == "WINDOW"), area.regions[0])
         ctx = {"window": win, "screen": win.screen, "area": area, "region": region, "scene": self.scene}
         self._cm = bpy.context.temp_override(**ctx)

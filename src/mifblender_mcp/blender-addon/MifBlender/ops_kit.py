@@ -8486,7 +8486,9 @@ def op_kit_audit(params):
 
 
 # ---------------------------------------------------------------------------------------------------- split_plates
-_SPLIT_KEYS = ("object", "axis", "count", "cuts", "overlap", "lip", "name", "keepSource", "leading")
+_SPLIT_KEYS = ("object", "axis", "count", "cuts", "overlap", "lip", "name", "keepSource", "leading", "capMaterial",
+               "capUv")
+_LIP_FROM = ("SECTION", "AXIS")
 _SPLIT_AXES = {"X": (1.0, 0.0, 0.0), "Y": (0.0, 1.0, 0.0), "Z": (0.0, 0.0, 1.0)}
 
 
@@ -8502,10 +8504,48 @@ def _split_piece(src, mw, axis, lo, hi):
         bmesh.ops.bisect_plane(bm, geom=geom, plane_co=axis * t, plane_no=axis, dist=1e-7,
                                clear_inner=keep_above, clear_outer=not keep_above)
     edges = [e for e in bm.edges if e.is_boundary]
-    before = len(bm.faces)
+    caps = []
     if edges:
-        bmesh.ops.holes_fill(bm, edges=edges, sides=0)
-    return bm, len(bm.faces) - before
+        caps = list(bmesh.ops.holes_fill(bm, edges=edges, sides=0).get("faces") or [])
+    return bm, caps
+
+
+def _part_uv_density(src):
+    """UV units per metre of src's active UV layer: sqrt(UV area / world area) over its faces, or None with no UVs."""
+    me = src.data
+    if not me.uv_layers:
+        return None
+    uv = (me.uv_layers.active or me.uv_layers[0]).data
+    m3 = src.matrix_world.to_3x3()
+    uva = a3 = 0.0
+    for poly in me.polygons:
+        pts = [uv[li].uv for li in poly.loop_indices]
+        uva += 0.5 * abs(sum(pts[i][0] * pts[(i + 1) % len(pts)][1] - pts[(i + 1) % len(pts)][0] * pts[i][1]
+                             for i in range(len(pts))))
+        ws = [m3 @ me.vertices[v].co for v in poly.vertices]
+        for i in range(1, len(ws) - 1):
+            a3 += 0.5 * (ws[i] - ws[0]).cross(ws[i + 1] - ws[0]).length
+    return math.sqrt(uva / a3) if uva > 0 and a3 > 0 else None
+
+
+def _cap_uvs(bm, caps, axis, scale, center):
+    """Each cap face laid flat in its cut plane on every UV layer: scale UV per metre, its UV box centred on center. Returns
+    [[umin, vmin, umax, vmax]] per cap."""
+    e1 = axis.orthogonal().normalized()
+    e2 = axis.cross(e1).normalized()
+    boxes = []
+    for f in caps:
+        c = f.calc_center_median()
+        flat = [((v.co - c).dot(e1) * scale, (v.co - c).dot(e2) * scale) for v in f.verts]
+        du = center[0] - 0.5 * (min(q[0] for q in flat) + max(q[0] for q in flat))
+        dv = center[1] - 0.5 * (min(q[1] for q in flat) + max(q[1] for q in flat))
+        flat = [(q[0] + du, q[1] + dv) for q in flat]          # the cap's UV box centred on center
+        for layer in bm.loops.layers.uv.values():
+            for loop, uvp in zip(f.loops, flat):
+                loop[layer].uv = uvp
+        us, vs = [q[0] for q in flat], [q[1] for q in flat]
+        boxes.append([round(min(us), 6), round(min(vs), 6), round(max(us), 6), round(max(vs), 6)])
+    return boxes
 
 
 def op_split_plates(params):
@@ -8520,8 +8560,17 @@ def op_split_plates(params):
     evenly, or cuts [t, ...] gives the cut positions (world, along the axis, inside the extent). overlap (metres,
     default 0) - each piece runs overlap / 2 past each inner cut, so neighbours share overlap. lip {height, width}: the
     leading edge of each piece but the last (its end toward the next piece; leading START makes it the start) is pushed
-    out from the part's own centre line by height, fading to 0 over width (default 2 x overlap) - the edge that rides
-    over the next plate. Each cut is capped (holes filled), so a closed part gives closed pieces; each piece's reply row
+    out by height, fading to 0 over width (default 2 x overlap) - the edge that rides over the next plate. lip.from
+    SECTION (default, 2026-11-26) pushes each vertex out from the centre of the cut section it is nearest (each cap's
+    own centre), so a curved part's lip stands out evenly all round; AXIS is the part's straight centre line through its
+    centre, which on a bent tube pushed the inner side INTO the section (measured on 5.0.1: a 0.05 m tube bent through 90
+    degrees, cut at 30 degrees, a 0.01 lip grew the cut ring's distance from its own centre by -0.01 to +0.01; SECTION
+    by 0.01 all round). Each cut is capped (holes
+    filled), so a closed part gives closed pieces. THE CAPS (2026-11-26) take capMaterial (a material's name, added as
+    a slot when the part has none of that name; default: the slot Blender gives a filled hole, slot 0) and UVs laid flat
+    in the cut plane on every UV layer - capUv {scale (UV units per metre, default the part's own mean density),
+    center [u, v] (default [0.5, 0.5])} - where a filled hole used to carry stretched UVs copied from the side; the
+    reply's caps lists each cap's piece, slot and UV box. Each piece's reply row
     gives its span along the axis, boundary and non-manifold edge counts and its overlap with the next. name (default the
     object's) names pieces <name>_01, _02, ... in order; keepSource (default false) keeps the original, else it is
     removed. Refused, nothing changed: a mesh with no faces, count outside 2-64 with no cuts, both count and cuts, a cut
@@ -8573,9 +8622,14 @@ def op_split_plates(params):
                                                                                                    tail))
     lip = params.get("lip")
     lip_h = lip_w = 0.0
+    lip_from = "SECTION"
     if lip is not None:
-        if not isinstance(lip, dict) or set(lip) - {"height", "width"} or lip.get("height") is None:
-            raise MifOpError("lip is {height, width} (metres), got %r. %s" % (lip, tail))
+        if not isinstance(lip, dict) or set(lip) - {"height", "width", "from"} or lip.get("height") is None:
+            raise MifOpError("lip is {height, width, from} (metres; from SECTION or AXIS), got %r. %s" % (lip, tail))
+        lip_from = str(lip.get("from", "SECTION")).upper()
+        if lip_from not in _LIP_FROM:
+            raise MifOpError("lip.from is SECTION (out from each cut's own centre) or AXIS (out from the part's straight "
+                             "centre line), got %r. %s" % (lip.get("from"), tail))
         lip_h = finite_float(lip["height"], "lip.height")
         lip_w = finite_float(lip.get("width", 2.0 * overlap or shortest / 4.0), "lip.width")
         if lip_h <= 0 or lip_w <= 0:
@@ -8585,6 +8639,23 @@ def op_split_plates(params):
         raise MifOpError("leading is END (each piece's end rides over the next) or START, got %r. %s" % (leading, tail))
     base_name = take(params, "name", default=src.name, kind=str)
     keep = take_bool(params, "keepSource", default=False)
+    cap_mat = take(params, "capMaterial", default=None, kind=str)
+    if cap_mat is not None and bpy.data.materials.get(cap_mat) is None:
+        raise MifOpError("capMaterial: no material named %r (create_material makes one). %s" % (cap_mat, tail))
+    cap_uv = params.get("capUv")
+    if cap_uv is not None and (not isinstance(cap_uv, dict) or set(cap_uv) - {"scale", "center"}):
+        raise MifOpError("capUv is {scale (UV units per metre), center [u, v]}, got %r. %s" % (cap_uv, tail))
+    cap_uv = cap_uv or {}
+    uv_scale = _part_uv_density(src) if cap_uv.get("scale") is None else finite_float(cap_uv["scale"], "capUv.scale")
+    if cap_uv.get("scale") is not None and not uv_scale > 0:
+        raise MifOpError("capUv.scale must be above 0 (UV units per metre). %s" % tail)
+    raw_c = cap_uv.get("center", [0.5, 0.5])
+    if not isinstance(raw_c, (list, tuple)) or len(raw_c) != 2:
+        raise MifOpError("capUv.center is [u, v], got %r. %s" % (raw_c, tail))
+    uv_center = finite_floats(list(raw_c), "capUv.center")
+    if uv_scale is None:
+        uv_scale = 1.0                                 # a part with no UVs: a metre is a tile, if a layer is added later
+    cap_rows = []
     centre = sum(world, Vector()) / len(world)
     pieces, made = [], []
     n = len(bounds) - 1
@@ -8600,18 +8671,35 @@ def op_split_plates(params):
             lipped = 0
             if lip_h and i < n - 1 and leading == "END" or lip_h and i > 0 and leading == "START":
                 edge_t = hi if leading == "END" else lo
+                # each cap at the leading cut is one section; its centre is where SECTION pushes out from
+                sections = [f.calc_center_median() for f in caps
+                            if abs(f.calc_center_median().dot(axis) - edge_t) < 1e-6] if lip_from == "SECTION" else []
                 for v in bm.verts:
                     dist = abs(edge_t - v.co.dot(axis))
                     if dist >= lip_w:
                         continue
-                    rel = v.co - centre
+                    if sections:
+                        flat = v.co - axis * (v.co.dot(axis) - edge_t)
+                        rel = v.co - min(sections, key=lambda c: (flat - c).length)
+                    else:
+                        rel = v.co - centre
                     rad = rel - axis * rel.dot(axis)
                     if rad.length < 1e-9:
                         continue
                     v.co += rad.normalized() * (lip_h * (1.0 - dist / lip_w) ** 2)
                     lipped += 1
-            bm.transform(mw.inverted())
+            cap_boxes = _cap_uvs(bm, caps, axis, uv_scale, uv_center) if caps else []
             want = "%s_%02d" % (base_name, i + 1)
+            slot = None
+            if cap_mat is not None:
+                names_ = [m.name if m else None for m in src.data.materials]
+                slot = names_.index(cap_mat) if cap_mat in names_ else len(names_)
+                for f in caps:
+                    f.material_index = slot
+            cap_rows.extend({"piece": want, "at": round(f.calc_center_median().dot(axis), 6),
+                             "slot": f.material_index, "uvBox": box} for f, box in zip(caps, cap_boxes))
+            caps = len(caps)
+            bm.transform(mw.inverted())
             me = bpy.data.meshes.new(want)
             bm.to_mesh(me)
             boundary = sum(1 for e in bm.edges if e.is_boundary)
@@ -8619,6 +8707,8 @@ def op_split_plates(params):
             bm.free()
             for m in src.data.materials:
                 me.materials.append(m)
+            if slot is not None and slot >= len(me.materials):
+                me.materials.append(bpy.data.materials[cap_mat])
             obj = bpy.data.objects.new(want, me)
             for col in src.users_collection:
                 col.objects.link(obj)
@@ -8639,7 +8729,9 @@ def op_split_plates(params):
         removed = remove_objects([src])
     return {"object": params.get("object"), "axis": [round(x, 6) for x in axis], "extent": [round(t0, 6), round(t1, 6)],
             "cuts": [round(c, 6) for c in cuts], "overlap": overlap,
-            "lip": {"height": lip_h, "width": lip_w, "leading": leading} if lip_h else None,
+            "lip": {"height": lip_h, "width": lip_w, "leading": leading, "from": lip_from} if lip_h else None,
+            "caps": cap_rows, "capUv": {"scale": round(uv_scale, 6), "center": list(uv_center)},
+            "capMaterial": cap_mat,
             "pieces": pieces, "allClosed": all(p["closed"] for p in pieces), "sourceRemoved": removed}
 
 

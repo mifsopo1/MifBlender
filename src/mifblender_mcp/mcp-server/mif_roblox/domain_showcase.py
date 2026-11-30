@@ -1,3 +1,4 @@
+# Copyright 2026 Mifsopo. All Rights Reserved.
 """Showing models: a model cut out on a key colour, and a gallery of a whole set.
 
     rbx_model_cutout   a copy of a model staged alone in front of a key-colour wall far from the map, the menus hidden,

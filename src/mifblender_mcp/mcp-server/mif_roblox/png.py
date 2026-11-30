@@ -1,3 +1,4 @@
+# Copyright 2026 Mifsopo. All Rights Reserved.
 """PNG in and out with the standard library, for rbx_screenshot: Studio hands back either PNG bytes or raw RGBA8, and the
 answer must say whether the frame shows anything. Not a general PNG library: 8-bit RGB and RGBA, no interlace."""
 import struct

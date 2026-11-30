@@ -1,3 +1,4 @@
+# Copyright 2026 Mifsopo. All Rights Reserved.
 """Roblox Studio - MifBridge's Roblox backend, on the `roblox` branch.
 
     gen_catalog  an API-Dump.json (or an installed Studio's -API) -> roblox_catalog.json, stamped with the Studio build

@@ -1,26 +1,43 @@
-MifBlender 1.5.0.
+MifBlender 1.5.1.
 
-469 tools (1.4.0 had 437), tested on Blender 3.6.23, 4.2.17, 4.4.0, 5.0.1 and 5.2.1 on Windows.
+724 tools (1.5.0 had 469), tested on Blender 3.6.23, 4.2.17, 4.4.0, 5.0.1, 5.2.1 and 5.3.0 on Windows.
 
 New in this release:
 
-- **Undo and redo as tools.** `bl_undo`, `bl_redo` and `bl_undo_history`: every call that changes the scene is one
-  Blender undo step, and the answer says what the scene gained and lost.
-- **Kit pieces.** `bl_build_stairs`, `bl_build_railing`, `bl_build_sign` and `bl_build_decal`, with `bl_kit_audit` and
-  `bl_kit_preview` to check a set of pieces together.
-- **Checking a model.** `bl_ray_cast`, `bl_vertex_info`, `bl_silhouette_stats`, `bl_self_clipping`, `bl_pose_seams`,
-  `bl_render_pixel_probe` and `bl_look_studio` for a neutral studio look at the result.
-- **Modelling and UVs.** `bl_sdf_union`, `bl_split_plates`, `bl_conform_sheet`, `bl_cell_pattern`, `bl_uv_to_cell`,
-  `bl_unwrap_organic`, `bl_export_mirrored_side`, `bl_compose_maps`, `bl_normal_map_convention` and
-  `bl_bake_modifier_texture`.
-- **Roblox checks for a model made in Blender.** `bl_roblox_preflight`, `bl_roblox_ugc_check`, `bl_roblox_kit_check`,
-  `bl_roblox_fit_check`, `bl_roblox_pbr_bake`, `bl_roblox_bone_clip` and `bl_roblox_action_samples`.
-- **Scenes and view layers.** `bl_set_current_scene`, `bl_delete_scene`, `bl_list_view_layers`, `bl_link_objects` and
-  `bl_unlink_objects`.
-- **Finding tools.** `bl_describe_op` describes any op's parameters before a call; `mif_help`, `mif_list_packs` and
-  `mif_enable_pack` show and load the tool packs.
-- Many fixes to existing tools, each read back after it runs: among them duplicate_object keeping its rotation and scale
-  in a collection hidden in the viewport.
+- **3D printing.** Check a model and get it ready for a printer, in millimetres: whether it will slice, wall
+  thickness, overhangs, the best way up, real size, hollow shells, splitting into parts with dowel pins, mounts and
+  openings, and a 3MF or STL file.
+- **Print fits by name.** Dowel pins, seams and hinges take a fit - press, slide or loose - instead of a clearance in
+  millimetres.
+- **Roads.** `bl_build_road` lays a race road along a curve, and `bl_road_report` measures it.
+- **Render on another PC.** `bl_render_seats` checks the render machines you list, and `bl_render_offload` renders an
+  animation's frames on them and brings the frames back.
+- **Many more tools** for modelling, mesh editing, UVs, materials, rigging, animation, curves, geometry nodes, sculpting,
+  scenes, files and video.
+- **Blender 5.3 support.** The supported range is now Blender 3.6 to 5.3.
+- **macOS support: process memory and child-process tracking via the system library, and Blender.app resolved for
+  review windows - contributed by Hudsoonvid.** The memory limits on background jobs and simulations now work on a
+  Mac, and `bl_open_for_review` accepts Blender.app. Setup also finds a Blender installed through Steam,
+  `--blender` takes a Blender.app, and on a Mac the server finds a Homebrew ffmpeg for GIF and WebP previews. On Linux
+  and macOS a child process left open for you now starts in a session of its own, so a Ctrl+C in the terminal that
+  started Blender does not end it.
+  macOS: tested by the contributor on Apple Silicon with Blender 5.3; not tested by us.
+  On a Mac: install uv (`brew install uv`), quit Blender, then run `uvx mifblender-mcp setup` in Terminal.
 
-The add-on zip is attached below as `MifBlender-1.5.0.zip`. To install or upgrade with uv: `uvx mifblender-mcp setup`
+Fixed:
+
+- **bl_import_mesh no longer clears the scene unless clear_scene is true.** Reading back an exported file used to delete
+  everything else in the scene.
+- **A baked material glows like its source.** A material built from an emission bake kept an Emission Strength of 0.
+- **A DIFFUSE color bake warns that it is not the albedo**, and names BASE_COLOR, the pass for an albedo map.
+- **Weathering preset "stylized"**: edge wear with no grime and no color variation, for flat stylized colors.
+- **Checking on a bake no longer fills the undo history.**
+- **No more false "server out of date" warning** from bl_status, and a call that timed out can be looked up with
+  `bl_request_status`.
+
+Known issue on Blender 5.3.0: in our test runs, one long Blender session running every MifBlender operation in turn
+crashed Blender inside its own rigid-body code when the frame changed. Each operation passed on its own, MifBlender's
+suites pass on 5.3.0, and 1.5.0 does the same. It is being looked into.
+
+The add-on zip is attached below as `MifBlender-1.5.1.zip`. To install or upgrade with uv: `uvx mifblender-mcp setup`
 (or `--upgrade`).

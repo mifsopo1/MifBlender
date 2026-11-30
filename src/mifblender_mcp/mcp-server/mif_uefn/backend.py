@@ -1,3 +1,4 @@
+# Copyright 2026 Mifsopo. All Rights Reserved.
 """What the uefn_* MCP tools do: status with setup guidance, install, one listener op with the ownership check, the
 Blender hand-off. Transport and the TCP-table reader are injected, so everything here tests offline.
 """
@@ -10,6 +11,7 @@ import socket
 import time
 
 from . import epic as _epic
+from . import journal as _journal
 from . import steps as _steps
 from .listener import mifbridge_uefn_catalog as CAT
 from .listener import mifbridge_uefn_win32 as W32
@@ -35,14 +37,18 @@ VERIFY_TEXT = {
               "that is a property is compared, every change is listed, and no change seen is answered verified: false",
     "result": "; what it made is read back (exists, class)",
     "asset": "; the content paths it names are checked before and after; only a change in existence is seen",
-    "none": "; UEFN offers nothing to read its effect back through, so every answer says verified: false",
+    "state": "; a read in its own family (stateRead) is called before and after: its answer must equal the value sent "
+             "where one is named (expect), otherwise it must change - no change seen is answered verified: false",
+    "none": "; UEFN offers nothing to read its effect back through, so every answer says verified: false (noReadBecause "
+            "says why)",
 }
 
 ENABLE_MCP = ("Turn on Epic's UEFN MCP server: in UEFN, Edit > Editor Preferences > Agentic Workflows > Model Context "
               "Protocol, then Start Server. Its port is the 'Server Port Number' there (default 8000); if it is not "
               "8000, set MIF_UEFN_MCP_PORT to it in the MCP server's environment.")
-START_UEFN = ("Start UEFN (Unreal Editor for Fortnite) from the Epic Games Launcher and open the project. MifBridge "
-              "never starts or closes UEFN: it needs the launcher's sign-in.")
+START_UEFN = ("Start UEFN (Unreal Editor for Fortnite) from the Epic Games Launcher and open the project, or call "
+              "uefn_launch, which hands the launch to the launcher (its sign-in does the auth). MifBridge never "
+              "closes UEFN.")
 ENABLE_PYTHON = ("Python is not enabled for this UEFN project, and MifBridge's listener runs in UEFN's Python. Enable "
                  "Python for the project in UEFN. Epic's MCP tool EnablePythonForMainProject (toolset "
                  "ValkyrieToolset.ValkyriePythonToolset) does the same, but it also lets the project's own Python "
@@ -246,11 +252,19 @@ class Backend:
                     "owned by pid %s; the result is not trusted" % (res.get("pid"), self.port, own["listenerPid"])}
         return res
 
+    def journal(self):
+        """The write journal (mif_uefn/journal.py): <state dir>/journal.jsonl."""
+        return _journal.Journal(state_dir())
+
     def run(self, op, args=None):
         """op() with None-valued arguments left out and the reply flattened: {ok, <result fields>, refused?, error?,
         mismatch?, ms}. A refusal or error carries no result fields. With the Epic-MCP transport in use the same op runs
-        as Epic tool calls (steps.run_direct)."""
+        as Epic tool calls (steps.run_direct). A typed write is journaled with its before value (journal.record_typed)."""
         args = {k: v for k, v in (args or {}).items() if v is not None}
+        return _journal.record_typed(self, op, args, lambda: self._run_raw(op, args))
+
+    def _run_raw(self, op, args):
+        """run() without the journal: the reads the journal makes, and the op it journals, go through here."""
         if self.transport_choice() != "listener" and self.transport_name() == "epic":
             return self.run_steps(_steps.run_direct, op, args)
         return flatten(self.op(op, args))
@@ -285,7 +299,10 @@ class Backend:
             return {"ok": False, "error": "no UEFN tool %r in the catalog (UEFN %s)" % (name, cat.get("uefn")),
                     "didYouMean": [t["tool"] for t in near]}
         return {"ok": True, "tool": name, "toolset": r["toolset"], "mode": r["mode"], "epicAnnotated": r["annotated"],
-                "readBackThrough": r.get("getter"), "verify": r.get("verify"), "deny": r.get("deny"),
+                "readBackThrough": r.get("getter") or (r.get("stateRead") or {}).get("read"),
+                "verify": r.get("verify"), "stateRead": r.get("stateRead"),
+                "noReadBecause": CAT.NO_STATE_READ.get(name) if r.get("verify") == "none" else None,
+                "deny": r.get("deny"),
                 "destructive": r.get("destructive"), "needsConfirm": r["name"] if r.get("destructive") else None,
                 "sensitive": r.get("sensitive"), "description": r["description"],
                 "parameters": r["inputSchema"], "uefn": cat.get("uefn"),
@@ -308,7 +325,12 @@ class Backend:
                              partial_vectors=[] if r.get("getter") else None)
             except CAT.Invalid as e:
                 return {"ok": False, "refused": str(e), "tool": name}
-        return self.run("call", {"tool": name, "args": args if args is not None else {}, "confirm": confirm})
+        call = {"tool": name, "args": args if args is not None else {}, "confirm": confirm}
+        if r is None or r.get("mode") != "write":
+            return self.run("call", call)
+        # A write is journaled with its before value (journal.record_call): one getter or inverse read at most.
+        return _journal.record_call(self, name, r, json.loads(json.dumps(call["args"])), confirm,
+                                    lambda: self._run_raw("call", {k: v for k, v in call.items() if v is not None}))
 
     # ------------------------------------------------------------ the catalog follows the running build (2026-11-25)
     def _follow_catalog(self, info):
@@ -526,10 +548,20 @@ class Backend:
             if plan["op"] != "import_skeletal":
                 return {"ok": False, "error": "replace is for animation clips, and this file is a static mesh"}
             plan["args"]["replace"] = True
-        res = self.op(plan["op"], plan["args"])
-        if not res.get("ok") and res.get("result") is None:
+        got = {}
+
+        def send():
+            res = self.op(plan["op"], plan["args"])
+            got["res"] = res
             return flatten(res)
-        return flatten(compare_blender_import(plan, res))
+        out = _journal.record_typed(self, plan["op"], plan["args"], send)
+        res = got.get("res")
+        if res is None or (not res.get("ok") and res.get("result") is None):
+            return out
+        done = flatten(compare_blender_import(plan, res))
+        if out.get("journal"):
+            done["journal"] = out["journal"]
+        return done
 
 
     # ------------------------------------------------------------ the transport, and the ops written as Epic tool calls
@@ -577,14 +609,22 @@ class Backend:
             T = self.transport()
         except UefnError as e:
             return e.reply()
+        # Each write step is journaled (journal.JournalingCalls) unless a journaled call is running this op underneath.
+        J = None if _journal.quiet() else _journal.JournalingCalls(T, self.journal(), getattr(fn, "__name__", "steps"))
+        saved = _journal.steps_context(J._via) if J else None
         try:
-            res = fn(T, *args, **kw)
+            res = fn(J or T, *args, **kw)
         except _steps.StepError as e:
             res = e.reply()
             res["writesBefore"] = list(T.writes) or None
+        finally:
+            if J:
+                _journal.end_steps_context(saved)
         out = dict(res)
         out["ok"] = bool(res.get("ok", True)) and not res.get("mismatch")
         out.update(transport=T.name, epicCalls=T.calls, ms=round((time.perf_counter() - t0) * 1000, 1))
+        if J and J.journaled:
+            out["journaled"] = J.journaled
         if T.name == "listener" and getattr(T, "verify", None):
             out["stepVerification"] = [v for v in T.verify if v.get("mismatch")] or None
         if T.name == "epic":

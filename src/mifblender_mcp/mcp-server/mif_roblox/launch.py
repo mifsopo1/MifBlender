@@ -1,3 +1,4 @@
+# Copyright 2026 Mifsopo. All Rights Reserved.
 """Launching and closing Roblox Studio for rbx_launch and rbx_close.
 
 THE RULES, each held by a dev test:

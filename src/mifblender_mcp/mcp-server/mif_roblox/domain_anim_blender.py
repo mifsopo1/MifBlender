@@ -1,3 +1,4 @@
+# Copyright 2026 Mifsopo. All Rights Reserved.
 """Roblox lane R3: a Blender action sampled in Roblox joint space, for rbx_anim_from_blender.
 
 A Motor6D (or an AnimationConstraint) poses its child part by Transform, in the joint's own frame:

@@ -1,3 +1,4 @@
+# Copyright 2026 Mifsopo. All Rights Reserved.
 """A static check of player-written text: does it reach other players or a save without Roblox's text filter?
 
 Roblox makes the developer responsible for filtering any text shown to players that the developer did not write, and an

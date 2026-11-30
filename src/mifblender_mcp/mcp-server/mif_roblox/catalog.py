@@ -1,3 +1,4 @@
+# Copyright 2026 Mifsopo. All Rights Reserved.
 """The Roblox catalog, loaded: every class and member of one Studio build, with the rules that decide what a plugin may use.
 
 The catalog is roblox_catalog.json beside this file, written by gen_catalog.py from an API dump. The RULES live here, once:

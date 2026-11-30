@@ -1,3 +1,4 @@
+# Copyright 2026 Mifsopo. All Rights Reserved.
 """The Roblox backend's MCP side: the rbx_* tools, _rbx() - the one choke point to the daemon - and TOOLS and PACK.
 
 A sibling of server.py, loaded in its main() and never at import, every tool held back, as the Unity backend is: an Unreal
@@ -387,7 +388,9 @@ def _rbx(op, timeout=None, **args):
     try:
         code, out, _b = _http("POST", "/call", body, timeout=timeout + 10)
     except socket.timeout:
-        return {"ok": False, "outcomeUnknown": True, "error": "the daemon did not answer within %ss" % (timeout + 10)}
+        out = {"ok": False, "outcomeUnknown": True, "error": "the daemon did not answer within %ss" % (timeout + 10)}
+        _journal(op, args, out)
+        return out
     except (OSError, ValueError) as exc:
         return {"ok": False, "editorState": "daemonDown", "error": "the daemon on port %d failed: %s" % (PORT, exc)}
     if code != 200 and isinstance(out, dict):
@@ -400,7 +403,19 @@ def _rbx(op, timeout=None, **args):
         ops = _ops()
         ops.append((op, out.get("ok") is not False))
         del ops[:-500]                     # a long session keeps only the recent ones; a call reads its own slice
+    if isinstance(out, dict):
+        _journal(op, args, out)
     return out if isinstance(out, dict) else {"ok": False, "error": "the daemon answered %r" % (out,)}
+
+
+def _journal(op, args, out):
+    """rbx_change_log's record (domain_journal.note): every answered write, kept here because every op passes here.
+    Never raises, never changes out."""
+    try:
+        from mif_roblox import domain_journal  # noqa: PLC0415 - lazy: tools.py loads before its domain modules
+        domain_journal.note(op, args, out)
+    except Exception:  # noqa: BLE001 - the record is a view: it never fails a call
+        pass
 
 
 def _catalog():
@@ -4766,6 +4781,11 @@ def rbx_device_sim(action: str, device: str = None, width: int = None, height: i
 
 
 MAX_TRIANGLES = 20000      # Roblox's per-mesh limit for an imported mesh
+# THE LARGEST VERTEX COUNT MEASURED TO GO IN (FOUND 2026-11-27): a 19,500-triangle piece of an unwelded glTF with 57,397
+# vertices aborted the daemon's connection to Studio (WinError 10053) though it was under MAX_TRIANGLES; the same mesh
+# split to 28,600 went in, and one at 52,694 went in. The limit is the one measured, not a documented Roblox figure.
+MAX_PREVIEW_VERTICES = 52694
+MEASURED_VERTEX_FAILURE = 57397
 
 
 @_reports
@@ -4781,6 +4801,11 @@ def rbx_mesh_preview(vertices: list, triangles: list, name: str = "MifMesh", par
     if len(triangles) // 3 > MAX_TRIANGLES:
         return {"ok": False, "ran": False, "refusedRule": "budget",
                 "error": "%d triangles is over Roblox's %d per mesh" % (len(triangles) // 3, MAX_TRIANGLES)}
+    if n > MAX_PREVIEW_VERTICES:
+        return {"ok": False, "ran": False, "refusedRule": "budget", "vertices": n, "limit": MAX_PREVIEW_VERTICES,
+                "error": "%d vertices is over %d, the most measured to reach Studio in one preview (%d aborted the daemon's "
+                         "connection). Nothing was sent. An unwelded import carries a vertex per corner: merge it first "
+                         "(bl_clean_mesh merge_distance), or split the piece." % (n, MAX_PREVIEW_VERTICES, MEASURED_VERTEX_FAILURE)}
     if not isinstance(name, str) or not name:
         return {"ok": False, "ran": False, "error": "name is a non-empty string"}
     pparts, err = _target(parent, "parent")
@@ -5073,8 +5098,26 @@ def _emissive_jpgs(sc, file, emis, display_name, given=None):
 def rbx_asset_upload(file: str, display_name: str, confirm: bool = False, description: str = "", asset_type: str = None,
                      user_id: int = None, timeout: float = 300, retry_unknown: bool = False, probe: bool = False,
                      moderation_wait: float = 0, reuse: bool = True, privacy_on_since: str = None,
-                     reupload: bool = False, accept_shrink: bool = False, emissive_masks: Any = False) -> dict:
-    "Roblox: upload one file as a new asset through Open Cloud (POST /assets/v1/assets) with the person's own API key, read from their key file and never shown, then poll the operation to its end: asset id, moderation state and how long it took. An upload is permanent and moderated, so confirm must be true, and the panel must be in full mode. The creator is the signed-in Studio user (StudioService:GetUserId) unless user_id is given. Types by extension (Roblox's usage page): .fbx/.glb/.gltf as Model; .rbxm/.rbxmx as Model or, with asset_type Animation, an Animation; .png/.jpg/.bmp/.tga as Decal (or Image); .mp3/.ogg/.wav/.flac as Audio; .mp4/.mov as Video. 20 MB a call (Video 3.75 GB, streamed from disk). A Decal keeps its full resolution (a 4096 upload rendered at 4096 texels, measured). An upload Roblox charges Robux for (Video: 2000, measured) is refused by Roblox at the price 0 the bridge offers, and answered refusedRule costs-robux: MifBridge never pays. A Decal upload also answers imageId, the image asset inside it (InsertService:LoadAsset of the Decal): image Content properties draw that id, not the Decal's. Audio comes back moderation Reviewing and turns Approved minutes later: moderation_wait (0-900 s) re-reads GET /assets/v1/assets/{id} until it is no longer Reviewing. An operation that ends with no response is read again, then looked up by name in the creator's inventory (inventory.roblox.com, newest first, created after the upload began; a public read, the key is never sent there): found answers made yes with the id, listed twice without it answers made no; if the list cannot be read the outcome is unknown (made \"unknown\"), recorded in the MifBridge home's uploads.jsonl, and the same file and name are refused maybe-made until retry_unknown is true (after the person checked Creator Hub), so a retry never makes a silent duplicate; a log line that is not a record (a torn write) refuses every upload log-damaged naming the line, because these guards read that log. With probe true, the asset made is then loaded into Workspace.MifScratch by rbx_asset_probe, which reports each MeshPart's Size, MeshSize, PivotOffset and, for an .fbx, which file axis became each Roblox axis, and removes it (under probe; the upload's own ok stands either way). reuse (default true) answers, for a Model, every mesh and image id inside it as created by this upload or reused (made before the upload began, Open Cloud's creation time; an identical file re-uploaded gets a new Model over the OLD mesh, RB1030), and for a Decal its imageId the same way; a reused id keeps the privacy it had when made (Open Use if before the creator's Asset Privacy opt-in, RB1033): privacy_on_since, the ISO time they turned it on, names those as Open Use with the fix (an altered file, RB1032). The Model is loaded into Workspace.MifScratch for that read and removed; the upload's ok stands either way. The same content is not uploaded twice: an earlier upload logged as made, of the same file sha256 or - for an .fbx - the same mesh data (fbx_mesh.mesh_hash: every mesh's transform, positions, polygons, UVs, normals, materials and skin, and embedded images, so a re-export of an unchanged scene matches although Blender rewrote the bytes, RB1475) and the same asset type, by the same creator (a row logged before rows named the creator still matches, said in creatorUnknown), answers unchanged true with that asset id and sends nothing; reupload true sends it anyway. The earlier asset's moderation is read again first (GET /assets/v1/assets/{id}): one moderation has since rejected answers ok false, refusedRule prior-rejected, still unchanged and unsent, and a read that fails leaves the answer unchanged with moderationUnread saying why. An .fbx is read first, and one the reader cannot read (an ASCII FBX, a damaged file) is refused fbx-unread with the reason and sent nowhere - never uploaded unverified, the batch's rule too: a skinned file whose largest mesh is over 2048 studs at the import's scale (1 stud per file unit after node transforms, RB1700) is refused skinned-shrink, because the import shrinks the model to 2048 and leaves the bones at full size (RB1023, RB1472) - accept_shrink true sends it anyway; an unskinned one over 2048 is sent with a shrink warning. rbx_rig_check reads the bone frames after the import. An .fbx whose materials feed a texture into an emissive property (Blender's EmissiveColor) is named before anything is sent - in every answer, the needs-confirm refusal included, under emissive with a warning - because the upload brings each back with EmissiveMaskContent rbxassetid://6, an asset that does not exist, and play clients draw those meshes grey (RB2766). emissive_masks true writes each such material's mask as a JPG beside the FBX (<stem>_<material>_emissive_mask.jpg, grey RGB at quality 97, needs Pillow) from the FBX's own emissive texture (embedded, or the file it names); emissive_masks {material: image file} uses the mask the person's bake wrote for that material instead - better when the FBX's emissive texture is a colour image rather than the mask (measured: one lit 83% of its pixels where the baked mask lit 21%, RB2823) - and refuses a material that feeds no emissive texture. Then, after the Model upload, uploads each as its own Decal under the same confirm: the answer's emissiveMasks gives each material's imageId and the value to set as SurfaceAppearance.EmissiveMaskContent (rbxassetid://<imageId>, RB2768); without confirm it writes the JPGs and lists what it would send."
+                     reupload: bool = False, accept_shrink: bool = False, emissive_masks: Any = False,
+                     repair_log: bool = False) -> dict:
+    "Roblox: upload one file as a new asset through Open Cloud (POST /assets/v1/assets) with the person's own API key, read from their key file and never shown, then poll the operation to its end: asset id, moderation state and how long it took. An upload is permanent and moderated, so confirm must be true, and the panel must be in full mode. The creator is the signed-in Studio user (StudioService:GetUserId) unless user_id is given. Types by extension (Roblox's usage page): .fbx/.glb/.gltf as Model; .rbxm/.rbxmx as Model or, with asset_type Animation, an Animation; .png/.jpg/.bmp/.tga as Decal (or Image); .mp3/.ogg/.wav/.flac as Audio; .mp4/.mov as Video. 20 MB a call (Video 3.75 GB, streamed from disk). A Decal keeps its full resolution (a 4096 upload rendered at 4096 texels, measured). An upload Roblox charges Robux for (Video: 2000, measured) is refused by Roblox at the price 0 the bridge offers, and answered refusedRule costs-robux: MifBridge never pays. A Decal upload also answers imageId, the image asset inside it (InsertService:LoadAsset of the Decal): image Content properties draw that id, not the Decal's. Audio comes back moderation Reviewing and turns Approved minutes later: moderation_wait (0-900 s) re-reads GET /assets/v1/assets/{id} until it is no longer Reviewing. An operation that ends with no response is read again, then looked up by name in the creator's inventory (inventory.roblox.com, newest first, created after the upload began; a public read, the key is never sent there): found answers made yes with the id, listed twice without it answers made no; if the list cannot be read the outcome is unknown (made \"unknown\"), recorded in the MifBridge home's uploads.jsonl, and the same file and name are refused maybe-made until retry_unknown is true (after the person checked Creator Hub), so a retry never makes a silent duplicate; a log line that is not a record (a torn write) refuses every upload log-damaged naming the line, because these guards read that log; when every such line is NUL bytes in front of a whole record (an interrupted write) the refusal says repairable, and repair_log true strips only those NULs after a byte-identical timestamped .bak, re-reads the whole log and then goes on. With probe true, the asset made is then loaded into Workspace.MifScratch by rbx_asset_probe, which reports each MeshPart's Size, MeshSize, PivotOffset and, for an .fbx, which file axis became each Roblox axis, and removes it (under probe; the upload's own ok stands either way). reuse (default true) answers, for a Model, every mesh and image id inside it as created by this upload or reused (made before the upload began, Open Cloud's creation time; an identical file re-uploaded gets a new Model over the OLD mesh, RB1030), and for a Decal its imageId the same way; a reused id keeps the privacy it had when made (Open Use if before the creator's Asset Privacy opt-in, RB1033): privacy_on_since, the ISO time they turned it on, names those as Open Use with the fix (an altered file, RB1032). The Model is loaded into Workspace.MifScratch for that read and removed; the upload's ok stands either way. The same content is not uploaded twice: an earlier upload logged as made, of the same file sha256 or - for an .fbx - the same mesh data (fbx_mesh.mesh_hash: every mesh's transform, positions, polygons, UVs, normals, materials and skin, and embedded images, so a re-export of an unchanged scene matches although Blender rewrote the bytes, RB1475) and the same asset type, by the same creator (a row logged before rows named the creator still matches, said in creatorUnknown), answers unchanged true with that asset id and sends nothing; reupload true sends it anyway. The earlier asset's moderation is read again first (GET /assets/v1/assets/{id}): one moderation has since rejected answers ok false, refusedRule prior-rejected, still unchanged and unsent, and a read that fails leaves the answer unchanged with moderationUnread saying why. An .fbx is read first, and one the reader cannot read (an ASCII FBX, a damaged file) is refused fbx-unread with the reason and sent nowhere - never uploaded unverified, the batch's rule too: a skinned file whose largest mesh is over 2048 studs at the import's scale (1 stud per file unit after node transforms, RB1700) is refused skinned-shrink, because the import shrinks the model to 2048 and leaves the bones at full size (RB1023, RB1472) - accept_shrink true sends it anyway; an unskinned one over 2048 is sent with a shrink warning. rbx_rig_check reads the bone frames after the import. An .fbx whose materials feed a texture into an emissive property (Blender's EmissiveColor) is named before anything is sent - in every answer, the needs-confirm refusal included, under emissive with a warning - because the upload brings each back with EmissiveMaskContent rbxassetid://6, an asset that does not exist, and play clients draw those meshes grey (RB2766). emissive_masks true writes each such material's mask as a JPG beside the FBX (<stem>_<material>_emissive_mask.jpg, grey RGB at quality 97, needs Pillow) from the FBX's own emissive texture (embedded, or the file it names); emissive_masks {material: image file} uses the mask the person's bake wrote for that material instead - better when the FBX's emissive texture is a colour image rather than the mask (measured: one lit 83% of its pixels where the baked mask lit 21%, RB2823) - and refuses a material that feeds no emissive texture. Then, after the Model upload, uploads each as its own Decal under the same confirm: the answer's emissiveMasks gives each material's imageId and the value to set as SurfaceAppearance.EmissiveMaskContent (rbxassetid://<imageId>, RB2768); without confirm it writes the JPGs and lists what it would send."
+    if repair_log:
+        # NUL bytes an interrupted write left in front of whole records (FOUND 2026-11-27): repaired here, losslessly, before
+        # any other step; damage of any other shape still refuses log-damaged, unchanged.
+        from mif_roblox import opencloud as OC
+        damaged = OC.log_damage()
+        if damaged and not damaged.get("repairable"):
+            return damaged
+        repaired = OC.repair_log() if damaged else None
+        if repaired is not None and not repaired.get("ok"):
+            return dict(repaired, ran=False)
+        res = rbx_asset_upload(file, display_name, confirm=confirm, description=description, asset_type=asset_type,
+                               user_id=user_id, timeout=timeout, retry_unknown=retry_unknown, probe=probe,
+                               moderation_wait=moderation_wait, reuse=reuse, privacy_on_since=privacy_on_since,
+                               reupload=reupload, accept_shrink=accept_shrink, emissive_masks=emissive_masks)
+        if repaired is not None and isinstance(res, dict):
+            res = dict(res, logRepaired=repaired)
+        return res
     given = None
     if isinstance(emissive_masks, dict):
         given = emissive_masks
@@ -6198,6 +6241,24 @@ from mif_roblox.domain_logic import *  # noqa: E402,F401,F403 - game logic check
 from mif_roblox.domain_store import *  # noqa: E402,F401,F403 - the experience on Roblox's side: settings and Creator Store listings
 from mif_roblox.domain_showcase import *  # noqa: E402,F401,F403 - showing models: a cutout on a key colour, a gallery of a set
 from mif_roblox.domain_kit import *  # noqa: E402,F401,F403 - modeled kits over a grey box and the mesh pipeline before an upload
+from mif_roblox.domain_audit import *  # noqa: E402,F401,F403 - static audits of scripts: sides, leaks, speed, deprecated, planted code, remotes, references, secrets
+from mif_roblox.domain_edit import *  # noqa: E402,F401,F403 - edits across many scripts: find and replace, dry run first, a record and revert
+from mif_roblox.domain_cloud import *  # noqa: E402,F401,F403 - the key's own scopes, and public reads of users, groups, badges and thumbnails
+from mif_roblox.domain_analysis import *  # noqa: E402,F401,F403 - analyses: jumps, economies, dead code, module surfaces, script and tree diffs
+from mif_roblox.domain_level import *  # noqa: E402,F401,F403 - level-design writers: align, mirror, drop, snap, group, rename, property math, attachments
+from mif_roblox.domain_project import *  # noqa: E402,F401,F403 - a place's scripts as Script Sync files, and a folder applied back by hash
+from mif_roblox.domain_change import *  # noqa: E402,F401,F403 - change control on instances: checkpoints and a cleanup
+from mif_roblox.domain_model import *  # noqa: E402,F401,F403 - models to and from .rbxm files with no dialog
+from mif_roblox.domain_loc import *  # noqa: E402,F401,F403 - pseudo-localized UI text measured for overflow
+from mif_roblox.domain_terrain2 import *  # noqa: E402,F401,F403 - terrain shaping: noise, pads, roads, slope paint, rivers, lakes, caves, export
+from mif_roblox.domain_looks import *  # noqa: E402,F401,F403 - looks: material, mesh, texture, asset and audio audits, effect presets, lighting audits, cutscenes
+from mif_roblox.domain_ui2 import *  # noqa: E402,F401,F403 - UI: export, components, contrast, perf, chat, sprite sheets, icon atlas, animation
+from mif_roblox.domain_motion import *  # noqa: E402,F401,F403 - physics and animation: assemblies, constraints, chains, ballistics, clips, tweens, grips
+from mif_roblox.domain_space import *  # noqa: E402,F401,F403 - spatial checks without a play test: reachability, camera clearance, zones, lighting sweeps, screenshot diffs, animation ids
+from mif_roblox.domain_store2 import *  # noqa: E402,F401,F403 - the Creator Store and public web reads: search, asset details, inventories, ownership, experience facts
+from mif_roblox.domain_journal import *  # noqa: E402,F401,F403 - change control of the bridge's own writes: a change log with befores, and a revert
+from mif_roblox.domain_build import *  # noqa: E402,F401,F403 - larger builders: ragdolls, vehicles, user rigs, erosion, symbol renames
+from mif_roblox.domain_playtest import *  # noqa: E402,F401,F403 - play-test depth: stand-in bots and the teleport failure path
 
 TOOLS = {name: fn for name, fn in sorted(globals().items()) if name.startswith("rbx_") and callable(fn)}
 

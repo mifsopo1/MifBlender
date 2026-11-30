@@ -309,7 +309,9 @@ def op_describe_op(params):
     # WHAT UNDO DOES WITH IT, from ops_undo's own sets - the ones server.py pushes steps by - so a
     # workflow's dry run can say before anything runs whether a step can be rolled back, without a second copy of the list.
     from . import ops_undo                                          # runtime: ops_undo imports bpy at module level
-    if name in ops_undo.UNDO_OPS:
+    if name == "undo_settings":
+        out["undoClass"], out["undoNote"] = "undo", "writes the undo preferences, not the scene; pushes no step"
+    elif name in ops_undo.UNDO_OPS:
         out["undoClass"], out["undoNote"] = "undo", "moves through the undo stack itself; pushes no step"
     elif name in ops_undo.READ_ONLY_OPS:
         out["undoClass"], out["undoNote"] = "read", "changes nothing; pushes no undo step"
@@ -318,6 +320,11 @@ def op_describe_op(params):
     elif name in ops_undo.EXTERNAL_EFFECTS:
         out["undoClass"], out["undoNote"] = "external", ("writes outside the scene (a file on disk, a render, a generation): "
                                                          "undo takes back the scene, never the file")
+    elif name in ops_undo.STATUS_POLLS:
+        out["undoClass"], out["undoNote"] = "step", (
+            "pushes one undo step after it runs, success or refusal - except a status poll ({%s} alone), which pushes "
+            "no undo step unless it writes (the poll that sees the job finish and builds what it made here)"
+            % ops_undo.STATUS_POLLS[name])
     else:
         out["undoClass"], out["undoNote"] = "step", "pushes one undo step after it runs, success or refusal"
     # THE VALUE RULES - see _refusals. Placeholders (%s, %r, %d, {}) are filled when the op refuses.

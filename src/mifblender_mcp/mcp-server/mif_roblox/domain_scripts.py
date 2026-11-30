@@ -1,3 +1,4 @@
+# Copyright 2026 Mifsopo. All Rights Reserved.
 """Scripts (batch 4) and play-test diagnostics (batch 3): composites over the generic rbx_* tools (the internal notes sections 5.2
 and 5.10, the internal notes "Scripts and diagnostics").
 

@@ -32,14 +32,14 @@ import os
 import bpy
 
 from .ops_common import (MifOpError, check_axis_dict, exclude_rows, finite_float, finite_floats, finite_int, 
-                         get_object, limit_rows, reject_unknown, rnd, take, take_bool, take_float,
+                         get_object, limit_rows, reject_unknown, rnd, take, take_bool, take_float, take_int,
                          write_rna_property)
 
 
 _CREATE_KEYS = {"name", "type", "withGroupIO", "tool"}
 _ADDNODE_KEYS = {"group", "tree", "type", "nodeType", "name", "location", "inputs", "label",
                  "operation", "dataType", "domain", "mode", "nodeGroup",
-                 "properties", "parent", "zone"}
+                 "properties", "parent", "zone", "library"}
 _LINK_KEYS = {"group", "tree", "fromNode", "fromSocket", "toNode", "toSocket", "remove"}
 _LIST_KEYS = {"group", "tree", "values"}
 _SETNODE_KEYS = {"group", "tree", "node", "properties", "inputs", "label", "location",
@@ -1220,6 +1220,12 @@ def op_add_group_node(params):
     otherwise vanish without a word. A key is a socket NAME, else its unique IDENTIFIER ("Value_001"
     for a Math node's second operand, which a name cannot reach), else an index; the response's
     inputIdentifiers lists them. ANY refusal removes the node again - NOTHING is left behind.
+
+    library (str, with a Group type and nodeGroup): find nodeGroup in an asset library - DEFAULT (what this Blender
+    ships; 5.0 and later bundle compositing groups such as Vignette, Sepia and Chromatic Aberration), an asset library
+    in the preferences, or a folder or .blend - as a group of this tree's own kind (one name can be a geometry, a
+    shading and a compositing group at once), append it or reuse an earlier call's copy, and put it in the node. The
+    reply's asset names the file; a refusal after the append takes it back.
     """
     reject_unknown(params, _ADDNODE_KEYS, "add_group_node")
     tree = _tree(take(params, "group", "tree", required=True, kind=str))
@@ -1230,6 +1236,20 @@ def op_add_group_node(params):
     # a raw bl_idname passes through, and a type this build does not register is refused naming the
     # version - see resolve_node_type.
     ntype = resolve_node_type(asked, tree.bl_idname)
+    # A GROUP FROM AN ASSET LIBRARY (2026-11-29): library names where nodeGroup is found - DEFAULT (the assets this
+    # Blender ships: 5.0 and later bundle compositing, shading and geometry essentials), an asset library in the
+    # preferences, or a folder / .blend - and the group of THIS tree's kind is appended (or an earlier call's copy
+    # reused) by _configure_added_node; the shape is checked here, before anything is made, and a refusal after the
+    # append takes it back with the node.
+    if params.get("library") is not None:
+        if take(params, "nodeGroup", default=None, kind=str) is None or ntype not in _GROUP_NODE_TYPES:
+            raise MifOpError("library finds the group nodeGroup names, for a Group node (%s) - pass type %s and "
+                             "nodeGroup. NOTHING was added." % (", ".join(_GROUP_NODE_TYPES),
+                                                                _GROUP_FOR_TREE.get(tree.bl_idname, "the tree's group")))
+        if _GROUP_FOR_TREE.get(tree.bl_idname) != ntype:
+            raise MifOpError("a %s takes a %s, not a %s. NOTHING was added."
+                             % (tree.bl_idname, _GROUP_FOR_TREE.get(tree.bl_idname), ntype))
+    appended = []
     try:
         node = tree.nodes.new(ntype)
     except RuntimeError as exc:
@@ -1260,13 +1280,33 @@ def op_add_group_node(params):
     # `inputs` case already moved to removal on 2026-09-15. So the rest follow: the body runs in
     # _configure_added_node, and anything it raises removes the node before the refusal leaves.
     try:
-        return _configure_added_node(tree, node, ntype, asked, params)
+        out = _configure_added_node(tree, node, ntype, asked, params, appended)
     except Exception:
         try:
             tree.nodes.remove(node)
         except (RuntimeError, ReferenceError):
             pass      # already removed by the refusal itself (the nodeGroup paths do that)
+        for asset in appended:
+            _take_back_append(asset)
         raise
+    if appended:
+        out["asset"] = appended[0]
+        out["nodeGroup"] = node.node_tree.name if node.node_tree is not None else None
+    return out
+
+
+_GROUP_FOR_TREE = {"GeometryNodeTree": "GeometryNodeGroup", "ShaderNodeTree": "ShaderNodeGroup",
+                   "CompositorNodeTree": "CompositorNodeGroup", "TextureNodeTree": "TextureNodeGroup"}
+
+
+def _take_back_append(asset):
+    """Remove what _library_group appended for a call that is being refused (nothing when it reused a copy)."""
+    if not asset or not asset.get("appended"):
+        return
+    for name in [asset.get("appendedAs")] + list(asset.get("alsoAppended") or []):
+        g = bpy.data.node_groups.get(name) if name else None
+        if g is not None and g.users == 0:
+            bpy.data.node_groups.remove(g)
 
 
 _NODE_GONE = "The node this call made was removed again - NOTHING was added."
@@ -1388,7 +1428,7 @@ def _put_in_frame(tree, node, parent_name, tail):
         raise MifOpError("Blender did not keep '%s' inside frame '%s'. %s" % (node.name, frame.name, tail))
 
 
-def _configure_added_node(tree, node, ntype, asked, params):
+def _configure_added_node(tree, node, ntype, asked, params, appended=None):
     """Everything add_group_node does to a node after it exists. Any exception here is the caller's
     cue to remove the node again - see op_add_group_node."""
     nm = take(params, "name", default=None, kind=str)
@@ -1436,6 +1476,11 @@ def _configure_added_node(tree, node, ntype, asked, params):
     # THE CONTAINED TREE, and it has to be set before `inputs` is read: a Group node has NO sockets
     # at all until it points at something, so an inputs dict would refuse every key as unknown.
     want_group = take(params, "nodeGroup", default=None, kind=str)
+    if want_group is not None and params.get("library") is not None and appended is not None:
+        # the library's copy of the group, of this tree's kind (op_add_group_node checked the shape before the node)
+        lib_group, asset = _library_group(want_group, params.get("library"), _NODE_GONE, kind=tree.bl_idname)
+        appended.append(asset)
+        want_group = lib_group.name
     if want_group is not None:
         if ntype not in _GROUP_NODE_TYPES:
             raise MifOpError(
@@ -2724,8 +2769,19 @@ def op_list_group_nodes(params):
     `values` read is node-heavy, so one number cannot bound both: capping nodes alone still
     returns every link, and a caller who wanted the shape gets the part they did not ask for.
     """
-    reject_unknown(params, _LIST_KEYS | {"limit", "nameExcludes", "maxLinks"}, "list_group_nodes")
+    reject_unknown(params, _LIST_KEYS | {"limit", "nameExcludes", "maxLinks", "spec"}, "list_group_nodes")
     tree = _tree(take(params, "group", "tree", required=True, kind=str))
+    # THE GRAPH AS DATA (2026-11-29): spec:true answers the whole tree in the shape build_node_graph takes back -
+    # interface, every node's settings, socket values by index, item collections, zone pairing, nested groups - so a
+    # graph is copied to another tree or file in two calls. The node and link rows are not bounded by limit then.
+    if take_bool(params, "spec", default=False):
+        if params.get("limit") is not None or params.get("maxLinks") is not None or params.get("nameExcludes"):
+            raise MifOpError("spec returns the whole graph - a bounded spec would build a different tree. Drop limit, "
+                             "maxLinks and nameExcludes. NOTHING was read.")
+        from .ops_nodes2 import graph_spec        # noqa: PLC0415 - op modules do not import each other at load
+        sp = graph_spec(tree)
+        return {"group": tree.name, "treeType": tree.bl_idname, "spec": sp, "nodeCount": len(tree.nodes),
+                "linkCount": len(tree.links), "nestedGroups": sorted((sp.get("groups") or {}).keys())}
     values = take_bool(params, "values", default=False)
     nodes = [node_readback(n, values=values) for n in tree.nodes]
     links = [{"from": "%s.%s" % (l.from_node.name, l.from_socket.name),
@@ -2930,9 +2986,10 @@ def _library_blends(library, tail):
     return label, files
 
 
-def _library_group(name, library, tail):
-    """Find the asset-marked GeometryNodeTree `name` in a library, append it (or reuse the copy an earlier call
-    appended from the same file) -> (tree, report). A name the library does not hold is refused with what it does."""
+def _library_group(name, library, tail, kind="GeometryNodeTree"):
+    """Find the asset-marked node group `name` of tree type `kind` (a GeometryNodeTree for a Nodes modifier; the
+    tree's own kind for add_group_node library) in a library, append it (or reuse the copy an earlier call appended
+    from the same file) -> (tree, report). A name the library does not hold is refused with what it does."""
     label, files = _library_blends(library, tail)
     held, hits = set(), []
     for path in files:
@@ -2953,7 +3010,7 @@ def _library_group(name, library, tail):
     for path in hits:
         source = "%s|%s" % (os.path.normcase(os.path.abspath(path)), name)
         for g in bpy.data.node_groups:
-            if g.get(_ASSET_SOURCE_KEY) == source and g.bl_idname == "GeometryNodeTree":
+            if g.get(_ASSET_SOURCE_KEY) == source and g.bl_idname == kind:
                 return g, {"library": label, "file": path, "name": name, "appended": False, "reused": g.name,
                            "alsoAppended": []}
         before = set(bpy.data.node_groups)
@@ -2961,16 +3018,18 @@ def _library_group(name, library, tail):
             dst.node_groups = [name]
         tree = dst.node_groups[0] if dst.node_groups else None
         added = [g for g in bpy.data.node_groups if g not in before]
-        if tree is None or tree.bl_idname != "GeometryNodeTree":
+        if tree is None or tree.bl_idname != kind:
             wrong.append("%s (a %s)" % (os.path.basename(path), getattr(tree, "bl_idname", "nothing")))
             for g in added:
                 bpy.data.node_groups.remove(g)
             continue
         tree[_ASSET_SOURCE_KEY] = source
         return tree, {"library": label, "file": path, "name": name, "appended": True, "reused": None,
-                      "alsoAppended": sorted(g.name for g in added if g != tree)}
-    raise MifOpError("library %s holds %r only as another kind of node tree - %s - and only a geometry node group "
-                     "drives a Nodes modifier. NOTHING was appended. %s" % (label, name, "; ".join(wrong), tail))
+                      "appendedAs": tree.name, "alsoAppended": sorted(g.name for g in added if g != tree)}
+    raise MifOpError("library %s holds %r only as another kind of node tree - %s - and this needs a %s%s. NOTHING was "
+                     "appended. %s" % (label, name, "; ".join(wrong), kind,
+                                       " (only a geometry node group drives a Nodes modifier)"
+                                       if kind == "GeometryNodeTree" else "", tail))
 
 
 def _menu_items(holder, key):
@@ -3246,7 +3305,7 @@ def op_assign_node_group(params):
                            "no error. Link something to the Group Output.")}
 
 
-_COMPOSITING_KEYS = {"enabled", "useCompositing", "useSequencer", "withDefaultNodes"}
+_COMPOSITING_KEYS = {"enabled", "useCompositing", "useSequencer", "withDefaultNodes", "device", "precision"}
 _COMPINFO_KEYS = {"viewLayer", "limit", "nameExcludes"}
 
 # THE RESERVED TREE NAME. The scene's compositor is scene.node_tree, which is NOT in
@@ -3450,6 +3509,9 @@ def op_set_compositing(params):
                                 overrides it if a strip exists.
       withDefaultNodes (bool)   wire Render Layers -> Composite if the tree is empty. Default true
                                 when enabling, because an empty compositor writes nothing at all.
+      device (str)              CPU | GPU - render.compositor_device, where the compositor runs (4.2 and later)
+      precision (str)           AUTO | FULL - render.compositor_precision: AUTO lets the GPU compositor use half floats
+                                for previews, FULL keeps 32-bit everywhere (4.2 and later)
     """
     reject_unknown(params, _COMPOSITING_KEYS, "set_compositing")
     sc = bpy.context.scene
@@ -3465,6 +3527,24 @@ def op_set_compositing(params):
         with_default_nodes = take_bool(params, "withDefaultNodes", default=True)
     except MifOpError as exc:
         raise MifOpError("%s NOTHING was changed." % str(exc).rstrip("."))
+    # THE COMPOSITOR'S DEVICE AND PRECISION (2026-11-29): render.compositor_device (CPU | GPU) and
+    # render.compositor_precision (AUTO | FULL), read off bl_rna on 3.6.23, 4.2.17, 4.4.0, 5.0.1 and 5.2.1 - present from
+    # 4.2, absent on 3.6 (whose tree had execution_mode TILED / FULL_FRAME instead). Checked against this build's enum
+    # before the first write; a build without them refuses naming 4.2.
+    render_plan = []
+    for key, rattr in (("device", "compositor_device"), ("precision", "compositor_precision")):
+        raw = take(params, key, default=None, kind=str)
+        if raw is None:
+            continue
+        prop = sc.render.bl_rna.properties.get(rattr)
+        if prop is None:
+            raise MifOpError("%s is render.%s, which Blender %s does not have - it arrived in 4.2. NOTHING was changed."
+                             % (key, rattr, bpy.app.version_string))
+        items = [e.identifier for e in prop.enum_items]
+        val = raw.upper()
+        if val not in items:
+            raise MifOpError("%s is one of %s, got %r. NOTHING was changed." % (key, ", ".join(items), raw))
+        render_plan.append((key, rattr, val))
     before = {"useNodes": bool(sc.use_nodes),
               "useCompositing": bool(sc.render.use_compositing),
               "useSequencer": bool(sc.render.use_sequencer)}
@@ -3496,6 +3576,8 @@ def op_set_compositing(params):
     sc.render.use_compositing = use_comp if use_comp is not None else enabled
     if use_seq is not None:
         sc.render.use_sequencer = use_seq
+    for _key, rattr, val in render_plan:
+        setattr(sc.render, rattr, val)
 
     added = []
     tree = getattr(sc, attr, None)
@@ -3552,7 +3634,13 @@ def op_set_compositing(params):
     if after["useNodes"] != enabled and not use_nodes_fixed:
         raise MifOpError("set scene.use_nodes to %s but it reads back as %s. render.use_compositing WAS written (%s)."
                          % (enabled, after["useNodes"], after["useCompositing"]))
+    for key, rattr, val in render_plan:
+        if getattr(sc.render, rattr) != val:
+            raise MifOpError("set render.%s to %s but it reads back %s. The other switches WERE written."
+                             % (rattr, val, getattr(sc.render, rattr)))
     return {
+        "compositorDevice": getattr(sc.render, "compositor_device", None),
+        "compositorPrecision": getattr(sc.render, "compositor_precision", None),
         "useNodesFixed": use_nodes_fixed or None,
         "useNodesNote": ("scene.use_nodes stays on in Blender 5.0 and later; the compositor is off because "
                          "render.use_compositing is off, which is the switch the render reads.") if use_nodes_fixed else None,
@@ -4501,7 +4589,11 @@ def _mark_tool(tree, modes, types):
 
 
 # --------------------------------------------------------------------------------------------- inspect_node_output
-_INSPECT_KEYS = {"object", "modifier", "node", "socket", "attributes"}
+_INSPECT_KEYS = {"object", "modifier", "node", "socket", "attributes",
+                 # A FIELD OUTPUT (2026-11-29): its values on the geometry reaching the Group Output, on a domain
+                 "domain", "sample",
+                 # THE SCENE COMPOSITOR (2026-11-29): one node's image rendered and read, the tree put back
+                 "tree", "pixels", "percent"}
 # Each zone's two ends, by node idname - the 3.6 simulation zone to the 4.2+ repeat and for-each zones.
 _ZONE_PAIRS = (("GeometryNodeSimulationInput", "GeometryNodeSimulationOutput"),
                ("GeometryNodeRepeatInput", "GeometryNodeRepeatOutput"),
@@ -4582,12 +4674,76 @@ def op_inspect_node_output(params):
       node (str)        the node in that modifier's tree (top level - a node inside a nested group is not reachable)
       socket            its geometry output, by name, identifier or index (default its first geometry output)
       attributes (list) attribute names to read min / max / mean of on the mesh (as mesh_stats attributeStats)
+      domain (str)      for a FIELD output (a float, integer, vector, color or boolean socket): the domain it is
+                        evaluated on - POINT (default), EDGE, FACE, CORNER... - over the geometry that reaches the Group
+                        Output, through a Store Named Attribute put in for the read; sample (int, default 10, at most
+                        1000) values are listed beside min / max / mean
+      tree (str)        'scene:compositor' instead of object: the node's image output routed to the compositor's
+                        output (Composite before 5.0, the Group Output's Image from 5.0), the scene rendered once with
+                        its own engine settings at percent (default 25) of its resolution, the result read as linear
+                        float RGBA (min / max / mean per channel, and pixels [[u, v], ...] up to 16, 0-1 from the
+                        bottom left), then the links and the render settings touched put back and both checked. The
+                        Viewer node's image is no substitute: a background render leaves it a 256 x 256 placeholder
+                        (3.6.23, 4.2.17, 5.2.1) or absent (5.0.1).
     A node inside a simulation, repeat or for-each zone is refused: a link out of a zone to the Group Output is
     invalid. The answer: components (counts per component and their attributes, as mesh_stats components), the world
     box, and restored (true only when the link list matched afterwards).
     """
     reject_unknown(params, _INSPECT_KEYS, "inspect_node_output")
     tail = "NOTHING was changed."
+    from . import ops_nodes2 as N2                  # noqa: PLC0415 - op modules do not import each other at load
+    tname = take(params, "tree", kind=str)
+    domain = str(take(params, "domain", default="POINT", kind=str)).upper()
+    sample = take_int(params, "sample", default=10)
+    percent = take_int(params, "percent", default=25)
+    pix = params.get("pixels")
+    if not 0 <= sample <= 1000:
+        raise MifOpError("sample is 0-1000 values, got %r. %s" % (sample, tail))
+    if tname is not None:
+        stray = [k for k in ("object", "modifier", "attributes", "domain", "sample") if params.get(k) is not None]
+        if stray:
+            raise MifOpError("tree reads the compositor; %s belong to a Geometry Nodes read (object). %s"
+                             % (", ".join(stray), tail))
+        if tname != SCENE_COMPOSITOR:
+            raise MifOpError("tree is '%s' - the scene compositor, which a render runs; a geometry node tree is read "
+                             "through its object. Got %r. %s" % (SCENE_COMPOSITOR, tname, tail))
+        if not 1 <= percent <= 100:
+            raise MifOpError("percent is 1-100 of the scene's resolution, got %r. %s" % (percent, tail))
+        pts = []
+        if pix is not None:
+            if not isinstance(pix, list) or not 1 <= len(pix) <= 16 or not all(
+                    isinstance(p, (list, tuple)) and len(p) == 2 for p in pix):
+                raise MifOpError("pixels is 1-16 [u, v] pairs, 0-1 from the bottom left. %s" % tail)
+            pts = [finite_floats(list(p), "pixels") for p in pix]
+            if any(not (0.0 <= u <= 1.0 and 0.0 <= v <= 1.0) for u, v in pts):
+                raise MifOpError("pixels are [u, v] from 0 to 1, got %r. %s" % (pix, tail))
+        nname = take(params, "node", required=True, kind=str)
+        ctree, target = N2.compositor_target(tail)
+        node = ctree.nodes.get(nname)
+        if node is None:
+            raise MifOpError("the compositor has no node %r. It has: %s. %s"
+                             % (nname, ", ".join(sorted(n.name for n in ctree.nodes))[:600], tail))
+        if node == target.node:
+            raise MifOpError("'%s' is the compositor's output itself - name the node whose image you want. %s"
+                             % (node.name, tail))
+        want = params.get("socket")
+        outs = [s for s in node.outputs if getattr(s, "enabled", True) and s.type in ("RGBA", "VALUE", "VECTOR")]
+        sock = (outs[0] if outs else None) if want is None else _find_socket(node, str(want), node.outputs)
+        if sock is None or sock.type not in ("RGBA", "VALUE", "VECTOR"):
+            raise MifOpError("node '%s' has no image, value or vector output%s. Its outputs: %s. %s"
+                             % (node.name, " %r" % want if want is not None else "",
+                                ", ".join("%s (%s)" % (s.name, s.type) for s in node.outputs) or "none", tail))
+        before = _link_sig(ctree)
+        got = N2.probe_compositor(ctree, target, sock, pts, percent)
+        after = _link_sig(ctree)
+        out = {"tree": SCENE_COMPOSITOR, "treeName": ctree.name, "node": node.name, "socket": sock.name,
+               "socketIdentifier": sock.identifier, "percent": percent, "engine": bpy.context.scene.render.engine}
+        out.update(got)
+        out["restored"] = after == before
+        out["links"] = len(after)
+        return out
+    if pix is not None or params.get("percent") is not None:
+        raise MifOpError("pixels and percent read the compositor - pass tree 'scene:compositor'. %s" % tail)
     obj = get_object(take(params, "object", required=True, kind=str))
     mname = take(params, "modifier", kind=str)
     mods = [m for m in obj.modifiers if m.type == "NODES"]
@@ -4607,11 +4763,23 @@ def op_inspect_node_output(params):
     geo_outs = [s for s in node.outputs if s.type == "GEOMETRY" and getattr(s, "enabled", True)]
     want = params.get("socket")
     if want is None:
-        sock = geo_outs[0] if geo_outs else None
+        # a node with no geometry output is read as a field only when domain asks for it: otherwise it stays the
+        # refusal it always was (a field read is never a silent stand-in for "this node makes no geometry")
+        sock = geo_outs[0] if geo_outs else (next((s for s in node.outputs if getattr(s, "enabled", True)
+                                                   and s.type in N2._FIELD_TYPES), None)
+                                             if params.get("domain") is not None else None)
     else:
         sock = _find_socket(node, str(want), node.outputs)
-    if sock is None or sock.type != "GEOMETRY":
-        raise MifOpError("node '%s' has no geometry output%s. Its outputs: %s. %s"
+    is_field = sock is not None and sock.type in N2._FIELD_TYPES
+    if params.get("domain") is not None and not is_field:
+        raise MifOpError("domain evaluates a FIELD output; '%s' is a geometry output. %s"
+                         % (getattr(sock, "name", want), tail))
+    if is_field and params.get("attributes") is not None:
+        raise MifOpError("attributes reads a geometry output's attributes; a field output reports its own values. %s"
+                         % tail)
+    if sock is None or (sock.type != "GEOMETRY" and not is_field):
+        raise MifOpError("node '%s' has no geometry output%s. Its outputs: %s. A field output is read by naming it as "
+                         "socket, or with domain. %s"
                          % (node.name, " %r" % want if want is not None else "",
                             ", ".join("%s (%s)" % (s.name, s.type) for s in node.outputs) or "none", tail))
     zone = _zone_of(tree, node)
@@ -4622,6 +4790,15 @@ def op_inspect_node_output(params):
     target = next((s for s in gout.inputs if s.type == "GEOMETRY"), None) if gout is not None else None
     if target is None:
         raise MifOpError("tree '%s' has no Group Output with a geometry input. %s" % (tree.name, tail))
+    if is_field:
+        before = _link_sig(tree)
+        out = {"object": obj.name, "modifier": mod.name, "tree": tree.name, "node": node.name, "socket": sock.name,
+               "socketIdentifier": sock.identifier}
+        out.update(N2.probe_field(obj, tree, node, sock, target, domain, sample, tail))
+        after = _link_sig(tree)
+        out["restored"] = after == before
+        out["links"] = len(after)
+        return out
     names = params.get("attributes")
     if names is not None and (not isinstance(names, list) or not all(isinstance(n, str) and n for n in names)):
         raise MifOpError("attributes is a list of attribute names. %s" % tail)

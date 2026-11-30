@@ -25,7 +25,10 @@ So every op here measures through evaluated_get(depsgraph). add_constraint sampl
 world matrix before and after and reports how far the object actually MOVED - which is the only
 evidence that the constraint does anything at all.
 """
+import math
+
 import bpy
+from mathutils import Matrix
 
 from .ops_common import (MifOpError, finite_float, finite_floats, finite_int, get_object,
                          limit_rows, refuse_override_data, reject_unknown, require_editable, rna_properties, rnd, take,
@@ -187,7 +190,10 @@ def op_set_constraint(params):
       object (str, required)   `name` is an alias for it, as everywhere in this addon
       bone (str)               the pose bone whose stack holds the constraint
       constraint (str)         which constraint, by name. Required - an object may hold several.
-      settings (dict)          property name -> value, validated against this constraint's own type
+      settings (dict)          property name -> value, validated against this constraint's own type. A matrix
+                               (inverse_matrix) is a list of rows: the identity clears a Child Of's or Object Solver's
+                               inverse, set_inverse_pending true sets it at the next evaluation (Set Inverse);
+                               rest_length 0 (Stretch To) and distance 0 (Limit Distance) are their Reset
     """
     reject_unknown(params, _SETCON_KEYS, "set_constraint")
     obj = get_object(take(params, "object", "name", required=True))
@@ -257,7 +263,18 @@ def op_set_constraint(params):
             # nan while the response agrees the call worked. int() has no 32-bit bound either, and
             # an out-of-range one raises a raw ValueError from inside the assignment instead of
             # this addon refusing with a sentence.
-            if getattr(prop, "array_length", 0) > 1:
+            dims = tuple(getattr(prop, "array_dimensions", ()) or ())
+            if len(dims) > 1 and dims[1] > 0:
+                # A MATRIX SETTING (Child Of's and Object Solver's inverse_matrix) takes rows: a flat list raised a raw
+                # "expected a sequence of float, not float" TypeError out of the assignment (measured 2026-11-29 on 3.6.23
+                # and 5.2.1). The identity is Clear Inverse; set_inverse_pending true is Set Inverse.
+                n_rows, n_cols = dims[0], dims[1]
+                if (not isinstance(value, (list, tuple)) or len(value) != n_rows
+                        or any(not isinstance(row, (list, tuple)) or len(row) != n_cols for row in value)):
+                    raise MifOpError("'%s' on a %s constraint is a %d x %d matrix - pass %d rows of %d numbers. NOTHING "
+                                     "was changed." % (key, con.type, n_rows, n_cols, n_rows, n_cols))
+                staged.append((key, Matrix([finite_floats(row, key) for row in value])))
+            elif getattr(prop, "array_length", 0) > 1:
                 staged.append((key, finite_floats(value, key)))
             elif prop.type == "INT":
                 staged.append((key, finite_int(value, key)))
@@ -285,6 +302,8 @@ def op_set_constraint(params):
         got = getattr(con, key)
         if hasattr(got, "name"):
             got = got.name
+        elif isinstance(got, Matrix):
+            got = [[round(float(v), 6) for v in row] for row in got]
         elif hasattr(got, "__len__") and not isinstance(got, str):
             got = [round(float(v), 6) for v in got]
         elif isinstance(got, float):
@@ -518,11 +537,16 @@ def op_remove_constraint(params):
       object (str, required)
       constraintName (str, required)
       bone (str)
+      keepResult (bool)        apply it instead (Blender's Apply): what it does is written into the object's (bone's)
+                               own transform, then it is removed, so nothing moves. Default false.
 
     Removing a constraint MOVES the object back to its own transform, and that movement is the
     proof the constraint was doing something. It is measured for the same reason adding one is.
+    With keepResult the world matrix stays (movedDistance ~0) and the proof is the transform's own change:
+    basisChange, the distance its location moved, and wasDoingSomething reads that. A muted constraint does nothing
+    to keep and is refused.
     """
-    reject_unknown(params, {"object", "name", "constraintName", "bone"}, "remove_constraint")
+    reject_unknown(params, {"object", "name", "constraintName", "bone", "keepResult"}, "remove_constraint")
     obj = get_object(take(params, "object", "name", required=True))
     holder, label = _holder(obj, take(params, "bone", default=None, kind=str), "removed")
     want = take(params, "constraintName", default=None, kind=str)
@@ -535,15 +559,39 @@ def op_remove_constraint(params):
         raise MifOpError("no constraint named '%s' on %s. Present: %s. NOTHING was removed."
                          % (want, label, ", ".join(known) if known else "<none>"))
 
+    keep = take_bool(params, "keepResult", default=False)
+    if keep and (con.mute or not getattr(con, "enabled", True)):
+        raise MifOpError("'%s' is muted, so it does nothing and there is no result to keep - remove it without "
+                         "keepResult. NOTHING was removed." % con.name)
     row = _constraint_row(con, obj)
-    before = _evaluated_matrix(obj)
     refuse_override_data(con, obj, "constraint")
     require_editable(obj, "remove a constraint from")
-    count_before = len(holder.constraints)
-    holder.constraints.remove(con)
     bpy.context.view_layer.update()
-    after = _evaluated_matrix(obj)
+    # a bone's own world matrix with keepResult (the object's never moves for a bone constraint); the object's otherwise,
+    # as this op always measured
+    before = obj.matrix_world @ holder.matrix if keep and holder is not obj else _evaluated_matrix(obj)
+    basis_before = holder.matrix_basis.copy()
+    count_before = len(holder.constraints)
+    if keep:
+        # BLENDER'S OWN APPLY (constraint.apply, 2.92+): the stack evaluated down to this constraint is written into
+        # the transform and the constraint removed, the ones after it kept. Measured 2026-11-29 on 3.6.23 and 5.0.1 in a
+        # background Blender: FINISHED with object=, active_object= (and pose_bone= for a bone) overridden.
+        override = {"object": obj, "active_object": obj}
+        if holder is not obj:
+            override["pose_bone"] = holder
+        with bpy.context.temp_override(**override):
+            res = bpy.ops.constraint.apply(constraint=con.name, owner="OBJECT" if holder is obj else "BONE")
+        if "FINISHED" not in res:
+            raise MifOpError("Blender's constraint apply answered %s for '%s'. NOTHING was removed."
+                             % (sorted(res), con.name))
+    else:
+        holder.constraints.remove(con)
+    bpy.context.view_layer.update()
+    after = obj.matrix_world @ holder.matrix if keep and holder is not obj else _evaluated_matrix(obj)
     moved = (after.to_translation() - before.to_translation()).length
+    basis_moved = (holder.matrix_basis.to_translation() - basis_before.to_translation()).length
+    basis_turned = math.degrees(holder.matrix_basis.to_quaternion().rotation_difference(
+        basis_before.to_quaternion()).angle)
 
     return {
         "object": obj.name,
@@ -554,7 +602,9 @@ def op_remove_constraint(params):
         # COUNTED, not assumed. constraints.remove() returns None either way.
         "countsAgree": len(holder.constraints) == count_before - 1,
         "movedDistance": round(float(moved), 6),
-        "wasDoingSomething": moved > 1e-6,
+        "keptResult": keep,
+        "basisChange": {"distance": round(float(basis_moved), 6), "degrees": round(float(basis_turned), 4)},
+        "wasDoingSomething": (basis_moved > 1e-6 or basis_turned > 1e-4) if keep else moved > 1e-6,
     }
 
 

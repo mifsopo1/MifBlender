@@ -2068,7 +2068,12 @@ def op_subdivide_mesh(params):
 # --------------------------------------------------------------------------------------------- sculpt_stroke
 _SCULPT_KEYS = ("object", "name", "brush", "path", "radius", "strength", "falloff", "invert", "symmetry", "mask",
                 "shapeKey", "spacing", "stabilize", "boundaryDeform", "dyntopo", "multiresLevel", "clothDeform",
-                "deformTarget", "clothArea")
+                "deformTarget", "clothArea", "pathCurve", "texture")
+# pathCurve and texture (2026-11-29): a stroke along a CURVE object, and a brush texture on the dab brushes
+SCULPT_PATH_CURVE_KEYS = ("object", "spline", "resolution")
+SCULPT_TEXTURE_KEYS = ("image", "mapping", "scale", "angle")
+_TEXTURE_BRUSHES = ("DRAW", "INFLATE", "FLATTEN", "CLAY", "CREASE", "CLAY_STRIPS", "SCRAPE", "FILL", "PINCH", "BLOB",
+                    "DRAW_SHARP", "SMOOTH")
 _SCULPT_BRUSHES = ("DRAW", "CLAY", "INFLATE", "SMOOTH", "FLATTEN", "CREASE", "GRAB", "SNAKE_HOOK", "BOUNDARY", "CLOTH",
                    # 1.3 gap audit (2026-10-19): the most-used form and character brushes
                    "CLAY_STRIPS", "SCRAPE", "FILL", "PINCH", "LAYER", "BLOB", "DRAW_SHARP", "NUDGE", "ELASTIC", "POSE")
@@ -2463,6 +2468,48 @@ def _sculpt_apply(bm, cfg):
     def in_reach(c, radius):
         return [i for _p, i, _d in kd.find_range(c, radius + co.drift + 1e-9) if (co[i] - c).length <= radius]
 
+    tex = cfg.get("texture")
+    vert_uv = None
+    if tex is not None and tex["mapping"] == "UV":
+        uvl = bm.loops.layers.uv.active
+        vert_uv = [tuple(v.link_loops[0][uvl].uv) if v.link_loops else (0.0, 0.0) for v in verts]
+    dabs_all = [c for dabs in cfg["dabSets"] for c in dabs]
+    stroke_dir = (dabs_all[-1] - dabs_all[0]) if len(dabs_all) > 1 else Vector((1.0, 0.0, 0.0))
+    tex_stats = {"dabs": 0, "sum": 0.0, "n": 0}
+
+    def textured(c, out):
+        """Each weight times the texture's luminance under the vertex: the dab's square spanning its diameter in the
+        area plane (U along the stroke, turned by angle), or the vertex's UV tiled by scale."""
+        if tex["mapping"] == "UV":
+            for i in out:
+                u, v = vert_uv[i]
+                val = _tex_sample(tex, u * tex["scale"], v * tex["scale"], True)
+                out[i] *= val
+                tex_stats["sum"] += val
+                tex_stats["n"] += 1
+            tex_stats["dabs"] += 1
+            return out
+        vn = normals()
+        n = sum((vn[i] for i in out), Vector())
+        n = n.normalized() if n.length > 1e-12 else Vector((0.0, 0.0, 1.0))
+        u = stroke_dir - n * stroke_dir.dot(n)
+        if u.length < 1e-9:
+            u = Vector((1.0, 0.0, 0.0)) - n * n[0]
+            if u.length < 1e-9:
+                u = Vector((0.0, 1.0, 0.0)) - n * n[1]
+        u.normalize()
+        v_ax = n.cross(u)
+        ca, sa = math.cos(tex["angle"]), math.sin(tex["angle"])
+        u, v_ax = u * ca + v_ax * sa, v_ax * ca - u * sa
+        for i in out:
+            rel = co[i] - c
+            val = _tex_sample(tex, 0.5 + rel.dot(u) / (2.0 * r_loc), 0.5 + rel.dot(v_ax) / (2.0 * r_loc), False)
+            out[i] *= val
+            tex_stats["sum"] += val
+            tex_stats["n"] += 1
+        tex_stats["dabs"] += 1
+        return out
+
     def weights(c):
         out = {}
         for _p, i, _d in kd.find_range(c, r_loc + co.drift + 1e-9):
@@ -2471,6 +2518,8 @@ def _sculpt_apply(bm, cfg):
                 w = fall(d / r_loc) * mask_w(i)
                 if w > 0.0:
                     out[i] = w
+        if tex is not None and out:
+            out = {i: w for i, w in textured(c, out).items() if w > 0.0}
         return out
     n_dabs = 0
     vn0 = _LazyNormals(start, verts) if brush == "DRAW_SHARP" else None
@@ -2641,6 +2690,11 @@ def _sculpt_apply(bm, cfg):
                 free[i] = min(free[i], 1.0 - m / top)
         _cloth_relax(co, edges, rest, free, _CLOTH_PASSES * 2)
     moved = [i for i in range(len(co)) if (co[i] - start[i]).length > 1e-9]
+    if tex is not None:
+        cfg["textureOut"] = {"image": tex["image"], "size": [tex["w"], tex["h"]], "mapping": tex["mapping"],
+                             "dabsTextured": tex_stats["dabs"],
+                             "meanValueUnderBrush": round(tex_stats["sum"] / tex_stats["n"], 6) if tex_stats["n"]
+                             else None}
     return start, list(co), moved, n_dabs, verts, layer
 
 
@@ -2707,15 +2761,25 @@ def _sculpt_parse(params):
         raise MifOpError("clothArea is the simulation area as a multiple of the radius, 1-20, got %r. NOTHING was "
                          "changed." % cloth_area)
     raw = params.get("path")
-    if not isinstance(raw, (list, tuple)) or not raw:
-        raise MifOpError("path is a non-empty list of [x, y, z] world points - one point is a dab. NOTHING was changed.")
-    pts = []
-    for i, pt in enumerate(raw):
-        if not isinstance(pt, (list, tuple)) or len(pt) != 3:
-            raise MifOpError("path[%d] must be [x, y, z], got %r. NOTHING was changed." % (i, pt))
-        pts.append(Vector(finite_floats(list(pt), "path")))
+    path_curve = None
+    if params.get("pathCurve") is not None:
+        if raw is not None:
+            raise MifOpError("path and pathCurve are both the stroke's path - give one. NOTHING was changed.")
+        pts, path_curve = _sculpt_path_curve(params["pathCurve"])
+    else:
+        if not isinstance(raw, (list, tuple)) or not raw:
+            raise MifOpError("path is a non-empty list of [x, y, z] world points - one point is a dab (or pathCurve "
+                             "{object} strokes along a curve). NOTHING was changed.")
+        pts = []
+        for i, pt in enumerate(raw):
+            if not isinstance(pt, (list, tuple)) or len(pt) != 3:
+                raise MifOpError("path[%d] must be [x, y, z], got %r. NOTHING was changed." % (i, pt))
+            pts.append(Vector(finite_floats(list(pt), "path")))
+    texture = _sculpt_texture(params.get("texture"), brush, obj)
     grabs = brush in ("GRAB", "SNAKE_HOOK") + _PATH_BRUSHES or (brush == "BOUNDARY" and deform == "GRAB") or (
         brush == "CLOTH" and cloth_deform in ("GRAB", "DRAG"))
+    if brush == "POSE" and path_curve is not None:
+        raise MifOpError("POSE takes path [pivot, from, to] - three points, not a curve. NOTHING was changed.")
     if brush == "POSE" and len(pts) != 3:
         raise MifOpError("POSE turns the part past a pivot: path is [pivot, from, to] - three points. NOTHING was "
                          "changed.")
@@ -2783,8 +2847,101 @@ def _sculpt_parse(params):
                  "symmetry": list(sym), "stabilize": stabilize, "faceSets": face_sets,
                  "groupIndex": group.index if group is not None else None, "shapeKey": kb.name if kb else None,
                  "detail": detail, "maxGrowth": max_growth, "mres": mres, "level": level, "clothDeform": cloth_deform if brush == "CLOTH"
-                 else None, "deformTarget": target, "clothArea": cloth_area,
+                 else None, "deformTarget": target, "clothArea": cloth_area, "pathCurve": path_curve,
+                 "texture": texture,
                  "dabSets": _sculpt_dabs(local, list(sym), spacing, r_loc)}
+
+
+def _sculpt_path_curve(raw):
+    """pathCurve {object, spline, resolution} -> (world points along the spline as it evaluates, the reply's block)."""
+    if not isinstance(raw, dict) or "object" not in raw:
+        raise MifOpError("pathCurve is {object: a CURVE, spline: index (default 0), resolution: Bezier steps a segment "
+                         "(default the curve's)}, got %r. NOTHING was changed." % (raw,))
+    bad = sorted(set(raw) - set(SCULPT_PATH_CURVE_KEYS))
+    if bad:
+        raise MifOpError("pathCurve takes %s; %s is not one. NOTHING was changed."
+                         % (", ".join(SCULPT_PATH_CURVE_KEYS), ", ".join(bad)))
+    cv = get_object(take(raw, "object", required=True, kind=str))
+    if cv.type != "CURVE" or cv.data is None or not len(cv.data.splines):
+        raise MifOpError("pathCurve.object '%s' is a %s, not a CURVE with splines. NOTHING was changed."
+                         % (cv.name, cv.type))
+    k = take_int(raw, "spline", default=0)
+    if not 0 <= k < len(cv.data.splines):
+        raise MifOpError("pathCurve.spline is 0-%d on '%s', got %r. NOTHING was changed."
+                         % (len(cv.data.splines) - 1, cv.name, k))
+    sp = cv.data.splines[k]
+    if sp.type not in ("POLY", "BEZIER"):
+        raise MifOpError("spline %d of '%s' is NURBS, and Blender gives Python no NURBS evaluator to follow it. "
+                         "NOTHING was changed." % (k, cv.name))
+    res = take_int(raw, "resolution", default=int(cv.data.resolution_u))
+    if not 1 <= res <= 1024:
+        raise MifOpError("pathCurve.resolution is 1-1024, got %r. NOTHING was changed." % (res,))
+    from .ops_model3 import _sample_spline       # noqa: PLC0415
+    pts = _sample_spline(sp, cv.matrix_world, res)
+    if sp.use_cyclic_u and len(pts) > 1:
+        pts.append(pts[0].copy())
+    return pts, {"object": cv.name, "spline": k, "resolution": res, "points": len(pts), "cyclic": bool(sp.use_cyclic_u)}
+
+
+def _sculpt_texture(raw, brush, obj):
+    """texture {image, mapping AREA_PLANE | UV, scale, angle} -> the sampler's settings (luminance read once), or None."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict) or "image" not in raw:
+        raise MifOpError("texture is {image: an image's name, mapping: AREA_PLANE (default) | UV, scale (UV tiles, "
+                         "default 1), angle (degrees, AREA_PLANE)}, got %r. NOTHING was changed." % (raw,))
+    bad = sorted(set(raw) - set(SCULPT_TEXTURE_KEYS))
+    if bad:
+        raise MifOpError("texture takes %s; %s is not one. NOTHING was changed." % (", ".join(SCULPT_TEXTURE_KEYS),
+                                                                                    ", ".join(bad)))
+    if brush not in _TEXTURE_BRUSHES:
+        raise MifOpError("texture weights the dabs of %s; %s moves by its own rule. NOTHING was changed."
+                         % (", ".join(_TEXTURE_BRUSHES), brush))
+    name = take(raw, "image", required=True, kind=str)
+    img = bpy.data.images.get(name)
+    if img is None:
+        raise MifOpError("no image named '%s' (create_image makes one). NOTHING was changed." % name)
+    w, h = int(img.size[0]), int(img.size[1])
+    if not w or not h:
+        raise MifOpError("image '%s' has no pixels (0 x 0 - a missing file?). NOTHING was changed." % img.name)
+    mapping = str(take(raw, "mapping", default="AREA_PLANE", kind=str)).upper()
+    if mapping not in ("AREA_PLANE", "UV"):
+        raise MifOpError("texture.mapping is AREA_PLANE or UV, got %r. NOTHING was changed." % (raw.get("mapping"),))
+    scale = take_float(raw, "scale", default=1.0)
+    if not scale > 0:
+        raise MifOpError("texture.scale must be above 0, got %r. NOTHING was changed." % (scale,))
+    angle = take_float(raw, "angle", default=0.0)
+    if raw.get("scale") is not None and mapping != "UV":
+        raise MifOpError("texture.scale tiles the UV mapping; mapping is %s. NOTHING was changed." % mapping)
+    if raw.get("angle") is not None and mapping != "AREA_PLANE":
+        raise MifOpError("texture.angle turns the AREA_PLANE mapping; mapping is %s. NOTHING was changed." % mapping)
+    if mapping == "UV" and not len(obj.data.uv_layers):
+        raise MifOpError("'%s' has no UV map for texture mapping UV. NOTHING was changed." % obj.name)
+    import array                                   # noqa: PLC0415
+    px = array.array("f", [0.0]) * (w * h * 4)
+    img.pixels.foreach_get(px)
+    lum = [0.2126 * px[k] + 0.7152 * px[k + 1] + 0.0722 * px[k + 2] for k in range(0, len(px), 4)]
+    return {"image": img.name, "w": w, "h": h, "lum": lum, "mapping": mapping, "scale": scale,
+            "angle": math.radians(angle)}
+
+
+def _tex_sample(tex, s, t, wrap):
+    """Bilinear luminance at (s, t) in 0-1 texture space; outside 0-1 repeats (wrap) or reads 0."""
+    w, h, lum = tex["w"], tex["h"], tex["lum"]
+    if wrap:
+        s, t = s - math.floor(s), t - math.floor(t)
+    elif not (0.0 <= s <= 1.0 and 0.0 <= t <= 1.0):
+        return 0.0
+    x, y = s * w - 0.5, t * h - 0.5
+    x0, y0 = int(math.floor(x)), int(math.floor(y))
+    fx, fy = x - x0, y - y0
+
+    def at(i, j):
+        i = i % w if wrap else min(w - 1, max(0, i))
+        j = j % h if wrap else min(h - 1, max(0, j))
+        return lum[j * w + i]
+    return ((at(x0, y0) * (1 - fx) + at(x0 + 1, y0) * fx) * (1 - fy)
+            + (at(x0, y0 + 1) * (1 - fx) + at(x0 + 1, y0 + 1) * fx) * fy)
 
 
 def _sculpt_mask(obj, mask):
@@ -2926,6 +3083,13 @@ def op_sculpt_stroke(params):
     level (levels are added with Catmull-Clark subdivision up to it) and writes it back with Blender's own reshape: the
     base mesh does not move. Reply: dabs, verticesMoved, maxDisplacement, the world box before and after, and dyntopo /
     multires blocks with their counts.
+    PATH CURVE AND TEXTURE (2026-11-29): pathCurve {object, spline (default 0), resolution} strokes along a CURVE
+    object instead of path - its spline as it evaluates in world space (Blender's Curve stroke method); texture {image,
+    mapping AREA_PLANE (default) | UV, scale, angle} multiplies each dab's weight by the image's luminance (Rec. 709
+    weights of its stored values) under the vertex - AREA_PLANE spans the dab's diameter in its area plane with U along
+    the stroke turned by angle (degrees), UV reads the vertex's UV tiled scale times - on the dab brushes (DRAW, INFLATE,
+    FLATTEN, CLAY, CREASE, CLAY_STRIPS, SCRAPE, FILL, PINCH, BLOB, DRAW_SHARP, SMOOTH). The reply's texture block gives
+    the dabs textured and meanValueUnderBrush.
     """
     reject_unknown(params, _SCULPT_KEYS, "sculpt_stroke")
     obj, cfg = _sculpt_parse(params)
@@ -3032,6 +3196,10 @@ def op_sculpt_stroke(params):
                             "Blender's cloth brush engine")
     if cfg["faceSets"] is not None:
         out["maskFaceSets"] = cfg["faceSets"]
+    if cfg.get("pathCurve") is not None:
+        out["pathCurve"] = cfg["pathCurve"]
+    if cfg.get("textureOut") is not None:
+        out["texture"] = cfg["textureOut"]
     if dyn is not None:
         out["dyntopo"] = dyn
         out["after"] = mesh_counts(obj)
@@ -4823,12 +4991,22 @@ def op_subdivide_multires(params):
 _REMESH_KEYS = ("object", "name", "mode", "targetFaces", "targetRatio", "targetEdgeLength", "symmetry", "preserveSharp",
                 "preserveBoundary", "preserveAttributes", "smoothNormals", "seed", "voxelSize", "adaptivity",
                 "fixPoles", "preserveVolume", "preserveVertexColors", "preserveFaceSets", "preserveMask", "capHoles",
-                "allowNewHoles")
-_QUADRIFLOW_ONLY = ("targetFaces", "targetRatio", "targetEdgeLength", "symmetry", "preserveSharp", "preserveBoundary",
-                    "smoothNormals", "seed", "capHoles", "allowNewHoles")
+                "allowNewHoles", "excludeGroup", "boundaryCleanup")
+_QUADRIFLOW_ONLY = ("targetRatio", "targetEdgeLength", "symmetry", "preserveSharp", "preserveBoundary",
+                    "smoothNormals", "seed", "capHoles", "allowNewHoles", "excludeGroup", "boundaryCleanup")
+_CLEANUP_KEYS = ("sliverWidth", "planar", "relax")
+_SLIVER_PASSES = 8
 _VOXEL_ONLY = ("voxelSize", "adaptivity", "fixPoles", "preserveVolume", "preserveVertexColors", "preserveFaceSets",
                "preserveMask")
 _VOXEL_MAX_CELLS = 200_000_000
+# VOXEL TO A FACE COUNT (2026-11-29): the voxel remesh takes a size, not a count, so targetFaces is turned into one - the
+# mesh's area / targetFaces, square-rooted (a voxel remesh is about one quad per voxel face it crosses) - run, counted,
+# and run again from the original with the size scaled by sqrt(faces / target) while the count is more than
+# _VOXEL_TARGET_TOL off, up to _VOXEL_TARGET_TRIES runs (then the closest is run once more and kept). Both are design
+# choices. MEASURED 2026-11-29 on 5.0.1: a 2-unit cube gives 486 faces at size 0.22 and 726 at 0.2 - a target of 600
+# sits between two steps of the grid and no size reaches it.
+_VOXEL_TARGET_TOL = 0.10
+_VOXEL_TARGET_TRIES = 4
 # The voxel remesh's three keep-flags became one (use_remesh_preserve_attributes) in Blender 4.1.
 _VOXEL_LEGACY = {"preserveVertexColors": "use_remesh_preserve_vertex_colors",
                  "preserveFaceSets": "use_remesh_preserve_sculpt_face_sets",
@@ -4948,6 +5126,138 @@ def _weld_symmetry_seam(obj, sym):
         bm.free()
 
 
+def _derived_faces(me, key, v, skip=()):
+    """targetRatio or targetEdgeLength as a face count over the faces not in `skip` (excludeGroup's)."""
+    polys = [p for p in me.polygons if p.index not in skip] if skip else list(me.polygons)
+    return round(len(polys) * v) if key == "targetRatio" else round(sum(p.area for p in polys) / (v * v))
+
+
+def cleanup_parse(raw):
+    """boundaryCleanup {sliverWidth, planar, relax} checked whole, or None."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict) or not raw or set(raw) - set(_CLEANUP_KEYS):
+        raise MifOpError("boundaryCleanup is {sliverWidth (m, object space), planar (true, or {point, normal}), relax "
+                         "(0-50)}, at least one, got %r. NOTHING was changed." % (raw,))
+    width = take_float(raw, "sliverWidth", default=0.0)
+    if not (math.isfinite(width) and width >= 0.0):
+        raise MifOpError("boundaryCleanup.sliverWidth is 0 or more (metres, object space), got %r. NOTHING was changed."
+                         % raw.get("sliverWidth"))
+    planar = raw.get("planar", False)
+    plane = None
+    if isinstance(planar, dict):
+        if set(planar) != {"point", "normal"}:
+            raise MifOpError("boundaryCleanup.planar is true (each loop onto its own best-fit plane) or {point, normal} "
+                             "(object space), got %r. NOTHING was changed." % (planar,))
+        pt = Vector(finite_floats(list(planar["point"]), "boundaryCleanup.planar.point"))
+        nm = Vector(finite_floats(list(planar["normal"]), "boundaryCleanup.planar.normal"))
+        if nm.length < 1e-9:
+            raise MifOpError("boundaryCleanup.planar.normal has no length. NOTHING was changed.")
+        plane = (pt, nm.normalized())
+    elif not isinstance(planar, bool):
+        raise MifOpError("boundaryCleanup.planar is true, false or {point, normal}, got %r. NOTHING was changed."
+                         % (planar,))
+    relax = take_int(raw, "relax", default=0)
+    if not 0 <= relax <= 50:
+        raise MifOpError("boundaryCleanup.relax is 0-50 passes, got %d. NOTHING was changed." % relax)
+    if relax and not planar:
+        raise MifOpError("boundaryCleanup.relax smooths each loop IN its plane - give planar too. NOTHING was changed.")
+    if not width and not planar:
+        raise MifOpError("boundaryCleanup has nothing to do: sliverWidth 0 and planar false. NOTHING was changed.")
+    return {"sliverWidth": width, "planar": bool(planar), "plane": plane, "relax": relax}
+
+
+def _excluded_faces(obj, group):
+    """Indices of the faces whose every vertex is in vertex group `group` at weight 0.5 or more."""
+    vg = obj.vertex_groups.get(group)
+    if vg is None:
+        raise MifOpError("'%s' has no vertex group %r for excludeGroup (it has %s). NOTHING was changed."
+                         % (obj.name, group, ", ".join(g.name for g in obj.vertex_groups) or "none"))
+    inside = set()
+    for v in obj.data.vertices:
+        for g in v.groups:
+            if g.group == vg.index and g.weight >= 0.5:
+                inside.add(v.index)
+    return {p.index for p in obj.data.polygons if all(i in inside for i in p.vertices)}
+
+
+def sliver_limit(me, width):
+    """Refuse a sliverWidth of half the mesh's median edge or more: past it every face on the rim reads as a sliver and
+    pass after pass eats the mesh in from its edge - that is a ring of ordinary faces, not a flap."""
+    lens = sorted((me.vertices[e.vertices[0]].co - me.vertices[e.vertices[1]].co).length for e in me.edges)
+    half = 0.5 * lens[len(lens) // 2] if lens else 0.0
+    if width > 0.0 and width >= half:
+        raise MifOpError("boundaryCleanup.sliverWidth %g is half or more of '%s''s median edge (%g): every face on the "
+                         "rim would read as a sliver. A sliver is far narrower than its neighbours - give under %g."
+                         % (width, me.name, 2 * half, half))
+
+
+def boundary_cleanup(me, plan):
+    """Drop the faces on an open edge narrower than sliverWidth (area / longest edge), pass after pass, then put each
+    boundary loop on a plane - its own best fit, or the one given - and relax it there. Returns the reply's block."""
+    import numpy as np                                        # noqa: PLC0415
+    from .ops_mesh import _boundary_loops                     # noqa: PLC0415 - one loop walker for the add-on
+    sliver_limit(me, plan["sliverWidth"])
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(me)
+        dropped, passes = 0, 0
+        width = plan["sliverWidth"]
+        while width > 0.0 and passes < _SLIVER_PASSES:
+            thin = [f for f in bm.faces if any(len(e.link_faces) == 1 for e in f.edges)
+                    and f.calc_area() / max(max(e.calc_length() for e in f.edges), 1e-12) < width]
+            if not thin:
+                break
+            if len(thin) >= len(bm.faces):
+                raise MifOpError("boundaryCleanup.sliverWidth %g would drop every face left (%d). Narrow it." % (width,
+                                                                                                              len(thin)))
+            passes += 1
+            dropped += len(thin)
+            bmesh.ops.delete(bm, geom=thin, context="FACES")
+        loose = [v for v in bm.verts if not v.link_faces]
+        if loose:
+            bmesh.ops.delete(bm, geom=loose, context="VERTS")
+        rows = []
+        if plan["planar"]:
+            for _edges, verts in _boundary_loops(bm):
+                pts = np.array([v.co[:] for v in verts], dtype=np.float64)
+                if plan["plane"] is not None:
+                    c, n = np.array(plan["plane"][0][:]), np.array(plan["plane"][1][:])
+                else:
+                    c = pts.mean(axis=0)
+                    n = np.linalg.svd(pts - c)[2][-1] if len(pts) >= 3 else np.array([0.0, 0.0, 1.0])
+                off_before = float(np.abs((pts - c) @ n).max()) if len(pts) else 0.0
+                nbr = {v: [e.other_vert(v) for e in v.link_edges if len(e.link_faces) == 1] for v in verts}
+                moved = 0.0
+                start = {v: v.co.copy() for v in verts}
+                nv = Vector(n.tolist())
+                cv = Vector(c.tolist())
+                for v in verts:
+                    v.co -= nv * (v.co - cv).dot(nv)
+                for _ in range(plan["relax"]):
+                    new = {}
+                    for v in verts:
+                        ring = nbr[v]
+                        if len(ring) == 2:
+                            mid = (ring[0].co + ring[1].co) * 0.5
+                            new[v] = v.co.lerp(mid, 0.5)
+                    for v, co in new.items():
+                        v.co = co - nv * (co - cv).dot(nv)
+                for v in verts:
+                    moved = max(moved, (v.co - start[v]).length)
+                after = max(abs((v.co - cv).dot(nv)) for v in verts) if verts else 0.0
+                rows.append({"vertices": len(verts), "normal": rnd(list(nv)), "maxOffPlaneBefore": round(off_before, 6),
+                             "maxOffPlaneAfter": round(after, 9), "maxMove": round(moved, 6)})
+        bm.normal_update()
+        bm.to_mesh(me)
+        me.update()
+        return {"sliversDropped": dropped, "sliverPasses": passes, "looseVerticesRemoved": len(loose),
+                "loops": rows or None, "relax": plan["relax"],
+                "plane": "given" if plan["plane"] is not None else ("best fit per loop" if plan["planar"] else None)}
+    finally:
+        bm.free()
+
+
 def _remesh_parse(params, obj):
     mode = str(take(params, "mode", default="", kind=str)).upper()
     if mode not in ("QUADRIFLOW", "VOXEL"):
@@ -4982,14 +5292,38 @@ def _remesh_parse(params, obj):
                 raise MifOpError("targetRatio is above 0 and at most 10, got %r. NOTHING was changed." % v)
             if key == "targetEdgeLength" and not v > 0.0:
                 raise MifOpError("targetEdgeLength is above 0, got %r. NOTHING was changed." % v)
-            me = obj.data
-            n = round(len(me.polygons) * v) if key == "targetRatio" else round(
-                sum(p.area for p in me.polygons) / (v * v))
+            n = _derived_faces(obj.data, key, v)
             if not 4 <= n <= 500_000:
                 raise MifOpError("%s %g comes to %d faces on '%s' - outside 4-500000. NOTHING was changed."
                                  % (key, v, n, obj.name))
             cfg["qf"] = {"mode": "FACES", "target_faces": n}
             cfg["derived"] = {key: v, "targetFaces": n}
+            cfg["derivedKey"] = (key, v)
+        # A REGION WITH NO BUDGET (2026-11-26): excludeGroup's faces are deleted before QuadriFlow runs and the rim it leaves
+        # is held (preserveBoundary), so the target is spent on the rest - 2,687 of 9,621 faces had gone on a flat cap
+        # that was deleted after. boundaryCleanup works on the open edges QuadriFlow hands back.
+        group = take(params, "excludeGroup", default=None, kind=str)
+        cfg["exclude"] = None
+        if group is not None:
+            if params.get("preserveBoundary") is False:
+                raise MifOpError("excludeGroup cuts its faces out and holds the rim that leaves (preserveBoundary); "
+                                 "preserveBoundary false contradicts it. NOTHING was changed.")
+            skip = _excluded_faces(obj, group)
+            if not skip:
+                raise MifOpError("vertex group %r holds no whole face of '%s' (a face is excluded when all its "
+                                 "vertices weigh 0.5 or more). NOTHING was changed." % (group, obj.name))
+            if len(skip) >= len(obj.data.polygons):
+                raise MifOpError("vertex group %r holds every face of '%s' - nothing would be left to remesh. NOTHING "
+                                 "was changed." % (group, obj.name))
+            cfg["exclude"] = (group, skip)
+            if cfg.get("derivedKey"):
+                n = _derived_faces(obj.data, cfg["derivedKey"][0], cfg["derivedKey"][1], skip)
+                if not 4 <= n <= 500_000:
+                    raise MifOpError("%s %g comes to %d faces on what excludeGroup leaves - outside 4-500000. NOTHING "
+                                     "was changed." % (cfg["derivedKey"][0], cfg["derivedKey"][1], n))
+                cfg["qf"]["target_faces"] = n
+                cfg["derived"]["targetFaces"] = n
+        cfg["cleanup"] = cleanup_parse(params.get("boundaryCleanup"))
         sym = params.get("symmetry")
         if sym is not None and (not isinstance(sym, (list, tuple)) or len(sym) != 3
                                 or not all(isinstance(x, bool) for x in sym)):
@@ -5000,7 +5334,8 @@ def _remesh_parse(params, obj):
         if seed < 0:
             raise MifOpError("seed is 0 or more, got %d. NOTHING was changed." % seed)
         cfg["qf"].update(use_preserve_sharp=take_bool(params, "preserveSharp", default=False),
-                         use_preserve_boundary=take_bool(params, "preserveBoundary", default=False),
+                         use_preserve_boundary=(take_bool(params, "preserveBoundary", default=False)
+                                                or cfg["exclude"] is not None),
                          smooth_normals=take_bool(params, "smoothNormals", default=False), seed=seed,
                          use_mesh_symmetry=sym is not None and any(sym))
         # preserve_attributes IS NOT ON EVERY BUILD: 3.6.23's quadriflow_remesh has preserve_paint_mask in its place
@@ -5017,6 +5352,18 @@ def _remesh_parse(params, obj):
         return cfg
     me = obj.data
     size = take_float(params, "voxelSize", default=None)
+    target = take_int(params, "targetFaces", default=None)
+    if target is not None:
+        if size is not None:
+            raise MifOpError("VOXEL takes voxelSize or targetFaces (the size is derived from it), not both. NOTHING was "
+                             "changed.")
+        if not 4 <= target <= 500_000:
+            raise MifOpError("targetFaces is 4-500000, got %d. NOTHING was changed." % target)
+        area = sum(p.area for p in me.polygons)
+        if not area > 0.0:
+            raise MifOpError("'%s' has no surface area to spread %d faces over. NOTHING was changed." % (obj.name, target))
+        size = math.sqrt(area / target)
+        cfg["voxelTarget"] = target
     size = me.remesh_voxel_size if size is None else size
     if not size > 0.0:
         raise MifOpError("voxelSize is a length above 0 (object space), got %r. NOTHING was changed." % size)
@@ -5074,10 +5421,24 @@ def op_remesh_mesh(params):
     symmetric; the open seam QuadriFlow leaves is welded), preserveSharp, preserveBoundary, preserveAttributes, smoothNormals, seed. VOXEL: voxelSize (object
     space; default the mesh's own), adaptivity 0-1, fixPoles, preserveVolume, preserveAttributes or
     preserveVertexColors / preserveFaceSets / preserveMask (one flag on 4.1+, so they must agree there); the values are
-    left on the mesh, as Blender's own panel leaves them. A mesh with non-manifold edges (open, or three faces on an
+    left on the mesh, as Blender's own panel leaves them. VOXEL targetFaces (2026-11-29) in place of voxelSize: the size
+    is derived (sqrt(area / targetFaces)), run, and re-run from the original with the size scaled by
+    sqrt(faces / targetFaces), or between the two sizes that bracket the target (the count steps with the voxel grid),
+    until within 10% or 4 runs (design choices) - the run closest to the target is the one kept, run again if it was not
+    the last; settings.attempts lists each run's size and faces, withinTolerance says whether 10% was reached. A mesh with non-manifold edges (open, or three faces on an
     edge) is refused with the count - close it first (fill_mesh_loop); so is one with shape keys or a Multires.
     QUADRIFLOW is refused on Blender 4.4: it aborted 4.4.0 (std::bad_alloc) on a plain sphere, every run.
     Reply: faces, vertices, quads, triangles and poles before and after.
+
+    A REGION WITH NO BUDGET AND A CLEAN RIM (QUADRIFLOW, 2026-11-26). excludeGroup names a vertex group: every face whose
+    vertices all weigh 0.5 or more in it is deleted before the solve and the rim held (preserveBoundary), so the target is
+    spent on the rest (excludedFaces, facesRemeshed; a derived target counts the rest only). boundaryCleanup
+    {sliverWidth, planar, relax} then works on the open edges: faces on one narrower than sliverWidth (area / longest
+    edge, object space) are dropped, up to 8 passes; planar puts each boundary loop on its own best-fit plane (true) or
+    on {point, normal}, and relax smooths it there that many passes. Its block reports what was dropped and each loop's
+    distance off its plane before and after. Neither a density weight nor guide loops reach Blender's QuadriFlow: the
+    operator takes no density field, and preserveSharp finds its own feature edges from the angles - a ring of edges
+    marked sharp on a sphere kept 5 vertices on it, against 2 unmarked (5.0.1).
     """
     reject_unknown(params, _REMESH_KEYS, "remesh_mesh")
     obj = get_object(take(params, "object", "name", required=True, kind=str), want_mesh=True)
@@ -5145,6 +5506,23 @@ def op_remesh_mesh(params):
                                  "first (clean_mesh mergeDistance) or decimate. The mesh was put back: NOTHING was changed."
                                  % (obj.name, blockers["zeroLengthEdges"], left["zeroLengthEdges"],
                                     left["edgesOnThreeOrMoreFaces"], left["flippedEdges"], left["wireEdges"]))
+    if cfg["mode"] == "QUADRIFLOW" and cfg["exclude"] is not None:
+        # THE EXCLUDED FACES GO BEFORE THE SOLVER SEES THEM, read again from the group after any zero-length collapse
+        # renumbered the faces; the backup puts them back on any refusal below
+        skip = _excluded_faces(obj, cfg["exclude"][0])
+        bm = bmesh.new()
+        try:
+            bm.from_mesh(me)
+            bm.faces.ensure_lookup_table()
+            bmesh.ops.delete(bm, geom=[bm.faces[i] for i in sorted(skip)], context="FACES")
+            bm.to_mesh(me)
+        finally:
+            bm.free()
+        me.update()
+        pre["excludeGroup"] = cfg["exclude"][0]
+        pre["excludedFaces"] = len(skip)
+        pre["facesRemeshed"] = len(me.polygons)
+        open_edges = _boundary_edge_count(me)              # the rim the exclusion opened is the input's, not a new hole
     if cfg["mode"] == "QUADRIFLOW":
         mirror_before = (me.use_mirror_x, me.use_mirror_y, me.use_mirror_z)
         if cfg["symmetry"] is not None:
@@ -5191,22 +5569,73 @@ def op_remesh_mesh(params):
             settings["seamWelded"] = _weld_symmetry_seam(obj, cfg["symmetry"])
     else:
         old = {k: getattr(me, k) for k in cfg["props"]}
-        for k, v in cfg["props"].items():
-            setattr(me, k, v)
+        target = cfg.get("voxelTarget")
+        original = me.copy() if target is not None else None
+        attempts, final = [], False
         try:
-            with bpy.context.temp_override(**ctx):
-                r = bpy.ops.object.voxel_remesh()
-        except RuntimeError as exc:
-            for k, v in old.items():
-                setattr(me, k, v)
-            raise MifOpError("voxel remesh: %s. NOTHING was changed." % str(exc).strip()) from None
-        if "FINISHED" not in r:
-            for k, v in old.items():
-                setattr(me, k, v)
-            raise MifOpError("voxel remesh answered %s. NOTHING was changed." % sorted(r))
+            while True:
+                for k, v in cfg["props"].items():
+                    setattr(me, k, v)
+                try:
+                    with bpy.context.temp_override(**ctx):
+                        r = bpy.ops.object.voxel_remesh()
+                except RuntimeError as exc:
+                    for k, v in old.items():
+                        setattr(me, k, v)
+                    raise MifOpError("voxel remesh: %s. %s" % (str(exc).strip(), "The mesh was put back: NOTHING was "
+                                                               "changed." if attempts else "NOTHING was changed.")) \
+                        from None
+                if "FINISHED" not in r:
+                    for k, v in old.items():
+                        setattr(me, k, v)
+                    raise MifOpError("voxel remesh answered %s. %s" % (sorted(r), "The mesh was put back: NOTHING was "
+                                                                       "changed." if attempts else "NOTHING was changed."))
+                if target is None:
+                    break
+                got = len(obj.data.polygons)
+                size_now = cfg["props"]["remesh_voxel_size"]
+                attempts.append({"voxelSize": round(size_now, 6), "faces": got, "_size": size_now})
+                best = min(attempts, key=lambda a: abs(a["faces"] - target))
+                if abs(got - target) <= _VOXEL_TARGET_TOL * target or not got or final:
+                    break
+                # the count steps with the voxel grid, so a target between two steps is bracketed and the size halved
+                # (geometrically) between them; with no new size, or out of runs, the closest run is run again and kept
+                small = [a["_size"] for a in attempts if a["faces"] > target]
+                big = [a["_size"] for a in attempts if a["faces"] < target]
+                nxt = math.sqrt(max(small) * min(big)) if small and big else size_now * math.sqrt(got / target)
+                if len(attempts) >= _VOXEL_TARGET_TRIES or any(abs(nxt - a["_size"]) <= 1e-6 * nxt for a in attempts):
+                    if best is attempts[-1]:
+                        break
+                    nxt, final = best["_size"], True
+                cfg["props"]["remesh_voxel_size"] = nxt
+                bm = bmesh.new()
+                try:
+                    bm.from_mesh(original)
+                    bm.to_mesh(obj.data)
+                finally:
+                    bm.free()
+                obj.data.update()
+        except MifOpError:
+            if attempts:
+                bm = bmesh.new()
+                try:
+                    bm.from_mesh(original)
+                    bm.to_mesh(obj.data)
+                finally:
+                    bm.free()
+                obj.data.update()
+            raise
+        finally:
+            if original is not None:
+                bpy.data.meshes.remove(original)
         # read back off the mesh after the run - the values the next voxel remesh in Blender's panel starts from
         settings = {k: (round(getattr(obj.data, k), 6) if isinstance(getattr(obj.data, k), float)
                         else getattr(obj.data, k)) for k in cfg["props"]}
+        if target is not None:
+            got = len(obj.data.polygons)
+            settings.update(targetFaces=target, attempts=[{"voxelSize": a["voxelSize"], "faces": a["faces"]}
+                                                          for a in attempts], facesOffTarget=round((got - target) / target, 4),
+                            withinTolerance=abs(got - target) <= _VOXEL_TARGET_TOL * target)
     bpy.context.view_layer.update()
     after = _mesh_shape_counts(obj.data)
     out = {"object": obj.name, "mode": cfg["mode"], "settings": settings, "before": before, "after": after}
@@ -5248,6 +5677,20 @@ def op_remesh_mesh(params):
             out["newBoundaryLoops"] = loops[:50]
             out["holesCapped"] = capped
             out["newBoundaryEdges"] = max(opened, 0)
+        if cfg.get("cleanup") is not None:
+            try:
+                out["boundaryCleanup"] = boundary_cleanup(obj.data, cfg["cleanup"])
+            except MifOpError as exc:
+                bm = bmesh.new()
+                try:
+                    bm.from_mesh(backup)
+                    bm.to_mesh(obj.data)
+                finally:
+                    bm.free()
+                obj.data.update()
+                bpy.data.meshes.remove(backup)
+                raise MifOpError("%s The mesh was put back: NOTHING was changed." % str(exc).rstrip(".")) from None
+            out["after"] = _mesh_shape_counts(obj.data)
         bpy.data.meshes.remove(backup)
     out.update(shared_data_note(obj))
     return out
@@ -5263,9 +5706,12 @@ def _boundary_edge_count(me):
 
 
 # --------------------------------------------------------------------------------------------- set_face_sets
-_FSET_KEYS = ("object", "name", "mode", "faces", "box", "setId", "iterations", "strength")
+_FSET_KEYS = ("object", "name", "mode", "faces", "box", "setId", "iterations", "strength", "angle", "steps", "vertex",
+              "near", "by", "radius")
+# FROM_NORMALS, FROM_SHARP_EDGES, GROW and SHRINK (2026-11-29): Blender's Init Face Sets by normals and by sharp edges,
+# and its Grow / Shrink Face Set edits (sculpt.face_sets_init, sculpt.face_set_edit), in mesh space like the rest
 _FSET_MODES = ("FROM_SEAMS", "FROM_MATERIAL", "FROM_LOOSE_PARTS", "FROM_VISIBLE", "FROM_FACES", "FROM_BOX", "CLEAR",
-               "RELAX")
+               "RELAX", "FROM_NORMALS", "FROM_SHARP_EDGES", "GROW", "SHRINK", "EXPAND")
 
 
 def _face_set_values(me):
@@ -5364,6 +5810,17 @@ def op_set_face_sets(params):
     border neighbours, iterations (default 5) x strength (default 0.5); open-boundary vertices stay). The FROM_ modes
     over the whole mesh (seams, material, loose parts) replace every set; FROM_FACES / FROM_BOX / FROM_VISIBLE start a
     mesh with no face sets at set 1. Reply: setCount and every set's id and face count, before and after.
+
+    FROM_NORMALS (2026-11-29) makes each region a set whose faces join across edges where the two faces' normals differ
+    by at most angle (degrees, default 60 - a design choice); FROM_SHARP_EDGES each region bounded by edges marked sharp
+    (mark_seams mark SHARP marks them). GROW and SHRINK change setId (an existing set, required) by steps (default 1)
+    rings of faces sharing a vertex with it - GROW takes the neighbours into the set, SHRINK gives the set's border
+    faces to the set they touch most (a face touching none keeps its set). Reply: changedFaces too.
+
+    EXPAND (2026-11-29) is Blender's Face Set Expand with its distance given instead of dragged: from vertex (an index)
+    or near ([x, y, z] world, the nearest vertex), every face whose vertices all lie within radius - edge steps for by
+    TOPOLOGY, world length along the edges for GEODESIC (default) - goes into setId (a new set by default). Reply:
+    facesAssigned, startVertex, by, radius.
     """
     reject_unknown(params, _FSET_KEYS, "set_face_sets")
     obj = get_object(take(params, "object", "name", required=True, kind=str), want_mesh=True)
@@ -5375,9 +5832,11 @@ def op_set_face_sets(params):
     if not len(me.polygons):
         raise MifOpError("'%s' has no faces. NOTHING was changed." % obj.name)
     allowed = {"FROM_FACES": {"faces", "setId"}, "FROM_BOX": {"box", "setId"}, "FROM_VISIBLE": {"setId"},
-               "RELAX": {"iterations", "strength"}}.get(mode, set())
-    extra = [k for k in ("faces", "box", "setId", "iterations", "strength") if params.get(k) is not None
-             and k not in allowed]
+               "RELAX": {"iterations", "strength"}, "FROM_NORMALS": {"angle"}, "GROW": {"setId", "steps"},
+               "SHRINK": {"setId", "steps"}, "EXPAND": {"setId", "vertex", "near", "by", "radius"}}.get(mode, set())
+    extra = [k for k in ("faces", "box", "setId", "iterations", "strength", "angle", "steps", "vertex", "near", "by",
+                         "radius")
+             if params.get(k) is not None and k not in allowed]
     if extra:
         raise MifOpError("%s do not go with mode %s. NOTHING was changed." % (", ".join(extra), mode))
     vals = _face_set_values(me)
@@ -5414,7 +5873,45 @@ def op_set_face_sets(params):
     n = len(me.polygons)
     new = list(vals) if vals is not None else [1] * n
     targets = None
-    if mode in ("FROM_FACES", "FROM_BOX", "FROM_VISIBLE"):
+    if mode in ("GROW", "SHRINK"):
+        set_id = take_int(params, "setId", default=None)
+        steps = take_int(params, "steps", default=1)
+        if not 1 <= steps <= 100:
+            raise MifOpError("steps is 1-100 rings of faces, got %r. NOTHING was changed." % steps)
+        have = sorted(set(vals)) if vals is not None else []
+        if set_id is None or set_id not in have:
+            raise MifOpError("%s changes one existing set: pass setId, one of %s. NOTHING was changed."
+                             % (mode, have or "(none - this mesh has no face sets)"))
+        if mode == "SHRINK" and len(have) < 2:
+            raise MifOpError("set %d is the only face set of '%s' - SHRINK gives its border faces to a neighbouring set, "
+                             "and there is none. NOTHING was changed." % (set_id, obj.name))
+        vfaces = [[] for _ in me.vertices]
+        for p in me.polygons:
+            for vi in p.vertices:
+                vfaces[vi].append(p.index)
+        changed = set()
+        for _s in range(steps):
+            cur = list(new)
+            for p in me.polygons:
+                touch = {}
+                for vi in p.vertices:
+                    for g in vfaces[vi]:
+                        if g != p.index:
+                            touch[cur[g]] = touch.get(cur[g], 0) + 1
+                if mode == "GROW" and cur[p.index] != set_id and set_id in touch:
+                    new[p.index] = set_id
+                    changed.add(p.index)
+                elif mode == "SHRINK" and cur[p.index] == set_id:
+                    others = {k: c for k, c in touch.items() if k != set_id}
+                    if others:
+                        new[p.index] = max(sorted(others), key=lambda k: others[k])
+                        changed.add(p.index)
+        if not changed:
+            raise MifOpError("%s of set %d changed no face of '%s' - %s. NOTHING was changed."
+                             % (mode, set_id, obj.name, "it already holds every face it touches" if mode == "GROW"
+                                else "none of its faces touches another set"))
+        out.update(setId=set_id, steps=steps, changedFaces=len(changed))
+    elif mode in ("FROM_FACES", "FROM_BOX", "FROM_VISIBLE", "EXPAND"):
         set_id = take_int(params, "setId", default=None)
         if set_id is not None and set_id < 1:
             raise MifOpError("setId is 1 or more (Blender's face sets count from 1), got %d. NOTHING was changed."
@@ -5428,6 +5925,23 @@ def op_set_face_sets(params):
                 raise MifOpError("faces %s are not face indices of '%s' (it has %d). NOTHING was changed."
                                  % (bad[:10], obj.name, n))
             targets = list(dict.fromkeys(raw))
+        elif mode == "EXPAND":
+            from .ops_sculpt import _distances, _neighbors, _start_vertex   # noqa: PLC0415 - sculpt_mask's EXPAND walk
+            by = str(take(params, "by", default="GEODESIC", kind=str)).strip().upper()
+            if by not in ("GEODESIC", "TOPOLOGY"):
+                raise MifOpError("by is GEODESIC or TOPOLOGY, got %r. NOTHING was changed." % by)
+            radius = take_float(params, "radius", required=True)
+            if not radius > 0.0:
+                raise MifOpError("radius is above 0 (%s), got %r. NOTHING was changed."
+                                 % ("edge steps" if by == "TOPOLOGY" else "world length", radius))
+            start = _start_vertex(obj, params, "NOTHING was changed.")
+            dist = _distances(me, obj.matrix_world, start, _neighbors(me), by)
+            targets = [p.index for p in me.polygons
+                       if all(dist[i] is not None and dist[i] <= radius + 1e-9 for i in p.vertices)]
+            if not targets:
+                raise MifOpError("no face of '%s' lies wholly within %g of vertex %d - raise radius. NOTHING was "
+                                 "changed." % (obj.name, radius, start))
+            out.update(startVertex=start, by=by, radius=radius)
         elif mode == "FROM_BOX":
             box = params.get("box")
             if not isinstance(box, dict) or set(box) != {"min", "max"}:
@@ -5468,6 +5982,22 @@ def op_set_face_sets(params):
                 new = [f.material_index + 1 for f in bm.faces]
             elif mode == "FROM_LOOSE_PARTS":
                 new = [r + 1 for r in _face_regions(bm, lambda e: False)]
+            elif mode == "FROM_NORMALS":
+                ang = take_float(params, "angle", default=60.0)
+                if not 0.0 < ang < 180.0:
+                    raise MifOpError("angle is above 0 and below 180 degrees, got %r. NOTHING was changed." % ang)
+                lim = math.radians(ang)
+
+                def _crease(e):
+                    lf = e.link_faces
+                    return len(lf) == 2 and lf[0].normal.angle(lf[1].normal, 0.0) > lim + 1e-9
+                new = [r + 1 for r in _face_regions(bm, _crease)]
+                out["angle"] = ang
+            elif mode == "FROM_SHARP_EDGES":
+                if not any(not e.smooth for e in bm.edges):
+                    raise MifOpError("'%s' has no edge marked sharp (mark_seams mark SHARP marks them). NOTHING was "
+                                     "changed." % obj.name)
+                new = [r + 1 for r in _face_regions(bm, lambda e: not e.smooth)]
             else:
                 if not any(e.seam for e in bm.edges):
                     raise MifOpError("'%s' has no UV seam (mark_seams marks them). NOTHING was changed." % obj.name)

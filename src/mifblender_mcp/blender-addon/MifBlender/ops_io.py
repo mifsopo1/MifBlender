@@ -46,7 +46,8 @@ from .ops_common import (MifOpError, check_output_path, check_writable_dir, file
 
 _EXPORT_KEYS = {"file", "filepath", "path", "objects", "object", "name", "selectedOnly",
                 "applyModifiers", "frameStart", "frameEnd", "overwrite", "replaceExisting",
-                "animation", "includeLights", "includeCameras", "exporterOptions", "bvh", "includeHidden"}
+                "animation", "includeLights", "includeCameras", "exporterOptions", "bvh", "includeHidden", "stlAscii",
+                "profile"}
 
 # THIS OP'S OWN SWITCH for an exporter option, where it has one - what notCarried names as `option` (decided
 # 2026-09-28: the glTF exporter's defaults stay, lights and cameras off, because in a hand-off file they clutter an
@@ -65,6 +66,8 @@ _INCLUDE_ELSEWHERE = {
     ("mesh", "includeCameras"): "OBJ, STL and PLY hold mesh geometry only",
     ("GP", "includeLights"): "an SVG or PDF holds Grease Pencil strokes only",
     ("GP", "includeCameras"): "an SVG or PDF holds Grease Pencil strokes only",
+    ("Collada", "includeLights"): "the Collada exporter has no such switch and decides for itself",
+    ("Collada", "includeCameras"): "the Collada exporter has no such switch and decides for itself",
 }
 
 # extension -> (candidate operators in order, selection kwarg, extra kwargs, human label)
@@ -97,7 +100,14 @@ _EXPORTERS = {
               "Grease Pencil SVG"),
     ".pdf":  (("wm.grease_pencil_export_pdf", "wm.gpencil_export_pdf"), "selected_object_type", {},
               "Grease Pencil PDF"),
+    # COLLADA (2026-11-29): Blender's own C++ exporter, wm.collada_export - present on 3.6.23, 4.2.17 and 4.4.0 and gone
+    # from 5.0.1 and 5.2.1 (Blender removed Collada in 5.0; measured by asking each build's operator registry). Its
+    # selection switch is `selected`. On a build without it the refusal says it was removed, not that an add-on is off.
+    ".dae":  (("wm.collada_export",), "selected", {}, "Collada"),
 }
+_COLLADA_GONE = ("Blender removed its Collada importer and exporter in 5.0, and this is %s (measured: wm.collada_export "
+                 "and wm.collada_import are on 3.6.23, 4.2.17 and 4.4.0 and on no 5.x build). glTF (.glb) or FBX "
+                 "(export_mesh) carry the same meshes, rigs and animation.")
 _GP_VECTOR = (".svg", ".pdf")
 # EXCEPTION_ACCESS_VIOLATION in io::grease_pencil::get_visible_strokes (from prepare_render_params) on every headless SVG
 # and PDF export Blender 4.4.0 was given - with and without a depsgraph update or a frame_set first (2026-10-11). 4.3 and
@@ -142,7 +152,8 @@ _FRAME_KWARG = {".abc": ("start", "end"), ".usd": ("start", "end"), ".usda": ("s
 # not read here.
 _MESHLIKE = ("MESH", "CURVE", "FONT", "META", "SURFACE")
 _FAMILY = {".glb": "glTF", ".gltf": "glTF", ".obj": "mesh", ".stl": "mesh", ".ply": "mesh",
-           ".usd": "USD", ".usda": "USD", ".usdc": "USD", ".usdz": "USD", ".abc": "Alembic", ".svg": "GP", ".pdf": "GP"}
+           ".usd": "USD", ".usda": "USD", ".usdc": "USD", ".usdz": "USD", ".abc": "Alembic", ".svg": "GP", ".pdf": "GP",
+           ".dae": "Collada"}
 
 
 def _carriage(family, obj, version, included=()):
@@ -212,6 +223,9 @@ def _carriage(family, obj, version, included=()):
         if t in ("GPENCIL", "GREASEPENCIL", "LATTICE", "LIGHT_PROBE", "SPEAKER"):
             return (None, "the USD exporter has no form for this type")
         return "unverified"
+    if family == "Collada":
+        # MEASURED for a mesh only (test_blender_io3 IO3108 imports the file back); every other type is unverified
+        return "carried" if t == "MESH" else "unverified"
     if family == "Alembic":
         if t in ("MESH", "CURVE", "META", "EMPTY", "CAMERA"):
             return "carried"
@@ -364,6 +378,8 @@ def resolve_exporter(ext):
         if _op_exists(dotted):
             sel_kwarg = sel[dotted] if isinstance(sel, dict) else sel
             return dotted, sel_kwarg, dict(extra), label
+    if ext == ".dae":
+        raise MifOpError((_COLLADA_GONE % bpy.app.version_string) + " NOTHING was written.")
     raise MifOpError("this Blender (%s) has no %s exporter - tried %s. It is usually an add-on and "
                      "may be disabled in Preferences > Add-ons. NOTHING was written."
                      % (bpy.app.version_string, label, " and ".join(candidates)))
@@ -536,6 +552,77 @@ def _export_bvh(params, path, raw):
     return out
 
 
+# GODOT (2026-11-29): Godot's scene importer reads a node's name suffix as an instruction - -col adds a collision body,
+# -colonly replaces the mesh with one, -noimp drops the node - and accepts "-", "_" or "$" before it, in any case (Godot's
+# "Node type customization using name suffixes" page). So a Blender object called Wall_col arrives in Godot as a wall with
+# a collider whether or not that was meant. profile godot writes glTF, which Godot's documentation recommends, changes no
+# exporter option, and reads every hint the file's names carry back into the answer.
+_GODOT_NODE_HINTS = (  # longest first, so convcolonly is not read as col
+    ("convcolonly", "the mesh is replaced by a convex collision body", True),
+    ("colonly", "the mesh is replaced by a static collision body", True),
+    ("convcol", "a convex static collision body is added to the mesh", True),
+    ("occonly", "the mesh becomes an occluder only", True),
+    ("navmesh", "the mesh becomes a navigation mesh and is removed", True),
+    ("vehicle", "the mesh is imported under a VehicleBody3D", True),
+    ("noimp", "the node is not imported", False),
+    ("rigid", "the mesh is imported as a RigidBody3D", True),
+    ("wheel", "the mesh is imported under a VehicleWheel3D", True),
+    ("col", "a static (triangle mesh) collision body is added to the mesh", True),
+    ("occ", "an occluder is made from the mesh, which is kept", True),
+)
+_GODOT_MATERIAL_HINTS = (("alpha", "the material uses alpha transparency"),
+                         ("vcol", "the material uses vertex colour as albedo"))
+_GODOT_MESHLIKE = ("MESH", "CURVE", "FONT", "SURFACE")   # what the glTF exporter writes as a mesh (_carriage)
+EXPORT_SCENE_PROFILES = ("godot",)
+
+
+def _export_profile(params, ext):
+    raw = params.get("profile")
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or raw.lower() not in EXPORT_SCENE_PROFILES:
+        raise MifOpError("profile is %s, got %r. NOTHING was written." % (" or ".join(EXPORT_SCENE_PROFILES), raw))
+    if ext not in (".glb", ".gltf"):
+        raise MifOpError("profile godot writes glTF (.glb or .gltf), the format Godot's documentation recommends, and "
+                         "this file is %s. NOTHING was written." % (ext or "unnamed"))
+    return raw.lower()
+
+
+def _godot_suffix(name, table):
+    low = name.lower()
+    for row in table:
+        for sep in ("-", "_", "$"):
+            if low.endswith(sep + row[0]):
+                return row
+    return None
+
+
+def _godot_hints(objs):
+    """What Godot's importer will do with each name in scope: node hints, hints on a type they do not apply to, material
+    hints and the actions it will loop (a name that starts or ends with loop or cycle, no separator needed)."""
+    hints, ignored, mats = [], [], {}
+    for o in sorted(objs, key=lambda x: x.name):
+        row = _godot_suffix(o.name, _GODOT_NODE_HINTS)
+        if row is not None:
+            hit = {"object": o.name, "type": o.type, "hint": row[0], "meaning": row[1]}
+            if row[2] and o.type not in _GODOT_MESHLIKE:
+                ignored.append(dict(hit, why="the hint applies to a mesh, and this is written as a %s" % o.type))
+            else:
+                hints.append(hit)
+        for slot in getattr(o, "material_slots", []):
+            m = slot.material
+            if m is not None and m.name not in mats:
+                mrow = _godot_suffix(m.name, _GODOT_MATERIAL_HINTS)
+                if mrow is not None:
+                    mats[m.name] = {"material": m.name, "hint": mrow[0], "meaning": mrow[1]}
+    loops = sorted(a.name for a in bpy.data.actions
+                   if a.name.lower().startswith(("loop", "cycle")) or a.name.lower().endswith(("loop", "cycle")))
+    return {"nodeHints": hints, "hintsIgnored": ignored, "materialHints": [mats[k] for k in sorted(mats)],
+            "loopingActions": loops, "hintCount": len(hints),
+            "note": "Godot reads a name suffix after -, _ or $ in any case (Wall_col is a collider) and removes it from "
+                    "the node's name; rename an object whose suffix is not meant as one"}
+
+
 def op_export_scene(params):
     """Write glTF, OBJ, USD, Alembic, STL or PLY - everything except the FBX export_mesh owns.
 
@@ -558,9 +645,16 @@ def op_export_scene(params):
       overwrite (bool)               default true: an existing file is REPLACED, and the answer says so
       exporterOptions (dict)         {name: value} of the chosen exporter operator's own options, checked
                                      against its RNA on this build (2026-10-06)
+      stlAscii (bool)                an .stl only: true writes text STL, false (the exporters' default) binary
+      .3mf (2026-11-29)              written by ops_print.export_3mf in millimetres, one object per mesh; takes
+                                     objects / selectedOnly, applyModifiers (default true) and overwrite
       bvh (dict)                     a .bvh (1.3): object names the armature; frameStart / frameEnd (default the
                                      scene's); bvh {rotateMode, scale, rootTransformOnly}. The written file's joints
                                      and frames are read back.
+      .dae (2026-11-29)              Collada, Blender's own wm.collada_export: on 3.6-4.4, refused by name on 5.0+
+                                     (Blender removed Collada in 5.0); import_scene reads it the same way
+      profile (str)                  godot: a .glb/.gltf for Godot, the answer's godot block naming every name
+                                     suffix Godot's importer reads (-col, -colonly, -noimp... after -, _ or $)
 
     AN EXISTING FILE IS REPLACED, NEVER SILENTLY (decided 2026-09-28). overwrite defaults true - 1.0.0 did it,
     Blender's exporters do it, and an agent re-exporting to one path would pay a refusal every time - and the
@@ -594,6 +688,19 @@ def op_export_scene(params):
         return _export_bvh(params, os.path.abspath(path), raw)
     if params.get("bvh") is not None:
         raise MifOpError("bvh holds a .bvh file's options, and this file is %s. NOTHING was written." % (ext or "unnamed"))
+    profile = _export_profile(params, ext)
+    # 3MF (2026-11-29): Blender has no 3MF exporter, so ops_print writes the package itself, in millimetres
+    if ext == ".3mf":
+        from .ops_print import export_3mf  # noqa: PLC0415
+        return export_3mf(params, os.path.abspath(path), raw)
+    # STL ASCII OR BINARY (2026-11-29): one switch over the two exporters' own names for it (export_mesh.stl's ascii on
+    # 3.6, wm.stl_export's ascii_format from 4.2), refused on every other format rather than ignored
+    stl_ascii = None
+    if params.get("stlAscii") is not None:
+        if ext != ".stl":
+            raise MifOpError("stlAscii chooses an STL's text or binary form, and this file is %s. NOTHING was written."
+                             % (ext or "unnamed"))
+        stl_ascii = take_bool(params, "stlAscii", default=False)
     if not ext:
         raise MifOpError("'%s' has no file extension, and the format is taken from it. Give one of: "
                          "%s. NOTHING was written." % (raw, ", ".join(sorted(_EXPORTERS))))
@@ -682,6 +789,8 @@ def op_export_scene(params):
         in_scope = list(bpy.context.view_layer.objects)
 
     kwargs["filepath"] = path
+    if stl_ascii is not None:
+        kwargs["ascii_format" if dotted == "wm.stl_export" else "ascii"] = stl_ascii
     if ext in _GP_VECTOR:
         # AN ENUM, NOT A SWITCH: the named objects or the selection go as SELECTED, the whole scene as VISIBLE. Nothing
         # Grease Pencil in scope is refused here - the exporter writes a valid, empty SVG for it (measured: 359-380
@@ -883,7 +992,9 @@ def op_export_scene(params):
                              "objects in scope show nothing at the scene's frame %d."
                              % (label, path, size, bpy.context.scene.frame_current))
     return dict({
+        **({"godot": _godot_hints(in_scope)} if profile == "godot" else {}),
         "ok": True,
+        "profile": profile,
         "file": path,
         "format": label,
         "operator": dotted,
@@ -957,6 +1068,7 @@ _IMPORTERS = {
     ".tif":  (("image.import_as_mesh_planes", "import_image.to_plane"), "image as plane"),
     ".tiff": (("image.import_as_mesh_planes", "import_image.to_plane"), "image as plane"),
     ".svg":  (("import_curve.svg",), "SVG"),
+    ".dae":  (("wm.collada_import",), "Collada"),
 }
 _PLANE_KEYS = {"shader": "shader", "height": "height", "sizeMode": "size_mode", "alignAxis": "align_axis"}
 
@@ -1068,6 +1180,8 @@ def resolve_importer(ext):
     for dotted in candidates:
         if _op_exists(dotted):
             return dotted, label
+    if ext == ".dae":
+        raise MifOpError((_COLLADA_GONE % bpy.app.version_string) + " NOTHING was imported.")
     raise MifOpError("this Blender (%s) has no %s importer - tried %s. It is usually an add-on and "
                      "may be disabled in Preferences > Add-ons. A missing importer looks like an "
                      "unsupported file, which is why it is named here. NOTHING was imported."
@@ -1126,6 +1240,7 @@ def op_import_scene(params):
                                      objects already in the scene.
       BVH (1.3): a .bvh makes an armature with its action; bvh {rotateMode, scale, frameStart, useFpsScale,
       updateSceneFps, updateSceneDuration, cyclic} (io_anim_bvh, enabled for the session when off).
+      .dae (2026-11-29): Collada through wm.collada_import on 3.6-4.4; refused by name on 5.0+, which has none.
       USD only (2026-10-04): importMaterials, texturesMode IMPORT_NONE | IMPORT_PACK | IMPORT_COPY, texturesDir,
       importAllMaterials, usdPreview, materialBlend, materialNameCollision MAKE_UNIQUE | REFERENCE_EXISTING - each
       checked against this build's usd_import; the materials and images that arrived are counted.

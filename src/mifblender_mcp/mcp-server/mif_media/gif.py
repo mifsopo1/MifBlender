@@ -1,3 +1,4 @@
+# Copyright 2026 Mifsopo. All Rights Reserved.
 """An animated GIF from rendered frames - PNG or BMP files from a capture or a sequence render - standard library only.
 
 WHY (2026-10-11, spec "An animated GIF from a capture or a sequence render"): render_movie_capture writes PNG, JPG, BMP,

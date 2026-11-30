@@ -848,6 +848,13 @@ def op_create_pose_asset(params):
            "catalogId": cat[0] if cat else None, "catalogPath": cat[1] if cat else None, "catalogCreated": made_cat,
            "description": desc, "preview": preview,
            "rigActionKept": obj.animation_data.action.name if obj.animation_data and obj.animation_data.action else None}
+    # 5.3 MAKES NO POSE PREVIEW WITHOUT A SCENE CAMERA (5.3 Animation notes; measured on 5.3.0: asset_generate_preview
+    # leaves an action's preview None with no camera and 128 x 128 with one - 5.2.1 made a transparent 128 x 128 either
+    # way). Said, so an empty preview is not read as a failure.
+    if thumb == "GENERATE" and preview is None and bpy.app.version >= (5, 3, 0) and bpy.context.scene.camera is None:
+        out["previewNote"] = ("no preview: from Blender 5.3 a pose preview is drawn from the scene camera and this scene "
+                              "has none, so Blender shows the default action icon. Set a scene camera, or pass "
+                              "thumbnail as the path of an image.")
     if target is not None:
         bpy.data.libraries.write(target, {act}, fake_user=True)
         bpy.data.actions.remove(act)
@@ -1057,7 +1064,8 @@ def op_apply_pose_asset(params):
 # The datablock kinds the asset browser lists (3.6 to 5.2), and where each lives in bpy.data.
 _ASSET_KINDS = {"ACTION": "actions", "COLLECTION": "collections", "MATERIAL": "materials", "NODE_TREE": "node_groups",
                 "OBJECT": "objects", "WORLD": "worlds"}
-_MARK_KEYS = {"datablock", "kind", "catalog", "description", "tags", "clear", "preview"}
+_MARK_KEYS = {"datablock", "kind", "catalog", "description", "tags", "clear", "preview", "author", "copyright",
+              "license", "removeTags"}
 
 
 def op_mark_asset(params):
@@ -1080,9 +1088,25 @@ def op_mark_asset(params):
     if tags is not None and (not isinstance(tags, list) or any(not isinstance(t, str) or not t for t in tags)):
         raise MifOpError("tags is a list of words. NOTHING was changed.")
     preview = take_bool(params, "preview", default=False)
-    if clear and (desc is not None or tags is not None or params.get("catalog") is not None or preview):
-        raise MifOpError("clear:true takes the asset mark off; description, tags, catalog and preview describe a mark. "
-                         "NOTHING was changed.")
+    # THE REST OF THE ASSET'S METADATA (2026-11-29): author, copyright and license sit beside description on
+    # AssetMetaData on every build 3.6-5.2 (measured, bl_rna); removeTags takes tags off by name.
+    meta = {k: take(params, k, default=None, kind=str) for k in ("author", "copyright", "license")}
+    drop = params.get("removeTags")
+    if drop is not None and (not isinstance(drop, list) or not drop or any(not isinstance(t, str) or not t
+                                                                            for t in drop)):
+        raise MifOpError("removeTags is a non-empty list of tag names. NOTHING was changed.")
+    if drop and tags and set(drop) & set(tags):
+        raise MifOpError("tags and removeTags both name %s. NOTHING was changed." % sorted(set(drop) & set(tags)))
+    extra = any(v is not None for v in meta.values()) or drop is not None
+    if clear and (desc is not None or tags is not None or params.get("catalog") is not None or preview or extra):
+        raise MifOpError("clear:true takes the asset mark off; description, tags, catalog, preview, author, copyright, "
+                         "license and removeTags describe a mark. NOTHING was changed.")
+    if drop and idb.asset_data is not None:
+        absent = [t for t in drop if t not in {x.name for x in idb.asset_data.tags}]
+        if absent:
+            raise MifOpError("'%s' has no tag(s) %s. NOTHING was changed." % (name, ", ".join(absent[:20])))
+    elif drop:
+        raise MifOpError("'%s' is not an asset yet, so it has no tags to remove. NOTHING was changed." % name)
     if clear:
         if idb.asset_data is None:
             raise MifOpError("'%s' is not an asset, so there is nothing to clear. NOTHING was changed." % name)
@@ -1104,6 +1128,13 @@ def op_mark_asset(params):
         for t in tags:
             if t not in have:
                 idb.asset_data.tags.new(t)
+    for k, v in meta.items():
+        if v is not None:
+            setattr(idb.asset_data, k, v)
+    for t in drop or ():
+        tag = idb.asset_data.tags.get(t)
+        if tag is not None:
+            idb.asset_data.tags.remove(tag)
     made_cat = False
     if cat is not None:
         made_cat = _write_catalog(cat)
@@ -1114,6 +1145,8 @@ def op_mark_asset(params):
             "fakeUser": bool(idb.use_fake_user), "catalogId": ad.catalog_id if ad.catalog_id.strip("0-") else None,
             "catalogPath": cat[1] if cat else None, "catalogCreated": made_cat,
             "description": ad.description or None, "tags": sorted(t.name for t in ad.tags), "preview": size,
+            "author": ad.author or None, "copyright": ad.copyright or None, "license": ad.license or None,
+            "tagsRemoved": sorted(drop) if drop else [],
             "note": "an asset of the CURRENT file shows in the asset browser's Current File library once saved; for "
                     "another file to use it, save this one inside an asset library's folder."}
 

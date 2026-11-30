@@ -490,7 +490,7 @@ def op_list_modifiers(params):
                 row["rna"][role_attr] = rna_properties(role, skip=_FLUID_DATA_PROPS)
             # AND A CLOTH'S, COLLISION'S OR SOFT BODY'S STRUCTS, where set_modifier writes their keys.
             for attr in _MODIFIER_SUBSTRUCTS.get(mod.type, ()):
-                struct = getattr(mod, attr, None)
+                struct = _substruct(mod, attr)
                 if struct is not None:
                     row["rna"][attr] = rna_properties(struct)
     # nameExcludes BEFORE the count, so `count` is the number that MATCHED the request as asked. A rig's
@@ -1771,6 +1771,58 @@ def _evaluated_counts(obj):
         return {}
 
 
+def _evaluated_bounds(obj):
+    """The evaluated mesh's bounds in the object's own space: {min, max, size, diagonal}, or None for a type with no mesh
+    or an evaluation that cannot be read. From the evaluated VERTICES, not the evaluated object's bound_box, which on
+    5.0.1 still read the cage's -1..1 for a cube under SUBSURF level 2 (4.2.17 read the subdivided 0.84)."""
+    if obj.type not in ("MESH", "CURVE", "SURFACE", "FONT", "META"):
+        return None
+    try:
+        ev = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+        mesh = ev.to_mesh()
+        try:
+            n = len(mesh.vertices)
+            if not n:
+                return None
+            buf = array.array("f", [0.0]) * (3 * n)
+            mesh.vertices.foreach_get("co", buf)
+        finally:
+            ev.to_mesh_clear()
+    except Exception:  # noqa: BLE001 - a reporting field must not break the op
+        return None
+    lo = [min(buf[k::3]) for k in range(3)]
+    hi = [max(buf[k::3]) for k in range(3)]
+    size = [hi[k] - lo[k] for k in range(3)]
+    return {"min": [round(v, 6) for v in lo], "max": [round(v, 6) for v in hi], "size": [round(v, 6) for v in size],
+            "diagonal": round(math.sqrt(sum(v * v for v in size)), 6)}
+
+
+# A MODIFIER THAT MAKES THE EVALUATED BOUNDS JUMP (2026-11-26): the diagonal grows past this factor, or shrinks below its
+# inverse. Measured on a 2 m cube: DISPLACE strength 10 took the diagonal 3.46 -> 13.46 (3.9x), SOLIDIFY thickness 8 to
+# 12.54 (3.6x), SUBSURF level 2 to 2.91 (0.84x) - so 2x leaves ordinary smoothing and bevels alone.
+_BOUNDS_JUMP = 2.0
+# Types made to repeat or sweep the object: their growth is the point, so it is a note rather than a warning.
+_BOUNDS_GROW_BY_DESIGN = {"ARRAY", "SCREW", "MIRROR"}
+
+
+def _bounds_jump(before, after, mod_type):
+    """(ratio, warning, note) for the evaluated bounds' diagonal across one add - Nones when either side is unknown. A
+    growth by design (ARRAY, SCREW, MIRROR) is the note; any other jump past _BOUNDS_JUMP either way is the warning."""
+    if not before or not after or before["diagonal"] <= 0.0:
+        return None, None, None
+    ratio = after["diagonal"] / before["diagonal"]
+    if 1.0 / _BOUNDS_JUMP <= ratio <= _BOUNDS_JUMP:
+        return round(ratio, 4), None, None
+    what = ("this %s %s the object's evaluated bounds %.2fx (diagonal %g -> %g, size %s -> %s)"
+            % (mod_type, "grew" if ratio > 1.0 else "shrank", ratio, before["diagonal"], after["diagonal"],
+               before["size"], after["size"]))
+    if mod_type in _BOUNDS_GROW_BY_DESIGN and ratio > 1.0:
+        return round(ratio, 4), None, what + " - expected of a %s, which repeats or sweeps the object." % mod_type
+    return round(ratio, 4), what + (" - check its settings against the object's size: a strength, thickness, offset or "
+                                    "scale given in another unit than the mesh's does this, and every placement, "
+                                    "collision and export that reads the bounds follows it."), None
+
+
 # COPY A MODIFIER, OR A STACK, TO OTHER OBJECTS (2026-10-05). A 3-modifier stack onto 6 parts was 1 read and 18 adds,
 # the caller dropping read-only fields, pointers, vertex groups the target lacks and bind-type modifiers by hand. Native
 # RNA copying, so no operator and no context override: every writable property, in the source's stack order.
@@ -2003,6 +2055,31 @@ def op_add_modifier(params):
     A setting that refuses removes the new modifier again - NOTHING was changed.
 
     A SOLIDIFY THAT WOULD MAKE A SECOND SHELL INSIDE A CLOSED MESH IS REFUSED unless hollow is true (_SOLIDIFY_CLOSED says why).
+
+    THE BOUNDS ARE WATCHED (2026-11-26, found building lathe walls, where a reported SOLIDIFY blow-up did not reproduce):
+    boundsBefore / boundsAfter are the evaluated mesh's local bounds, and boundsWarning (boundsJumped true) says when
+    the diagonal grew past 2x or shrank below half - a strength or thickness in the wrong unit. ARRAY, SCREW and MIRROR
+    grow by design: theirs is boundsNote.
+
+    THE MODIFIER IS NAMED BY `modifier`, NEVER BY `name` (2026-11-26). `name` is the OBJECT here, as in every op, so a
+    caller who sent {object, name} to name the modifier met a clash refusal, and one who read only the accepted keys
+    found no key that said it names the modifier. `modifier` has named it since 2026-09-04 - the key set_modifier,
+    apply_modifier and remove_modifier take for the same modifier afterwards - and this block is what says so before
+    the call, through describe_op's params.
+
+    params:
+      object / name (str, required)  the object that gets the modifier. `name` is the OBJECT, as in every op - never
+                                     the modifier's name
+      type (str, required)           the modifier type (BEVEL, SUBSURF, ...), checked against this build's own enum
+      modifier (str)                 the NEW modifier's own name, set in this call and read back by list_modifiers;
+                                     when omitted, the type in title case (Bevel, Subsurf). A name already on the
+                                     object's stack is refused
+      settings {name: value}         curated camelCase names or the modifier's own RNA identifiers
+      index (int)                    the stack position to move it to, 0 is the top; when omitted, the bottom
+      hollow (bool)                  a Solidify on a closed mesh keeps its inner shell; default false
+      memoryBudgetGB (float)         a SUBSURF's estimated evaluated size above this many GB is refused
+      copyFrom {object, modifier | all}  copy mode: the object, and one modifier or all, to copy
+      to [names]                     copy mode: the objects copyFrom copies onto
     """
     reject_unknown(params, ("object", "name", "type", "modifier", "settings", "index", "copyFrom", "to", "hollow",
                             "memoryBudgetGB"),
@@ -2056,7 +2133,7 @@ def op_add_modifier(params):
                          "own RNA identifiers. NOTHING was changed.")
 
     subsurf_memory = _subsurf_memory_guard(obj, mod_type, asked_settings or {}, params)
-    mod_name = take(params, "modifier", default=None) or mod_type.title()
+    mod_name = take(params, "modifier", default=None, kind=str) or mod_type.title()
     if mod_name in _stack(obj):
         raise MifOpError("'%s' already has a modifier named '%s'. Names must be unique on an "
                          "object. NOTHING was changed." % (obj.name, mod_name))
@@ -2076,6 +2153,7 @@ def op_add_modifier(params):
                          "and it does nothing. NOTHING was changed." % (mod_type, obj.name, obj.type,
                                                                        bpy.app.version_string))
     evaluated_before = _evaluated_counts(obj)
+    bounds_before = _evaluated_bounds(obj)
     overlap_before = _triangle_overlap(obj)
     mod = _stack(obj).new(name=mod_name, type=mod_type)
     if mod is None:
@@ -2154,6 +2232,8 @@ def op_add_modifier(params):
     # UNKNOWN IS NOT UNCHANGED: an evaluation that could not be read on both sides ({} == {}) proves nothing.
     inert = evaluated_before == evaluated_after if evaluated_after else None
     overlap_after = _triangle_overlap(obj)
+    bounds_after = _evaluated_bounds(obj)
+    bounds_ratio, bounds_warning, bounds_note = _bounds_jump(bounds_before, bounds_after, mod_type)
     # ONLY A FOLD THIS MODIFIER MADE. A mesh that already overlapped is not news about this call.
     folded = (overlap_after is not None and overlap_after > _FOLD_RATIO
               and (overlap_before is None or overlap_before <= _FOLD_RATIO))
@@ -2204,6 +2284,13 @@ def op_add_modifier(params):
                  "unless useMeshModifiers is off. Call apply_modifier to bake it into the mesh."),
         "innerShells": inner_shells or None,
         "hollowNote": (_SOLIDIFY_HOLLOW_NOTE % inner_shells) if inner_shells else None,
+        # THE EVALUATED BOUNDS, local space, before and after - and a warning when the diagonal jumped past 2x either way
+        "boundsBefore": bounds_before,
+        "boundsAfter": bounds_after,
+        "boundsRatio": bounds_ratio,
+        "boundsJumped": bool(bounds_warning),
+        "boundsWarning": bounds_warning,
+        "boundsNote": bounds_note,
     }
 
 
@@ -2392,7 +2479,21 @@ _MODIFIER_SUBSTRUCTS = {
     "CLOTH": ("settings", "collision_settings", "point_cache"),
     "COLLISION": ("settings",),
     "SOFT_BODY": ("settings", "point_cache"),
+    # A DYNAMIC PAINT MODIFIER'S SETTINGS (2026-11-29): a brush's on brush_settings, a canvas's on its ACTIVE surface
+    # (canvas_settings.canvas_surfaces.active - surface_type, frame_start, dry_speed, use_drying ...), spelt
+    # "canvas_surface" here because the surface is one hop further down than a struct; add_dynamic_paint wrote six
+    # of them at creation and nothing reached the rest after it. The one a modifier does not have is skipped.
+    "DYNAMIC_PAINT": ("brush_settings", "canvas_surface"),
 }
+
+
+def _substruct(mod, attr):
+    """One of _MODIFIER_SUBSTRUCTS' structs on `mod`, or None: canvas_surface is a dynamic paint canvas's active
+    surface, every other name an attribute of the modifier."""
+    if attr == "canvas_surface":
+        canvas = getattr(mod, "canvas_settings", None)
+        return canvas.canvas_surfaces.active if canvas is not None and len(canvas.canvas_surfaces) else None
+    return getattr(mod, attr, None)
 
 
 def _struct_keys(struct):
@@ -2410,7 +2511,7 @@ def _substruct_split(obj, mod, generic):
     (send it nested); a key on none lists every struct's writable settings; one setting named both ways is two answers
     to one question."""
     names = _MODIFIER_SUBSTRUCTS.get(mod.type, ())
-    structs = {a: getattr(mod, a, None) for a in names}
+    structs = {a: _substruct(mod, a) for a in names}
     structs = {a: s for a, s in structs.items() if s is not None}
     if not structs:
         return []
@@ -2671,6 +2772,9 @@ def op_set_modifier(params):
     point_cache. Sent nested - {"collision_settings": {"distance_min": 0.01}} - or flat when one struct has the key;
     a flat key two structs share is refused naming both. Written by the same dispatcher, snapshotted and restored the
     same way, read back as "collision_settings.distance_min", and listed by list_modifiers {rna: true}.
+    A DYNAMIC PAINT modifier's the same way (2026-11-29): a brush's brush_settings (paint_color, paint_source,
+    paint_distance ...) and a canvas's active surface as canvas_surface (surface_type, frame_start, frame_end, dry_speed,
+    use_dissolve ...), read back as "canvas_surface.dry_speed".
 
     THE EFFECT IS MEASURED, not inferred from the fields: the evaluated mesh is fingerprinted before and
     after, as add_modifier does. An unchanged fingerprint is right for a setting that moves no vertex - a
@@ -3333,18 +3437,34 @@ def op_rename_bones(params):
     through unique temporary names first. That is invisible in the result and stated here because a
     reader will otherwise wonder why the two-pass exists.
 
+    SIDES (2026-11-29): sides {rule AUTOSIDE | FLIP, style .L | _L | .l | _l, bones, axis X, tolerance} instead of a
+    map makes one (ops_rig4.sides_renames): AUTOSIDE names each bone by where its rest head sits off the centre plane
+    - a name with no side takes style's suffix, a name on the wrong side is flipped, centre bones are left - and FLIP
+    flips every name Blender's flip_name changes. The map then goes through every check below.
+
     dryRun:true is the BULK PREVIEW: one change per bone, its name before and after, the skinned
     meshes as context, and a previewId that {previewId} alone commits - planned again, refused on any difference, read
     back by the bone's index, renamed back on a mismatch.
     """
-    reject_unknown(params, ("object", "name", "renames", "map", "dryRun", "previewId", "previewTtlSeconds"),
+    reject_unknown(params, ("object", "name", "renames", "map", "dryRun", "previewId", "previewTtlSeconds", "sides"),
                    "rename_bones")
     obj = get_object(take(params, "object", "name", required=True, kind=str))
     if obj.type != "ARMATURE":
         raise MifOpError("object '%s' is a %s, not an ARMATURE. list_objects with type:'ARMATURE' "
                          "finds one. NOTHING was changed." % (obj.name, obj.type))
 
-    renames = take(params, "renames", "map", required=True)
+    side_info = None
+    if params.get("sides") is not None:
+        # SIDES (2026-11-29): the map made from where each head sits (AUTOSIDE) or by flipping (FLIP) - ops_rig4.
+        if params.get("renames") is not None or params.get("map") is not None:
+            raise MifOpError("pass renames (a map) OR sides (a rule that makes one). NOTHING was changed.")
+        from .ops_rig4 import sides_renames   # noqa: PLC0415
+        renames, side_info = sides_renames(obj, params.get("sides"), "NOTHING was changed.")
+        if not renames:
+            raise MifOpError("sides renames no bone: every bone named is already on its side or on the centre "
+                             "plane (%s). NOTHING was changed." % side_info)
+    else:
+        renames = take(params, "renames", "map", required=True)
     if not isinstance(renames, dict) or not renames:
         raise MifOpError("renames must be a non-empty object of {oldName: newName}. NOTHING was "
                          "changed.")
@@ -3402,6 +3522,7 @@ def op_rename_bones(params):
             "changed": False,
             "wouldRename": dict(sorted(renames.items())),
             "skinnedMeshes": [o.name for o in meshes],
+            "sides": side_info,
             "note": "DRY RUN - nothing was written. Every name checked: all sources exist, no "
                     "target collides with a bone kept by this batch, and no two bones want the "
                     "same name.",
@@ -3448,6 +3569,8 @@ def op_rename_bones(params):
         "vertexGroupsBefore": groups_before,
         "vertexGroupsAfter": {o.name: [g.name for g in o.vertex_groups] for o in meshes},
     }
+    if side_info is not None:
+        result["sides"] = side_info
     if orphans:
         result["orphanedVertexGroups"] = orphans
         result["note"] = (
@@ -3472,7 +3595,7 @@ def _plan_rename_bones(request):
     resp = op_rename_bones(dict(request, dryRun=True))          # every refusal, and writes nothing
     obj = bpy.data.objects[resp["armature"]]
     names = [b.name for b in obj.data.bones]
-    renames = take(request, "renames", "map")
+    renames = resp["wouldRename"]           # the map as the op made it - from renames, or from sides
     changes, unchanged = [], []
     for old, new in renames.items():
         index = names.index(old)
@@ -6456,7 +6579,8 @@ def op_add_bones(params):
 
 _BONEPROP_KEYS = ("object", "name", "armature", "bones", "namePrefix", "all", "useDeform", "parent", "clearParent",
                   "connected", "bboneSegments", "inheritScale", "dryRun", "customShape", "customShapeTranslation",
-                  "customShapeRotation", "customShapeScale", "color", "colorPalette", "previewId", "previewTtlSeconds")
+                  "customShapeRotation", "customShapeScale", "color", "colorPalette", "previewId", "previewTtlSeconds",
+                  "ik")
 _SHAPE_VECS = (("customShapeTranslation", "custom_shape_translation", False),
                ("customShapeRotation", "custom_shape_rotation_euler", True),
                ("customShapeScale", "custom_shape_scale_xyz", False))
@@ -6477,6 +6601,8 @@ def _bone_props(obj, n):
     if hasattr(pb, "color"):
         row["colorPalette"] = pb.color.palette
         row["color"] = {s: [round(x, 6) for x in getattr(pb.color.custom, s)] for s in ("normal", "select", "active")}
+    from .ops_rig4 import ik_fields   # noqa: PLC0415 - the pose bone's own IK settings (set_bone_properties ik)
+    row["ik"] = ik_fields(pb)
     return row
 
 
@@ -6493,7 +6619,9 @@ def op_set_bone_properties(params):
     items, read from this build). DISPLAY (2026-10-04): customShape (an object; "" clears it), customShapeTranslation,
     customShapeRotation (degrees) and customShapeScale ([x, y, z]), color {normal, select, active} ([r, g, b] 0-1, the
     palette set to CUSTOM) or colorPalette (a theme set, THEME01 ... from this build's list) - bone colours are per
-    bone from Blender 4.0 and refused before it. dryRun reports what would change. Each bone's previous and new values come back, read
+    bone from Blender 4.0 and refused before it. IK (2026-11-29): ik {lockX/Y/Z,
+    limitX/Y/Z [minDeg, maxDeg] or false, stiffness [x, y, z] 0-0.99, stretch 0-1} - the pose bone's own IK settings,
+    which an IK constraint's chain reads (ops_rig4). dryRun reports what would change. Each bone's previous and new values come back, read
     off the data after the write. dryRun is also the BULK PREVIEW: one change per bone per property,
     and a previewId that {previewId} alone commits - planned again, refused on any difference, read back, put back on a
     mismatch.
@@ -6598,9 +6726,12 @@ def op_set_bone_properties(params):
                     raise MifOpError("color.%s values must be 0-1, got %r. NOTHING was changed." % (slot, rgb))
                 cw[slot] = [round(x, 6) for x in vals]
             want["color"] = cw
+    if params.get("ik") is not None:
+        from .ops_rig4 import ik_parse   # noqa: PLC0415
+        want["ik"] = ik_parse(params.get("ik"), "NOTHING was changed.")
     if not want:
-        raise MifOpError("say what to set: useDeform, parent, connected, bboneSegments or inheritScale. NOTHING was "
-                         "changed.")
+        raise MifOpError("say what to set: useDeform, parent, connected, bboneSegments, inheritScale or ik. NOTHING "
+                         "was changed.")
     if want.get("connected") and want.get("parent", "x") is None:
         raise MifOpError("a bone with no parent cannot be connected. NOTHING was changed.")
     if "parent" in want and want["parent"] is not None:
@@ -6663,8 +6794,14 @@ def op_set_bone_properties(params):
             pb.color.palette = "CUSTOM"
             for slot, rgb in want["color"].items():
                 setattr(pb.color.custom, slot, rgb)
+        if "ik" in want:
+            from .ops_rig4 import ik_write   # noqa: PLC0415
+            ik_write(pb, want["ik"])
     after = {n: read(n) for n in targets}
     def held(row, k, v):
+        if k == "ik":
+            from .ops_rig4 import ik_held   # noqa: PLC0415
+            return ik_held(row.get("ik") or {}, v)
         if k == "color":
             return row.get("colorPalette") == "CUSTOM" and all(
                 max(abs(a - c) for a, c in zip(row["color"][s], rgb)) < 1e-5 for s, rgb in v.items())
@@ -6700,6 +6837,8 @@ def _plan_set_bone_properties(request):
             elif field == "color":
                 after["colorPalette"] = "CUSTOM"
                 after["color"] = dict(b.get("color") or {}, **value)
+            elif field == "ik":
+                after["ik"] = dict(b.get("ik") or {}, **value)
             else:
                 after[field] = value
         for field, value in after.items():
@@ -6767,6 +6906,9 @@ def _restore_set_bone_properties(kept, _plan):
             for slot, rgb in p["color"].items():
                 setattr(pb.color.custom, slot, rgb)
             pb.color.palette = p["colorPalette"]
+        if "ik" in p:
+            from .ops_rig4 import ik_write   # noqa: PLC0415
+            ik_write(pb, p["ik"])
     bpy.context.view_layer.update()
 
 

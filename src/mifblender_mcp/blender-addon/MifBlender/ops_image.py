@@ -168,6 +168,81 @@ def op_create_image(params):
     }
 
 
+# --------------------------------------------------------------------------------------------- load_image
+
+_LOAD_KEYS = ("filepath", "name", "colorspace", "fakeUser")
+_LOAD_NOTES = {
+    "path": "the key is 'filepath'; '//' is relative to the .blend",
+    "file": "the key is 'filepath'; '//' is relative to the .blend",
+    "image": "load_image makes the image; 'name' names it (default: Blender's, from the file name)",
+    "material": "load_image loads the file alone; set_material_texture wires an image into a material",
+}
+
+
+def op_load_image(params):
+    """Load an image file as a datablock of its own - a reference, a decal or a mask that no material holds yet.
+
+    THE GAP (FOUND 2026-11-26): an image could only arrive through a material (set_material_texture), so it had a user
+    only while that material did, and clear_scene's file-wide orphan purge took it with the material.
+    The image is given a fake user by default, so a purge, and the next save of the .blend, keep it.
+
+    params:
+      filepath (str)         required; '//' is relative to the .blend. Each call loads a new datablock (a file loaded
+                             twice is two images); a file Blender cannot read is refused and nothing is left behind
+      name (str)             the datablock's name (default Blender's, the file name); suffixed when taken, said so
+      colorspace (str)       default the file's own (sRGB for 8-bit, Linear for float); Non-Color for a data map
+      fakeUser (bool)        default true: kept with no users, by a purge and by a save of the .blend
+    replies image, size [w, h] read off the loaded pixels, filepath (the datablock's) and absolutePath, source,
+    colorSpace, float, channels, fakeUser, users.
+    """
+    reject_unknown(params, _LOAD_KEYS, "load_image", notes=_LOAD_NOTES)
+    tail = "NOTHING was loaded."
+    raw = take(params, "filepath", required=True, kind=str)
+    name = take(params, "name", default=None, kind=str)
+    cs = take(params, "colorspace", default=None, kind=str)
+    fake = take_bool(params, "fakeUser", default=True)
+    if not raw.strip():
+        raise MifOpError("filepath is empty. %s" % tail)
+    if name is not None and not name.strip():
+        raise MifOpError("name is empty - leave it out for the file's own name. %s" % tail)
+    full = os.path.abspath(bpy.path.abspath(raw))
+    if not os.path.isfile(full):
+        raise MifOpError("no file at '%s' (read as %s). %s" % (raw, full, tail))
+    try:
+        img = bpy.data.images.load(full, check_existing=False)
+    except RuntimeError as exc:
+        raise MifOpError("Blender could not load '%s' as an image: %s. %s" % (full, str(exc).strip(), tail))
+    try:
+        if not (img.size[0] and img.size[1]):
+            raise MifOpError("Blender opened '%s' but read no pixels from it (0x0) - not an image format this build "
+                             "reads. %s" % (full, tail))
+        if name is not None:
+            assign_id_name(img, str(name), bpy.data.images)
+        if cs:
+            _colorspace_or_refuse(img, str(cs), tail)
+        img.use_fake_user = fake
+    except Exception:
+        bpy.data.images.remove(img)
+        raise
+    return {
+        "image": img.name,
+        "requestedName": name,
+        "nameWasSuffixed": name is not None and img.name != name,
+        "size": [int(img.size[0]), int(img.size[1])],
+        "filepath": img.filepath,
+        "absolutePath": os.path.abspath(bpy.path.abspath(img.filepath)),
+        "source": img.source,
+        "colorSpace": img.colorspace_settings.name,
+        "float": bool(img.is_float),
+        "channels": int(img.channels),
+        "fakeUser": bool(img.use_fake_user),
+        "users": img.users,
+        "note": ("kept by its fake user: a purge of unused datablocks and a save of the .blend leave it" if fake else
+                 "no fake user: an orphan purge (clear_scene, delete_object purge) or the next save of the .blend "
+                 "deletes it until something uses it"),
+    }
+
+
 # --------------------------------------------------------------------------------------------- save_image
 
 _SAVE_KEYS = ("image", "name", "filepath", "format", "colorDepth", "quality", "overwrite", "repoint")
@@ -1472,34 +1547,77 @@ def _decal_vec(params, key, n, tail, required=True):
     return finite_floats(list(raw), key)
 
 
+def _decal_names(uv_name):
+    """The node names of the decal that writes uv_name. The UV layer is the decal's identity: the default layer keeps the
+    names a single decal always had (so a material wired before several decals were possible re-runs in place), every
+    other layer gets its own set."""
+    tail = "" if uv_name == "Decal" else " " + uv_name
+    return {k: "MifDecal %s%s" % (k, tail) for k in ("UV", "Image", "Mask", "Factor", "Mix")}
+
+
+def _decal_base(mat):
+    """The Base Color socket a decal mixes into, or None."""
+    from .ops_material import principled_socket   # noqa: PLC0415
+    bsdf = next((n for n in mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None) if mat.node_tree else None
+    return principled_socket(bsdf, "baseColor") if bsdf is not None else None
+
+
+def _decal_stack(mat):
+    """The decals composited into the material's Base Color, bottom first, read from the LINKS rather than from names:
+    from Base Color down each MifDecal Mix's A input; per decal its Mix, image, UV map and mask attribute."""
+    sock, out, seen = _decal_base(mat), [], set()
+
+    def src(s, idname):
+        nd = s.links[0].from_node if s is not None and s.is_linked else None
+        return nd if nd is not None and nd.bl_idname == idname else None
+    while sock is not None and sock.is_linked:
+        mix = sock.links[0].from_node
+        if mix.bl_idname != "ShaderNodeMix" or not mix.name.startswith("MifDecal Mix") or mix.name in seen:
+            break
+        seen.add(mix.name)
+        ins = {s.identifier: s for s in mix.inputs}
+        tex = src(ins.get("B_Color"), "ShaderNodeTexImage")
+        mul = src(ins.get("Factor_Float"), "ShaderNodeMath")
+        uvn = src(tex.inputs["Vector"], "ShaderNodeUVMap") if tex is not None else None
+        att = src(mul.inputs[1], "ShaderNodeAttribute") if mul is not None else None
+        out.append({"mixNode": mix.name, "image": tex.image.name if tex is not None and tex.image else None,
+                    "uvMap": uvn.uv_map if uvn is not None else None,
+                    "maskAttribute": att.attribute_name if att is not None else None})
+        sock = ins.get("A_Color")
+    out.reverse()
+    return out
+
+
 def _decal_wire(mat, img, uv_name, mask_name):
-    """Mix the decal over the material's Base Color: image colour by (image alpha x mask) - reused on a re-run."""
+    """Mix the decal over the material's Base Color: image colour by (image alpha x mask). A decal is keyed by its UV
+    layer: a new layer stacks a new set of nodes over whatever feeds Base Color now (an earlier decal included), and a
+    re-run of a layer re-points that decal's own nodes where they sit in the stack."""
     tree = mat.node_tree
     bsdf = next(n for n in tree.nodes if n.type == "BSDF_PRINCIPLED")
-    from .ops_material import principled_socket   # noqa: PLC0415
-    base = principled_socket(bsdf, "baseColor")
+    base = _decal_base(mat)
     nodes = tree.nodes
+    names = _decal_names(uv_name)
 
-    def node(kind, name, loc):
-        nd = nodes.get(name)
+    def node(kind, key, loc):
+        nd = nodes.get(names[key])
         if nd is None or nd.bl_idname != kind:
             nd = nodes.new(kind)
-            nd.name = nd.label = name
-            nd.location = (bsdf.location.x + loc[0], bsdf.location.y + loc[1])
+            nd.name = nd.label = names[key]
+            nd.location = (bsdf.location.x + loc[0], bsdf.location.y + loc[1] - 450 * len(_decal_stack(mat)))
         return nd
-    fresh = nodes.get("MifDecal Mix") is None   # a re-run keeps what the first run put underneath
+    fresh = nodes.get(names["Mix"]) is None   # a re-run keeps what this decal's first run put underneath
     upstream = base.links[0].from_socket if fresh and base.is_linked else None
     default = list(base.default_value)
-    uvn = node("ShaderNodeUVMap", "MifDecal UV", (-900, 300))
+    uvn = node("ShaderNodeUVMap", "UV", (-900, 300))
     uvn.uv_map = uv_name
-    tex = node("ShaderNodeTexImage", "MifDecal Image", (-700, 300))
+    tex = node("ShaderNodeTexImage", "Image", (-700, 300))
     tex.image = img
     tex.extension = "CLIP"
-    att = node("ShaderNodeAttribute", "MifDecal Mask", (-700, 0))
+    att = node("ShaderNodeAttribute", "Mask", (-700, 0))
     att.attribute_name = mask_name
-    mul = node("ShaderNodeMath", "MifDecal Factor", (-450, 150))
+    mul = node("ShaderNodeMath", "Factor", (-450, 150))
     mul.operation = "MULTIPLY"
-    mix = node("ShaderNodeMix", "MifDecal Mix", (-250, 250))
+    mix = node("ShaderNodeMix", "Mix", (-250, 250))
     mix.data_type = "RGBA"
     mix.blend_type = "MIX"
     ins = {s.identifier: s for s in mix.inputs}
@@ -1513,8 +1631,13 @@ def _decal_wire(mat, img, uv_name, mask_name):
         link(upstream, ins["A_Color"])
     elif fresh:
         ins["A_Color"].default_value = default
-    link(next(o for o in mix.outputs if o.identifier == "Result_Color"), base)
-    return {"material": mat.name, "mixNode": mix.name, "underneath": "linked" if ins["A_Color"].is_linked else "value"}
+    result = next(o for o in mix.outputs if o.identifier == "Result_Color")
+    # ONLY A NEW DECAL GOES ON TOP. Linking a re-run decal's Result into Base Color, as the one-decal code did, would cut
+    # every decal stacked over it out of the material.
+    if fresh or not result.is_linked:
+        link(result, base)
+    return {"material": mat.name, "mixNode": mix.name, "underneath": "linked" if ins["A_Color"].is_linked else "value",
+            "decals": _decal_stack(mat)}
 
 
 def op_project_image_decal(params):
@@ -1535,8 +1658,15 @@ def op_project_image_decal(params):
       maxDepth (float)             only faces whose centre is within this distance in front of the plane
       wipeBackFaces (bool)         default true: faces turned away from the plane are left out
       uvMap (str)                  the UV layer written (default Decal; an existing one is overwritten, said so):
-                                   covered faces get plane coordinates (0-1 inside the decal), other faces -1
-      maskAttribute (str)          a face-corner float written 1 on covered faces, 0 elsewhere (default DecalMask)
+                                   covered faces get plane coordinates (0-1 inside the decal), other faces -1.
+                                   The layer IS the decal: another uvMap adds a second decal with its own nodes,
+                                   composited over the first in call order; the same uvMap re-runs that decal in
+                                   place (decalReplaced). 47 characters at most (the node names carry it)
+      maskAttribute (str)          a face-corner float written 1 on covered faces, 0 elsewhere (default: the mask this
+                                   decal already reads, else DecalMask for Decal and <uvMap>Mask); a mask another
+                                   decal on the material reads is refused
+    replies wired[] per material with decals[] read back from the node links, bottom first: mixNode, image, uvMap,
+    maskAttribute.
       material (str), wire (bool)  wire true (default) mixes the image over Base Color (factor = image alpha x mask,
                                    image extension CLIP) in material, or in every material on the covered faces
     """
@@ -1554,7 +1684,7 @@ def op_project_image_decal(params):
     max_depth = take_float(params, "maxDepth", default=None)
     wipe = take_bool(params, "wipeBackFaces", default=True)
     uv_name = str(take(params, "uvMap", default="Decal", kind=str))
-    mask_name = str(take(params, "maskAttribute", default="DecalMask", kind=str))
+    mask_given = take(params, "maskAttribute", default=None, kind=str)
     mat_name = take(params, "material", default=None, kind=str)
     wire = take_bool(params, "wire", default=True)
     faces = params.get("faces")
@@ -1574,8 +1704,27 @@ def op_project_image_decal(params):
         if not isinstance(faces, list) or not faces or any(isinstance(f, bool) or not isinstance(f, int)
                                                            or not 0 <= f < nf for f in faces):
             raise MifOpError("faces takes face indices 0-%d, got %r. %s" % (nf - 1, faces, tail))
-    if not uv_name or not mask_name:
+    if not uv_name or mask_given == "":
         raise MifOpError("uvMap and maskAttribute need names. %s" % tail)
+    if len(uv_name) > 47:
+        raise MifOpError("uvMap '%s' is %d characters; a decal's node names carry it, so it takes 47 at most. %s"
+                         % (uv_name, len(uv_name), tail))
+    # A DECAL IS ITS UV LAYER (FOUND 2026-11-26): every decal on a material reads its own layer and its own mask, so a
+    # second uvMap is a second decal composited over the first, and the same uvMap again re-runs that decal. The mask
+    # follows the layer unless named: the one this decal already reads, else DecalMask for Decal and <uvMap>Mask.
+    slot_mats = {s.material for s in obj.material_slots if s.material is not None and s.material.node_tree}
+    if mat_name is not None and bpy.data.materials.get(mat_name) is not None and bpy.data.materials[mat_name].node_tree:
+        slot_mats.add(bpy.data.materials[mat_name])
+    stacks = {m.name: _decal_stack(m) for m in slot_mats}
+    mine = [d for st in stacks.values() for d in st if d["uvMap"] == uv_name and d["maskAttribute"]]
+    mask_name = mask_given or (mine[0]["maskAttribute"] if mine else
+                               "DecalMask" if uv_name == "Decal" else uv_name + "Mask")
+    for mname, st in sorted(stacks.items()):
+        for d in st:
+            if d["uvMap"] != uv_name and d["maskAttribute"] == mask_name:
+                raise MifOpError("the decal on UV layer '%s' in material '%s' (image %s) already reads the mask '%s' - "
+                                 "a second decal needs its own: pass another maskAttribute, or leave it out. %s"
+                                 % (d["uvMap"], mname, d["image"], mask_name, tail))
     att = me.attributes.get(mask_name)
     if att is not None and (att.domain != "CORNER" or att.data_type != "FLOAT"):
         raise MifOpError("'%s' already has an attribute '%s' (%s on %s) - name the mask another way with "
@@ -1667,12 +1816,15 @@ def op_project_image_decal(params):
     layer.data.foreach_set("uv", flat)
     me.attributes[mask_name].data.foreach_set("value", mask)
     me.update()
+    again = any(m.node_tree.nodes.get(_decal_names(layer.name)["Mix"]) is not None for m in mats)
     wired = [_decal_wire(m, img, layer.name, mask_name) for m in mats]
     return {"object": obj.name, "image": img.name, "uvMap": layer.name, "uvMapReplaced": replaced,
+            "decalReplaced": again,
             "maskAttribute": mask_name, "facesCovered": len(covered), "faces": covered[:200],
             "backFacesWiped": back, "skippedByLimit": skipped, "rightAxis": [round(c, 6) for c in right],
             "upAxis": [round(c, 6) for c in up], "wired": wired,
-            "note": "faces outside the decal carry UV (-1, -1) and mask 0 on the decal layer"}
+            "note": "faces outside the decal carry UV (-1, -1) and mask 0 on the decal layer; a decal is its UV layer - "
+                    "another uvMap adds a decal over this one, the same uvMap re-runs it (decalReplaced)"}
 
 
 # --------------------------------------------------------------------------------------------- spray_text_art
@@ -3653,6 +3805,7 @@ OPS = {
     "resize_image": op_resize_image,
     "create_udim_image": op_create_udim_image,
     "create_image": op_create_image,
+    "load_image": op_load_image,
     "bake_hidden_face_map": op_bake_hidden_face_map,
     "save_image": op_save_image,
     "derive_image_map": op_derive_image_map,

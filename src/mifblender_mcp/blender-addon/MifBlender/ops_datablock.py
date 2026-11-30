@@ -783,7 +783,8 @@ def op_list_library_assets(params):
     library this file already linked keeps what it had). Bring one in with append_from_file.
 
     params:
-      library (str)        the name of an asset library in Preferences > File Paths
+      library (str)        the name of an asset library in Preferences > File Paths, or DEFAULT: the assets this Blender
+                           ships (its essentials node groups, hair and other bundled files)
       folder (str)         or a folder searched for .blend files (subfolders too)
       file (str)           or one .blend
       kinds (list)         OBJECT, MATERIAL, COLLECTION, NODE_GROUP, ACTION, WORLD, BRUSH, SCENE (default all)
@@ -804,7 +805,15 @@ def op_list_library_assets(params):
         name = take(params, "library", kind=str)
         if str(name).upper() == "CURRENT_FILE":
             raise MifOpError("CURRENT_FILE's assets are this file's own - list them with the listing ops. %s" % tail)
-        _lib, root = _library(name, "read")
+        if str(name).strip().upper() in ("DEFAULT", "ESSENTIALS", "BUNDLED"):
+            # THE ASSETS THIS BLENDER SHIPS (2026-11-29): datafiles/assets in the build's own folder, whose path differs
+            # per install - the same root assign_node_group's library DEFAULT appends from (ops_nodes._library_blends).
+            root = bpy.utils.system_resource("DATAFILES", path="assets")
+            if not root or not os.path.isdir(root):
+                raise MifOpError("Blender %s ships no bundled asset folder (datafiles/assets). %s"
+                                 % (bpy.app.version_string, tail))
+        else:
+            _lib, root = _library(name, "read")
         files = None
     elif given[0] == "folder":
         root = os.path.abspath(bpy.path.abspath(take(params, "folder", kind=str)))

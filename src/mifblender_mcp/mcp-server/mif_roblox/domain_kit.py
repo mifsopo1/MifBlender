@@ -1,3 +1,4 @@
+# Copyright 2026 Mifsopo. All Rights Reserved.
 """Modeled kits over a grey box, and the mesh pipeline before an upload.
 
     rbx_mesh_preflight     an FBX checked against the art contract, from the file alone: triangles per mesh, one

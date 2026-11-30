@@ -1,3 +1,4 @@
+# Copyright 2026 Mifsopo. All Rights Reserved.
 """A canonical manifest of a saved Roblox place, and the diff of two (rbx_place_manifest). Offline: a file in, no Studio.
 
 What it answers: did a rebuild make the same place, and what did a change touch. One row per instance - path, class,

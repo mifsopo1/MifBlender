@@ -1,3 +1,4 @@
+# Copyright 2026 Mifsopo. All Rights Reserved.
 """Loudness normalization to a named target, for the Blender scene's mixdown and the video it is muxed into.
 
 THE TARGETS, read in the standards themselves on 2026-09-23 (LUFS and LKFS are one unit):

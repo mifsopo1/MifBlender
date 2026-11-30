@@ -1,3 +1,4 @@
+# Copyright 2026 Mifsopo. All Rights Reserved.
 """A spectrum over time for mif_measure_audio: the dominant frequency, a pitch track, harmonic levels, the pitch's low,
 high, rise and cycle. Standard library only; every transform is mif_audio.fft.
 

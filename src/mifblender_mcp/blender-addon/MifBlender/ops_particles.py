@@ -302,6 +302,63 @@ def _flag(value, label):
     return value
 
 
+# HOW MANY OF EACH COLLECTION MEMBER (2026-11-29). With use_collection_count on, a COLLECTION system instances its members
+# in proportion to ParticleSettings.instance_weights, one entry per member named "<object>: <count>" (the entry has name
+# and count and no object pointer; Blender fills the list itself when instance_collection is set). MEASURED on 5.0.1:
+# 60 particles over members IA, IB, IC weighted 3, 1, 0 instance IA 45 times and IB 15 times, IC none.
+_WEIGHT_MAX = 32767
+
+
+def _weight_member(entry_name):
+    return entry_name.rsplit(": ", 1)[0] if ": " in entry_name else entry_name
+
+
+def _collection_members(c):
+    return [o.name for o in c.all_objects] if c is not None else []
+
+
+def _plan_weights(st, params, coll, notes):
+    """collection.weights {member: count} -> writes for set_particles; every name and count checked first."""
+    raw = coll["weights"]
+    if not isinstance(raw, dict) or not raw:
+        raise MifOpError("collection.weights is {object name: count} for the instanced collection's members, got %r. "
+                         "NOTHING was created." % (raw,))
+    if coll.get("useCount") is False:
+        raise MifOpError("collection.weights act only with useCount on, and this call turns it off. NOTHING was "
+                         "created.")
+    name = params.get("instanceCollection")
+    target = bpy.data.collections.get(name) if isinstance(name, str) else st.instance_collection
+    if target is None:
+        raise MifOpError("collection.weights weigh the members of the collection the system instances, and it "
+                         "instances none - pass instanceCollection. NOTHING was created.")
+    members = _collection_members(target)
+    bad = sorted(k for k in raw if k not in members)
+    if bad:
+        raise MifOpError("%s %s not in collection '%s' (members: %s). NOTHING was created."
+                         % (", ".join(bad[:12]), "is" if len(bad) == 1 else "are", target.name,
+                            ", ".join(members[:25]) or "none"))
+    counts = {k: _num(v, "collection.weights.%s" % k, 0, _WEIGHT_MAX, whole=True) for k, v in raw.items()}
+    if not any(counts.values()) and len(counts) == len(members):
+        raise MifOpError("every member's weight is 0, so the system would instance nothing. NOTHING was created.")
+    writes = []
+    if "useCount" not in coll:
+        writes.append((st, "use_collection_count", True))
+        notes.append("collection.useCount turned on: the weights act only with it")
+
+    def entry(member):
+        def find():
+            for w in st.instance_weights:
+                if _weight_member(w.name) == member:
+                    return w
+            raise MifOpError("Blender listed no weight entry for '%s' on this build (entries: %s) - the system's "
+                             "earlier settings in this call WERE written." % (member, ", ".join(
+                                 w.name for w in st.instance_weights) or "none"))
+        return find
+    for member, count in counts.items():
+        writes.append((entry(member), "count", count))
+    return writes
+
+
 def _plan_extras(obj, psys, params):
     """(writes [(holder, attr, value)], notes) for children, material, collection, rotation and groups - every value
     checked against this build's RNA before anything is written."""
@@ -357,12 +414,16 @@ def _plan_extras(obj, psys, params):
                 raise MifOpError("'%s' has no slot holding material '%s'. Its slots: %s. NOTHING was created."
                                  % (obj.name, mat, ", ".join("%d %s" % (i, n) for i, n in slots) or "none"))
         writes.append((st, "material", index))
-    coll = _dict_param(params, "collection", set(_COLLECTION_KEYS))
+    coll = _dict_param(params, "collection", set(_COLLECTION_KEYS) | {"weights"})
     if coll is not None:
         for key, attr in _COLLECTION_KEYS.items():
             if key in coll:
                 writes.append((st, attr, _flag(coll[key], "collection." + key)))
-        will_be = str(params.get("renderType") or st.render_type).upper()
+        if "weights" in coll:
+            writes.extend(_plan_weights(st, params, coll, notes))
+        # instanceCollection makes the system render COLLECTION (the writer sets it), so it counts as asked
+        will_be = str(params.get("renderType")
+                      or ("COLLECTION" if params.get("instanceCollection") else st.render_type)).upper()
         if will_be != "COLLECTION":
             notes.append("the collection settings apply when renderType is COLLECTION; this system renders %s, so "
                          "they are stored and act once it instances a collection." % will_be)
@@ -551,7 +612,9 @@ def _extras_row(obj, psys):
                      "length": round(float(st.child_length), 5), "radius": round(float(st.child_radius), 5),
                      "roughness": {k: round(float(getattr(st, a)), 5) for k, a in _ROUGH_KEYS.items()}},
         "material": {"slot": slot, "name": mat.name if mat else None},
-        "collection": {k: bool(getattr(st, a)) for k, a in _COLLECTION_KEYS.items()},
+        "collection": dict({k: bool(getattr(st, a)) for k, a in _COLLECTION_KEYS.items()},
+                           weights={_weight_member(w.name): int(w.count) for w in st.instance_weights}
+                           if st.render_type == "COLLECTION" and st.instance_collection is not None else None),
         "rotation": {"advanced": bool(st.use_advanced_hair), "randomFactor": round(float(st.rotation_factor_random), 5),
                      "phase": round(float(st.phase_factor), 5), "phaseRandom": round(float(st.phase_factor_random), 5)},
         "groups": groups or None,

@@ -370,7 +370,9 @@ def op_append_from_file(params):
                          "objects land, and must exist before the call (create_collection makes one). This file "
                          "has: %s. NOTHING was imported." % (coll_asked, ", ".join(have) if have else "(none)"))
 
-    before = {attr: {d.name for d in getattr(bpy.data, attr)} for _k, attr in _APPEND_KINDS}
+    # BY IDENTITY, NOT BY NAME (found 2026-11-29): a linked datablock can share its name with a local one, and a diff of
+    # names missed it - a linked collection named like a local one came back imported [] and was never placed.
+    before = {attr: set(getattr(bpy.data, attr)) for _k, attr in _APPEND_KINDS}
     before_all = {attr: {d.name for d in getattr(bpy.data, attr)} for attr in _SUFFIX_KINDS}
     # SNAPSHOT THE ASKED-FOR NAMES BEFORE THE LOAD, because the loader MUTATES the lists it is
     # handed. Assigning `wanted["objects"]` straight to `dst.objects` gives Blender that list
@@ -406,12 +408,12 @@ def op_append_from_file(params):
         if got:
             suffixed[attr] = got
 
-    imported = {}
+    imported, new_ids = {}, {}
     for _key, attr in _APPEND_KINDS:
         if attr not in wanted:
             continue
-        now = {d.name for d in getattr(bpy.data, attr)}
-        imported[attr] = sorted(now - before[attr])
+        new_ids[attr] = sorted(set(getattr(bpy.data, attr)) - before[attr], key=lambda d: d.name)
+        imported[attr] = [d.name for d in new_ids[attr]]
 
     # LINKED INTO A COLLECTION, or the objects are in bpy.data and in no scene - invisible in the
     # viewport, absent from the render, and present in the file. The same inert shape _link_new
@@ -426,17 +428,18 @@ def op_append_from_file(params):
     else:
         target = bpy.context.scene.collection
     placed = []
-    for name in imported.get("objects", []):
-        obj = bpy.data.objects.get(name)
-        if obj is not None and obj.name not in target.objects:
+    # BY IDENTITY, NOT BY NAME (found 2026-11-29): a linked datablock may share its name with a local one already here,
+    # and the name test took the local one for it - a linked collection named like a local child was answered "placed"
+    # and never linked, so nothing in the scene used it.
+    here_objs = set(target.objects)
+    for obj in new_ids.get("objects", []):
+        if obj not in here_objs:
             target.objects.link(obj)
+            here_objs.add(obj)
             placed.append(obj.name)
     instancers = []
-    for name in imported.get("collections", []):
-        child = next((c for c in bpy.data.collections if c.name == name and (c.library is not None) == bool(link)),
-                     None) or bpy.data.collections.get(name)
-        if child is None:
-            continue
+    here_children = set(target.children)
+    for child in new_ids.get("collections", []):
         if instance_empty:
             emp = bpy.data.objects.new(child.name, None)
             emp.instance_type = "COLLECTION"
@@ -444,15 +447,16 @@ def op_append_from_file(params):
             target.objects.link(emp)
             instancers.append({"empty": emp.name, "collection": child.name})
             placed.append(emp.name)
-        elif child.name not in {c.name for c in target.children}:
+        elif child not in here_children:
             target.children.link(child)
+            here_children.add(child)
             placed.append(child.name)
 
     out = {
         "filepath": path,
         "linked": bool(link),
-        "packed": [n for attr, names in imported.items() for n in names
-                   if getattr(getattr(bpy.data, attr).get(n), "is_linked_packed", False)] if packed else None,
+        "packed": [d.name for ids in new_ids.values() for d in ids
+                   if getattr(d, "is_linked_packed", False)] if packed else None,
         "imported": imported,
         "importedCounts": {k: len(v) for k, v in imported.items()},
         "placedInCollection": target.name,
@@ -470,9 +474,26 @@ def op_append_from_file(params):
                                             "the kinds it folds)"))
     if instance_empty:
         out["instancers"] = instancers
+    # 5.3 WRITES A PACKED LINK ONLY WHILE SOMETHING LOCAL USES IT (Core: "only directly linked packed IDs are written").
+    # Measured on 5.3.0: a node group linked PACKED with only a fake user is gone after save and reopen, and the same
+    # group used by a local object's Geometry Nodes modifier survives its source file being renamed; 5.2.1 kept both.
+    # So the reply names the packed datablocks nothing local uses yet - on 5.3 and later they are not saved.
+    unused = None
+    if packed and bpy.app.version >= (5, 3, 0):
+        unused = []
+        for ids in new_ids.values():
+            for idb in ids:
+                if getattr(idb, "is_linked_packed", False) and (
+                        int(idb.users) - int(bool(getattr(idb, "use_fake_user", False))) <= 0):
+                    unused.append(idb.name)
+        out["packedUnused"] = sorted(unused)
     out["linkNote"] = (
         "LINKED AND PACKED: the linked datablocks are stored inside this file, so moving or deleting %s no longer "
-        "breaks it. They stay NOT editable until unpacked or made local." % path if packed else
+        "breaks it. They stay NOT editable until unpacked or made local.%s" % (path, (
+            " On Blender 5.3 and later a packed link is saved only while something local uses it: %s %s no local "
+            "user yet, so a save drops %s - use %s (a modifier, a material slot, a node) before saving."
+            % (", ".join(unused), "has" if len(unused) == 1 else "have", "it" if len(unused) == 1 else "them",
+               "it" if len(unused) == 1 else "them")) if unused else "") if packed else
         "LINKED, not copied: these datablocks live in %s and this file only points at them. They "
         "are NOT editable - a transform or a mesh edit on a linked object is refused by Blender, "
         "which reads as this addon being broken if you did not know. Moving or deleting that file "
@@ -1703,8 +1724,19 @@ def _make_override(ref, sel, scope, fully, data_objs):
     kw = {"do_fully_editable": fully}
     if instancers:
         kw["reference"] = instancers[0]
+    # 5.3 MAKES NO OVERRIDE OF A LINKED COLLECTION THAT NOTHING IN THE SCENE HOLDS: override_hierarchy_create returns None
+    # (measured on 5.3.0; 5.2.1 and before made it and linked the override in). So on 5.3 a linked collection with no
+    # parent and no instancer is linked into the scene's collection first, as the earlier builds did themselves, and
+    # unlinked again if Blender still makes nothing.
+    staged = (bpy.app.version >= (5, 3, 0) and isinstance(ref, bpy.types.Collection) and not parents
+              and not instancers)
+    if staged:
+        sc.collection.children.link(ref)
+        parents = [sc.collection]
     root = ref.override_hierarchy_create(sc, bpy.context.view_layer, **kw)
     if root is None:
+        if staged and ref in sc.collection.children.values():
+            sc.collection.children.unlink(ref)
         raise MifOpError("Blender made no override of '%s'. NOTHING was changed." % ref_name)
     ref = next(i for i in getattr(bpy.data, _LIB_ATTR[_id_kind(root)])
                if i.name == ref_name and i.library == ref_lib)

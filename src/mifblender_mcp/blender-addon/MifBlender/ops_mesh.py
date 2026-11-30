@@ -2161,6 +2161,11 @@ def op_select_edges(params):
             trait_verts = {"count": len(on_edges), "indices": on_edges[:cap]}
             if pinched is not None:
                 trait_verts["pinched"] = {"count": len(pinched), "indices": pinched[:cap]}
+            # ISOLATED VERTICES (2026-11-29): a LOOSE vertex joined to nothing is on no edge, so no edge trait reaches
+            # it, and mesh_quality lists the first 50. LOOSE answers them here, every one, beside the wire edges'.
+            if criteria["trait"]["trait"] == "LOOSE":
+                isolated = [v.index for v in bm.verts if not v.link_edges]
+                trait_verts["isolated"] = {"count": len(isolated), "indices": isolated[:cap]}
         return {
             "object": obj.name,
             "count": len(edges),
@@ -3729,7 +3734,11 @@ _UV_KEYS = {
     # SEAMS BY RULE AND A PACK TO A FILL TARGET (2026-11-07)
     "seamRules", "packFill",
     # A TOKEN OF UV SPACE FOR FACES NOBODY SEES (2026-11-22): shrunk after the unwrap, before the pack
-    "hiddenFaces"}
+    "hiddenFaces",
+    # uv_pack's own pack run on the unwrapped layout: stackIdentical, marginPx, textureSize... (2026-11-26)
+    "repack",
+    # THE PROJECTIONS (2026-11-29, ops_uvplus): CYLINDER and SPHERE about an axis, CAMERA through a camera, RESET
+    "projection"}
 
 # bpy.ops.uv.unwrap's method for each of this op's names. MINIMUM_STRETCH is in the operator's enum on 4.4, 5.0 and
 # 5.2 and not on 4.2 (read off its rna_type, 2026-10-06); 3.6 and 4.2 have only uv.minimize_stretch, which relaxes a
@@ -4036,7 +4045,7 @@ def _refit_islands(mesh, layer_name, old_uv):
 # fill target. World space throughout; the object's origin is the working origin.
 _SEAM_RULES = ("head", "garment", "tube", "lathe", "creature")
 # THE ORGANIC RULES (2026-11-25): seams that run where the part is least seen, joining its ends or its tips into one tree
-_ORGANIC_RULE_KEYS = {"rule", "axis", "views", "rays", "tips", "hide"}
+_ORGANIC_RULE_KEYS = {"rule", "axis", "views", "rays", "tips", "hide", "limbs"}
 _HEAD_RULE_KEYS = {"rule", "bone", "armature", "back"}
 _GARMENT_RULE_KEYS = {"rule", "midPlane", "prefer", "preferWeight", "splitAtMidPlane"}
 _MAX_SEAM_RULES = 8
@@ -4386,8 +4395,143 @@ def _parse_organic_rule(r, i):
     if isinstance(tips, bool) or not isinstance(tips, int) or not 2 <= tips <= 32:
         raise MifOpError("seamRules[%d].tips is 2-32 (the creature's limb tips joined), got %r. NOTHING was changed."
                          % (i, tips))
-    spec.update(views=views, rays=rays, tips=tips)
+    limbs = r.get("limbs", False)
+    if not isinstance(limbs, bool):
+        raise MifOpError("seamRules[%d].limbs is true (each limb cut off at its base into an island of its own) or "
+                         "false, got %r. NOTHING was changed." % (i, limbs))
+    if limbs and r["rule"] != "creature":
+        raise MifOpError("seamRules[%d].limbs is read by rule creature only (its tips are the limbs). NOTHING was "
+                         "changed." % i)
+    spec.update(views=views, rays=rays, tips=tips, limbs=limbs)
     return spec
+
+
+def _drop_slivers(bm, cuts):
+    """Where a limb's ring crosses a tree path the two can close round a few faces; each island of under 1 % of the faces
+    (at least 8) is joined back to the neighbour it shares the longest seam with. Returns (cuts, islands merged)."""
+    seam = set(cuts)
+    floor = max(8, len(bm.faces) // 100)
+    merged = 0
+    for _pass in range(8):
+        comp, n = {}, 0
+        for f0 in bm.faces:
+            if f0 in comp:
+                continue
+            stack = [f0]
+            comp[f0] = n
+            while stack:
+                f = stack.pop()
+                for e in f.edges:
+                    if e in seam:
+                        continue
+                    for g in e.link_faces:
+                        if g not in comp:
+                            comp[g] = n
+                            stack.append(g)
+            n += 1
+        size = [0] * n
+        for f, c in comp.items():
+            size[c] += 1
+        small = [c for c in range(n) if size[c] < floor]
+        if not small:
+            break
+        for c in small:
+            shared = {}
+            for e in seam:
+                fs = e.link_faces
+                if len(fs) == 2 and (comp[fs[0]] == c) != (comp[fs[1]] == c):
+                    other = comp[fs[1]] if comp[fs[0]] == c else comp[fs[0]]
+                    shared.setdefault(other, []).append(e)
+            if shared:
+                best = max(shared, key=lambda k: sum(e.calc_length() for e in shared[k]))
+                seam.difference_update(shared[best])
+                merged += 1
+    return [e for e in cuts if e in seam], merged
+
+
+def _solid_region(region, seed_faces, all_faces):
+    """The region as one solid cap: its part joined to the tip (seed_faces), with every pocket of outside faces it
+    encloses filled in - the rest of the mesh is the largest outside part. A jagged geodesic front otherwise leaves
+    two- and three-face pockets that a seam round them makes islands of."""
+    def comps(pool, starts=None):
+        seen, out = set(), []
+        for f0 in (starts if starts is not None else pool):
+            if f0 in seen or f0 not in pool:
+                continue
+            comp, stack = [], [f0]
+            seen.add(f0)
+            while stack:
+                f = stack.pop()
+                comp.append(f)
+                for e in f.edges:
+                    for g in e.link_faces:
+                        if g in pool and g not in seen:
+                            seen.add(g)
+                            stack.append(g)
+            out.append(comp)
+        return out
+    core = comps(region, starts=[f for f in seed_faces if f in region])
+    core = set(f for c in core for f in c)
+    outside = comps(set(all_faces) - core)
+    if not outside:
+        return core
+    biggest = max(outside, key=len)
+    return set(all_faces) - set(biggest)
+
+
+def _limb_rings(bm, pos, tips, geodesic):
+    """limbs: for each creature tip, the seam loop where its limb meets the body. Faces are grown from the tip by
+    geodesic distance in steps of the mean edge; the region's rim (edges between a face in it and one out) is the limb's
+    girth there. Past the tip's own cap (where the girth first grows under 8 % in a step), the limb ends at the last rim
+    before the girth jumps past 1.6 x the smallest rim seen since (the body's flank) - while the region holds under 35 %
+    of the faces. Returns ([edges], rows)."""
+    mean_edge = sum(e.calc_length() for e in bm.edges) / max(1, len(bm.edges))
+    n_faces = len(bm.faces)
+    cuts, rows = [], []
+    taken = set()
+    for t in tips:
+        dist = geodesic([t])
+        fd = {f: max(dist.get(v, 1e30) for v in f.verts) for f in bm.faces}
+        order = sorted(bm.faces, key=lambda f: fd[f])
+        step, d, k = mean_edge, mean_edge * 2.0, 0
+        region = set()
+        best_min, last_rim, last_d, found, prev = None, None, None, None, None
+        while k < len(order):
+            while k < len(order) and fd[order[k]] <= d:
+                region.add(order[k])
+                k += 1
+            if len(region) > 0.35 * n_faces:
+                break
+            solid = _solid_region(region, t.link_faces, bm.faces)
+            rim = [e for f in solid for e in f.edges
+                   if any(g not in solid for g in e.link_faces)]
+            girth = sum(e.calc_length() for e in rim)
+            # the tip's own cap widens fast; the limb starts where the girth stops growing (under 8 % a step), and
+            # only from there is a jump the body's flank
+            if best_min is None and prev is not None and rim and girth < 1.08 * prev:
+                best_min = girth
+            elif best_min is not None:
+                if girth > 1.6 * best_min and last_rim:
+                    found = (last_rim, last_d, best_min, girth)
+                    break
+                best_min = min(best_min, girth)
+            prev = girth
+            last_rim, last_d = rim, d
+            d += step
+        if found is None:
+            rows.append({"tip": [round(x, 4) for x in pos[t]], "cut": False,
+                         "why": "the girth never jumped before a third of the mesh - no limb base"})
+            continue
+        rim, dd, gmin, gjump = found
+        if any(e in taken for e in rim):
+            rows.append({"tip": [round(x, 4) for x in pos[t]], "cut": False, "why": "its base ring meets another limb's"})
+            continue
+        taken.update(rim)
+        cuts.extend(rim)
+        rows.append({"tip": [round(x, 4) for x in pos[t]], "cut": True, "edges": len(rim), "lengthM": round(dd, 4),
+                     "girthM": round(sum(e.calc_length() for e in rim), 4), "smallestGirthM": round(gmin, 4),
+                     "girthPastBaseM": round(gjump, 4)})
+    return cuts, rows
 
 
 def _organic_exposure(bm, pos, spec):
@@ -4494,6 +4638,12 @@ def _rule_organic(bm, kind, pos, spec):
         for t in tips:
             if not any(t in lp for lp in terms):
                 terms.append({t})
+        if spec.get("limbs"):
+            limb_cuts, limb_rows = _limb_rings(bm, pos, tips, geodesic)
+        else:
+            limb_cuts, limb_rows = [], None
+    if kind != "creature":
+        limb_cuts, limb_rows = [], None
     if len(terms) < 2:
         return [], {"rule": kind, "terminals": len(terms), "cutEdges": 0,
                     "note": "one open loop or one end - the part already opens into a disc, nothing was cut"}
@@ -4515,6 +4665,9 @@ def _rule_organic(bm, kind, pos, spec):
         joined.update(verts)
         joined.update(rest[k])
         rest[k] = set()
+    slivers = 0
+    if limb_cuts:
+        cuts, slivers = _drop_slivers(bm, list(dict.fromkeys(list(cuts) + list(limb_cuts))))
     seam_v = {v for e in cuts for v in e.verts}
     mean_all = sum(expo.values()) / len(expo)
     mean_seam = sum(expo[v] for v in seam_v) / len(seam_v) if seam_v else None
@@ -4525,7 +4678,8 @@ def _rule_organic(bm, kind, pos, spec):
                   "exposure": {"mesh": round(mean_all, 4), "seams": round(mean_seam, 4) if mean_seam is not None
                                else None, "note": "0 is never seen, 1 seen from every view; a seam well under the "
                                                   "mesh's mean runs where it is least seen"},
-                  "cutPaths": rows}
+                  "cutPaths": rows, "limbs": limb_rows,
+                  "sliversMerged": slivers if limb_rows is not None else None}
 
 
 def _apply_seam_rules(bm, obj, rules):
@@ -4876,6 +5030,17 @@ def op_uv_unwrap(params):
       FOLLOW_ACTIVE_QUADS  a quad mesh laid out as a grid from activeFace (default the first quad),
                  set to a rectangle of its world edge lengths first, then scaled into the 0-1 tile with
                  its proportions kept; non-quads are not laid out.
+      CYLINDER, SPHERE, CAMERA, RESET  projections (2026-11-29, ops_uvplus.project), written
+                 straight to the layer like BOX: CYLINDER and SPHERE about projection.axis (X, Y,
+                 Z of the object, default Z) through projection.center (local, default the
+                 bounding-box centre) - u around from the -X side of the frame, CYLINDER's v in
+                 circumferences of the mean radius (square texels there), SPHERE's v pole to pole;
+                 a face across the u seam is moved up a tile, a pole corner takes its face's mean
+                 u. CAMERA maps each corner through projection.camera (default the scene's) to
+                 its place in the frame (Project From View on the camera's bounds). RESET puts
+                 every face on the whole tile (Blender's Reset). projection.scaleToBounds fits the
+                 layout to 0-1 per axis. Like BOX they take no pack, keepBounds, hiddenFaces or
+                 seamRules - uv_pack packs the result.
       ANGLE      bpy.ops.uv.unwrap, angle-based. Respects SEAMS you have already
                  marked; with no seams on the mesh it flattens the whole thing as one
                  island and the result is unusable. Warned about rather than refused,
@@ -4924,6 +5089,12 @@ def op_uv_unwrap(params):
     met, margin, attempts, packedBy, islands, texelDensity (pixels per metre at texelDensityTexture 1024),
     densitySpread}, measured off the layer after the pack and before uvTransform. It was the fill target's answer
     only, so a SMART + uvPack call answered packFill null and a sparse pack looked unmeasured.
+
+    REPACK (2026-11-26): repack (true or uv_pack's options - stackIdentical, marginPx with textureSize, mergeOverlap,
+    equalizeByArea, region, rotate, margin, marginMethod, targetTexelDensity, hiddenFaces) runs op_uv_pack on the layer
+    just unwrapped, after this op's own pack and before uvTransform, so an atlas of identical parts is unwrapped and
+    stacked in one call; its answer is the reply's repack. A repack uv_pack refuses puts the layers and seams back as
+    they were and the call is refused, NOTHING changed.
     """
     reject_unknown(params, _UV_KEYS, "uv_unwrap")
     obj = get_object(take(params, "object", "name", required=True, kind=str), want_mesh=True)
@@ -4935,14 +5106,16 @@ def op_uv_unwrap(params):
     method = (take(params, "method", kind=str) or "SMART").upper()
     if method == "ANGLE_BASED":
         method = "ANGLE"
-    if method not in ("SMART", "LIGHTMAP", "ANGLE", "BOX", "CONFORMAL", "MINIMUM_STRETCH", "FOLLOW_ACTIVE_QUADS"):
+    from . import ops_uvplus                                          # noqa: PLC0415 - imports ops_uv, which imports this
+    _projected = ("BOX",) + ops_uvplus.PROJECTION_METHODS
+    if method not in ("SMART", "LIGHTMAP", "ANGLE", "BOX", "CONFORMAL", "MINIMUM_STRETCH", "FOLLOW_ACTIVE_QUADS")             + ops_uvplus.PROJECTION_METHODS:
         raise MifOpError(
             "unknown method %r. Use SMART (cuts its own seams by angle - the one for a prop "
             "with none), LIGHTMAP (non-overlapping islands in 0-1, what Unreal wants from a "
             "lightmap channel), ANGLE (respects seams you have already marked), CONFORMAL or "
             "MINIMUM_STRETCH (the same seams, Blender's other solvers), FOLLOW_ACTIVE_QUADS (a quad "
-            "mesh laid out as a grid from activeFace), or BOX (a box projection in meters, one texel "
-            "density across pieces of any size)." % method)
+            "mesh laid out as a grid from activeFace), BOX (a box projection in meters, one texel "
+            "density across pieces of any size), or the projections CYLINDER, SPHERE, CAMERA and RESET." % method)
     # fillHoles AND activeFace (2026-10-06): fill_holes was pinned True for ANGLE (see the unwrap call); it is a
     # parameter now, default true as before, and refused on a method that has no such option.
     fill_holes = take_bool(params, "fillHoles", default=True)
@@ -4962,6 +5135,7 @@ def op_uv_unwrap(params):
     # BOX's OWN KEYS, READ AND CHECKED HERE, before anything is written - see the packMargin note below for what reading
     # a value after the unwrap cost this op once. Each is refused beside another method rather than ignored.
     box_tile = _box_tile_size(params, method)
+    proj_spec = ops_uvplus.projection_spec(take(params, "projection", default=None), method, obj)
 
     angle_deg = take_float(params, "angleLimitDeg")
     margin = take_float(params, "islandMargin")
@@ -5018,25 +5192,51 @@ def op_uv_unwrap(params):
     if hidden_spec is not None:
         uv_pack = True
     seam_rules = _parse_seam_rules(params.get("seamRules"), obj)
-    if seam_rules and method in ("SMART", "LIGHTMAP", "BOX", "FOLLOW_ACTIVE_QUADS"):
+    if seam_rules and method in ("SMART", "LIGHTMAP", "FOLLOW_ACTIVE_QUADS") + _projected:
         raise MifOpError("seamRules mark seams for an unwrap that follows them, and %s %s - pass method ANGLE (or "
                          "CONFORMAL / MINIMUM_STRETCH). NOTHING was changed."
                          % (method, "cuts its own" if method in ("SMART", "LIGHTMAP") else "ignores seams"))
     # UNWRAP IN PLACE (2026-10-06, 5.2's, here on every build): keepBounds fits each new island, uniformly and
     # centred, into the UV bounds its faces had on the layer before - a re-unwrap that leaves the layout where it was.
     keep_bounds = take_bool(params, "keepBounds", default=False)
-    if keep_bounds and (uv_pack or uv_xform is not None or method == "BOX"):
-        raise MifOpError("keepBounds puts each island back where its faces were; uvPack%s, uvTransform and method BOX "
+    if keep_bounds and (uv_pack or uv_xform is not None or method in _projected):
+        raise MifOpError("keepBounds puts each island back where its faces were; uvPack%s, uvTransform and method %s "
                          "place it elsewhere - pass one. NOTHING was changed."
-                         % (" (packFill packs)" if pack_fill is not None else ""))
+                         % (" (packFill packs)" if pack_fill is not None else "",
+                            method if method in _projected else "BOX"))
+    if method in ops_uvplus.PROJECTION_METHODS and uv_pack:
+        raise MifOpError("uvPack%s is refused with method %s: a projection is written straight to the layer, in "
+                         "object mode - pack the result with uv_pack after. NOTHING was changed."
+                         % (" (packFill, hiddenFaces pack)" if pack_fill is not None or hidden_spec is not None
+                            else "", method))
     if method == "BOX" and uv_pack:
         raise MifOpError(
             "uvPack is refused with method BOX: a pack scales and moves the islands to fill the 0-1 tile, which undoes "
             "the meters-per-tile scale BOX exists for. A lightmap channel wants its own layer - pass method LIGHTMAP "
             "with a second uvLayer. NOTHING was changed.")
+    # REPACK (2026-11-26): the atlas options uv_pack has and this op had not - stackIdentical, marginPx with
+    # textureSize, mergeOverlap, equalizeByArea, region - run as uv_pack itself on the layout just unwrapped. Its keys
+    # are checked here; anything uv_pack refuses later undoes the unwrap (the snapshot below), so a refusal changes
+    # nothing either way.
+    repack = params.get("repack")
+    if repack is not None:
+        if repack is True:
+            repack = {}
+        bad = sorted(set(repack) - _REPACK_KEYS) if isinstance(repack, dict) else None
+        if not isinstance(repack, dict) or bad:
+            raise MifOpError("repack is true or {%s} - uv_pack's options, run on the unwrapped layer; got %r. NOTHING "
+                             "was changed." % (", ".join(sorted(_REPACK_KEYS)), repack))
+        if method in _projected or keep_bounds:
+            raise MifOpError("repack packs the unwrapped layout into the tile, and %s - pass one. NOTHING was changed."
+                             % ("method BOX keeps metres per tile" if method == "BOX" else
+                                "method %s is a projection written as it falls (uv_pack packs it after)" % method
+                                if method in _projected else "keepBounds puts each island back where it was"))
 
     mesh = obj.data
     before = [uv.name for uv in mesh.uv_layers]
+    undo_uv = None
+    if repack is not None:
+        undo_uv = ({uv.name: _uv_flat(uv) for uv in mesh.uv_layers}, [e.use_seam for e in mesh.edges])
     faq_quads = None
     hidden_report = None
     hidden_set = None
@@ -5156,6 +5356,8 @@ def op_uv_unwrap(params):
             "angleLimitDeg": angle_deg,
             "islandMargin": margin,
             "box": box_tile,
+            "projection": {k: (v.name if hasattr(v, "name") else list(v) if hasattr(v, "to_tuple") else v)
+                           for k, v in proj_spec.items()} if proj_spec else None,
             "seams": seams,
             "hiddenFaces": hidden_report,
             "warnings": warnings,
@@ -5166,6 +5368,7 @@ def op_uv_unwrap(params):
     # exists on some paths and raises NameError on others is its own bug.
     lightmap_div = None
     box_report = None
+    proj_report = None
 
     # The layer has to exist BEFORE the unwrap, and be the ACTIVE one, or the operator writes
     # into whichever channel happened to be active - which is how a lightmap lands on top of
@@ -5258,13 +5461,16 @@ def op_uv_unwrap(params):
             bpy.ops.object.mode_set(mode="OBJECT")
         select_only([obj])
         bpy.context.view_layer.objects.active = obj
-        if method != "BOX":
+        if method not in _projected:
             bpy.ops.object.mode_set(mode="EDIT")
             bpy.ops.mesh.select_all(action="SELECT")
         if method == "BOX":
             # IN OBJECT MODE, ON PURPOSE: a write to mesh.uv_layers in edit mode is overwritten by the edit-mode bmesh
             # on the way out. No operator is involved, so nothing remembered from an earlier call can change it.
             box_report = _box_project(obj, mesh, active_name, box_tile)
+        elif method in ops_uvplus.PROJECTION_METHODS:
+            # the same way as BOX: object mode, no operator (ops_uvplus's header says why)
+            proj_report = ops_uvplus.project(obj, mesh, active_name, proj_spec)
         elif method == "SMART":
             # Pinned for the reason _pinned_op_kwargs gives: a remembered area_weight or scale_to_bounds from an
             # earlier call would change this layout with nothing in the request saying so.
@@ -5485,6 +5691,27 @@ def op_uv_unwrap(params):
                     "like this will bake wrong in Unreal."
                     % (min(_us), max(_us), min(_vs), max(_vs)))
 
+    # ---- REPACK: uv_pack's own pack on the unwrapped layer (2026-11-26) ---------------------------
+    repack_report = None
+    if repack is not None:
+        try:
+            rp = op_uv_pack(dict(repack, object=obj.name, uvLayer=active_name))
+        except MifOpError as exc:
+            if created and created in mesh.uv_layers:
+                mesh.uv_layers.remove(mesh.uv_layers[created])
+            have = set(mesh.uv_layers.keys())
+            for nm, flat in undo_uv[0].items():
+                if nm in have:
+                    mesh.uv_layers[nm].data.foreach_set("uv", flat)
+            mesh.edges.foreach_set("use_seam", undo_uv[1])
+            mesh.update()
+            raise MifOpError("repack: uv_pack refused the unwrapped layout (%s); the unwrap was undone. NOTHING was "
+                             "changed." % str(exc).rstrip(". "))
+        repack_report = {k: rp.get(k) for k in ("fill", "islands", "margin", "marginMethod", "mergeOverlap",
+                                                "stackIdentical", "outside01", "uvAreaBefore", "uvAreaAfter",
+                                                "ratioSpreadAfter", "hiddenFaces") if rp.get(k) is not None}
+        repack_report["fillBefore"] = (fill_report or {}).get("achieved")
+
     # ---- TRANSFORM LAST, on the layer that was just written ------------------------------------
     # Plain RNA on the UV loops rather than an operator: no mode change, no selection, and the
     # postcondition is the bounds read back off the layer afterwards.
@@ -5564,6 +5791,8 @@ def op_uv_unwrap(params):
         "lightmapMarginDiv": lightmap_div,
         # method BOX only: the tile size used and the density MEASURED on the layer afterwards, per face.
         "box": box_report,
+        # methods CYLINDER, SPHERE, CAMERA and RESET: the projection's figures read back off the layer
+        "projection": proj_report,
         "faces": len(mesh.polygons),
         "seams": seams,
         # MEASURED AT THE PACK CALL, not read back off the request. See packedBounds.
@@ -5575,6 +5804,8 @@ def op_uv_unwrap(params):
         # hiddenFaces' answer: the faces shrunk and by which test, the scale, and the visible faces' texel density with
         # the same pack run without the shrink and with it
         "hiddenFaces": hidden_report,
+        # repack's answer: uv_pack's own fill, islands, margin and stackIdentical on the unwrapped layer
+        "repack": repack_report,
         # HOW THE LAYOUT USES THE TILE, read off the layer: fill, islands, and texel density (pixels per metre at
         # 1024, overall, and the spread between islands)
         "layout": _layout_report(mesh, active_name, obj.matrix_world.to_3x3()),
@@ -5591,7 +5822,7 @@ def op_uv_unwrap(params):
 _DECIMATE_KEYS = {
     "object", "name",
     "ratio", "targetTris", "targetTriangles",
-    "mode", "angleLimit", "iterations", "keepNgons",
+    "mode", "angleLimit", "iterations", "keepNgons", "removeLoose",
     "dryRun", "previewId", "previewTtlSeconds"}
 
 
@@ -5650,6 +5881,7 @@ def op_decimate_mesh(params):
     iterations = take_int(params, "iterations")
     dry_run = take_bool(params, "dryRun", default=False)
     keep_ngons = take_bool(params, "keepNgons", default=False)
+    remove_loose = take_bool(params, "removeLoose", default=True)
     if keep_ngons and mode != "DISSOLVE":
         raise MifOpError("keepNgons is for mode DISSOLVE: %s leaves no n-gon of its own. NOTHING was changed." % mode)
 
@@ -5720,6 +5952,23 @@ def op_decimate_mesh(params):
 
     warnings = []
     mesh = obj.data
+    # WHAT THE INPUT ALREADY HOLDS (FOUND 2026-11-27): an unwelded glTF import (445,158 vertices for 222,584 triangles) came
+    # out of targetTriangles 19,500 with 242,074 vertices - the vertices the collapse dropped stayed behind with no face,
+    # and the surface tore into fragments along the seams, since a collapse never joins vertices that are only coincident.
+    # The input's own faceless vertices are counted so only the decimate's are removed after, and coincident vertices are
+    # counted so an unwelded mesh is said to be one before it is torn.
+    used = set()
+    for poly in mesh.polygons:
+        used.update(poly.vertices)
+    loose_before = len(mesh.vertices) - len(used)
+    coincident = _coincident_vertex_count(mesh)
+    unwelded = None
+    if coincident:
+        unwelded = {"coincidentVertices": coincident,
+                    "suggestion": "merge first (bl_clean_mesh merge_distance, e.g. 0.0001): a collapse keeps coincident "
+                                  "vertices apart, so the surface tears along every seam they make"}
+        warnings.append("'%s' is unwelded: %d vertices sit on another vertex. %s" % (obj.name, coincident,
+                                                                                  unwelded["suggestion"]))
     if mode == "COLLAPSE" and mesh.has_custom_normals:
         warnings.append(
             "'%s' carries custom split normals. A collapse decimate rewrites topology and they "
@@ -5742,6 +5991,7 @@ def op_decimate_mesh(params):
             "targetTris": target,
             "angleLimit": angle_limit,
             "iterations": iterations,
+            "unwelded": unwelded,
             "warnings": warnings,
             "note": "nothing was modified. Drop dryRun to apply.",
         }
@@ -5781,7 +6031,7 @@ def op_decimate_mesh(params):
         raise MifOpError("decimate failed on '%s': %s: %s" % (obj.name, type(exc).__name__, exc))
 
     # A monkey at any ratio from 0.1 to 0.5 grows one fin (5.2.1, 2026-11-01), which gameReady fails and nothing later mends.
-    ngons_split = fins = 0
+    ngons_split = fins = loose_removed = loose_left = 0
     bm = bmesh.new()
     try:
         bm.from_mesh(obj.data)
@@ -5789,7 +6039,19 @@ def op_decimate_mesh(params):
             ngons_split = triangulate_ngons(bm)[0]
         if mode == "COLLAPSE":
             fins = drop_doubled_and_fin_faces(bm)
-        if ngons_split or fins:
+        # THE DECIMATE'S LEFTOVERS: vertices and edges no face uses. Removed only when the input had none of its own (a
+        # mesh carrying loose vertices on purpose keeps them, and the count says so); removeLoose false keeps them all.
+        faceless_e = [e for e in bm.edges if not e.link_faces]
+        faceless_v = [v for v in bm.verts if not v.link_faces]
+        if remove_loose and loose_before == 0 and (faceless_e or faceless_v):
+            if faceless_e:
+                bmesh.ops.delete(bm, geom=faceless_e, context="EDGES_FACES")
+            faceless_v = [v for v in bm.verts if not v.link_faces]
+            loose_removed = len(faceless_v)
+            if faceless_v:
+                bmesh.ops.delete(bm, geom=faceless_v, context="VERTS")
+        loose_left = sum(1 for v in bm.verts if not v.link_faces)
+        if ngons_split or fins or loose_removed or faceless_e:
             bm.to_mesh(obj.data)
             obj.data.update()
     finally:
@@ -5813,6 +6075,9 @@ def op_decimate_mesh(params):
         "ngonsSplit": ngons_split,
         "finFacesRemoved": fins,
         "uvFacesOpened": uv_opened,
+        "looseVerticesRemoved": loose_removed,
+        "looseVerticesLeft": loose_left,
+        "unwelded": unwelded,
         "targetTris": target,
         "angleLimit": angle_limit,
         "iterations": iterations,
@@ -5848,7 +6113,28 @@ def op_decimate_mesh(params):
             "landed at ratio %.3f against the %.3f requested. A collapse decimate solves for a "
             "face budget and cannot split a triangle to hit a target exactly; this is the real "
             "figure, not a rounding of the request." % (achieved, ratio))
+    if loose_left and not loose_removed:
+        warnings.append("%d vertices use no face after the decimate%s - bl_clean_mesh removeLoose takes them away"
+                        % (loose_left, " (the input had %d of its own, so none were removed)" % loose_before
+                           if loose_before else " (removeLoose false kept them)"))
     return result
+
+
+def _coincident_vertex_count(mesh, dist=1e-6):
+    """How many vertices sit within dist of another one (an unwelded mesh: one vertex per face corner along its seams)."""
+    from mathutils import kdtree               # noqa: PLC0415 - Blender's own
+    n = len(mesh.vertices)
+    if n < 2:
+        return 0
+    tree = kdtree.KDTree(n)
+    for v in mesh.vertices:
+        tree.insert(v.co, v.index)
+    tree.balance()
+    hit = 0
+    for v in mesh.vertices:
+        if len(tree.find_range(v.co, dist)) > 1:
+            hit += 1
+    return hit
 
 
 def _skin_world(meshes):
@@ -6577,6 +6863,11 @@ def op_clean_mesh(params):
     slot no face uses. Mesh.materials.pop() already shifts the faces' slot indices down (a raw script that shifted them
     again put a plant's leaves on its pot), so each face's material is compared by NAME before and after the drop.
 
+    DUPLICATE SLOTS (2026-11-29): dedupeSlots moves the faces of every slot that holds the same material as an
+    earlier slot onto that earlier one and drops the emptied slot - remap_datablock DEDUPE folds M_Metal.001 onto M_Metal
+    and leaves the mesh with two M_Metal slots, which an FBX writes as two sections. Runs before removeUnusedSlots; each
+    face's material is compared by name before and after, as there.
+
     fillHolesUpTo N (2026-10-04) fills every CLOSED boundary loop of at most N vertices with a face - the holes a
     voxel-built sheet leaves - after the loose and degenerate steps and before triangulate. bmesh.ops.holes_fill copies
     the surrounding loops' data, so the new face takes its UVs from its neighbours. An open sheet's own rim is a
@@ -6613,12 +6904,24 @@ def op_clean_mesh(params):
     `iterations` times (each vertex factor of the way to its neighbours' mean; a boundary vertex only along its loop), so
     the folds elsewhere keep their shape - a whole-mesh smooth flattens every fold. Runs after smoothLoopNear and before
     the hole fill; steps.relaxedCrumples gives seedVertices, relaxedVertices and creaseEdgesBefore / After.
+
+    THE RIM WHERE A MESH WAS CUT (2026-11-26): boundaryCleanup {sliverWidth, planar, relax}, remesh_mesh's own, runs last
+    on the open edges - a closed remesh cut at the ground left its rim 4.4 cm above and below the cut on a 1.2 m stump.
+    Faces on an open edge narrower than sliverWidth (area / longest edge, mesh units; under half the median edge) go, up
+    to 8 passes; planar puts each boundary loop on its own best-fit plane (true) or on {point, normal}; relax smooths it
+    there. steps.boundaryCleanup reports what was dropped and each loop's distance off its plane before and after.
+
+    BLENDER'S OWN VALIDATION (2026-11-29): validate:true runs Mesh.validate and validate_material_indices FIRST, before
+    every other step - the repair Blender makes on load, for data a script or an importer wrote wrong: duplicate and
+    zero-length edges (both vertices one), out-of-range indices, a face's material index past the last slot (set to
+    0). steps.validated says whether each changed anything, with the counts before and after it.
     """
-    reject_unknown(params, ("object", "name", "mergeDistance", "removeLoose",
+    reject_unknown(params, ("object", "name", "mergeDistance", "removeLoose", "validate",
                             "dissolveDegenerate", "triangulate", "recalcNormals", "force", "space",
-                            "minFaceArea", "removeUnusedSlots", "fillHolesUpTo", "despikeDistance",
+                            "minFaceArea", "removeUnusedSlots", "dedupeSlots", "fillHolesUpTo", "despikeDistance",
                             "nearBoundaryRings", "smoothLoopNear", "smoothLoopIterations", "quadrify", "flipNormals",
-                            "relaxCrumples", "openCollapsedUvs", "keepCustomNormals", "splitNonManifold"),
+                            "relaxCrumples", "openCollapsedUvs", "keepCustomNormals", "splitNonManifold",
+                            "boundaryCleanup"),
                    "clean_mesh")
     obj = get_object(take(params, "object", "name", required=True), want_mesh=True)
     # A LINKED MESH CANNOT BE CLEANED. Measured on 5.0.1: this ran, changed nothing, and answered
@@ -6627,6 +6930,7 @@ def op_clean_mesh(params):
 
     merge_distance = take_float(params, "mergeDistance", default=0.0)
     do_loose = take_bool(params, "removeLoose", default=False)
+    do_validate = take_bool(params, "validate", default=False)
     # dissolveDegenerate true dissolves at 1e-6; a number (1.4, 2026-10-30) is the distance in mesh units, for the
     # sliver faces mesh_quality gameReady names: dissolve_degenerate takes a face no wider than the distance.
     raw_degen = params.get("dissolveDegenerate")
@@ -6646,6 +6950,7 @@ def op_clean_mesh(params):
     do_split_nm = take_bool(params, "splitNonManifold", default=False)
     min_area = take_float(params, "minFaceArea", default=0.0)
     do_slots = take_bool(params, "removeUnusedSlots", default=False)
+    do_merge_slots = take_bool(params, "dedupeSlots", default=False)
     fill_upto = take_int(params, "fillHolesUpTo", default=None)
     despike = take_float(params, "despikeDistance", default=None)
     rings = take_int(params, "nearBoundaryRings", default=4)
@@ -6682,9 +6987,17 @@ def op_clean_mesh(params):
     if do_slots and any(sl.link == "OBJECT" for sl in obj.material_slots):
         raise MifOpError("'%s' has object-linked material slots, which belong to the object and not the mesh - "
                          "removeUnusedSlots only drops mesh slots. NOTHING was changed." % obj.name)
+    if do_merge_slots and any(sl.link == "OBJECT" for sl in obj.material_slots):
+        raise MifOpError("'%s' has object-linked material slots, which belong to the object and not the mesh - "
+                         "dedupeSlots only merges mesh slots. NOTHING was changed." % obj.name)
 
     quad = _quadrify_params(params.get("quadrify"), do_tri)
     relax = _relax_params(params.get("relaxCrumples"))
+    # THE RIM (2026-11-26): remesh_mesh's boundaryCleanup, last - slivers on an open edge dropped, each loop put on a plane
+    from .ops_topology import boundary_cleanup, cleanup_parse, sliver_limit      # noqa: PLC0415
+    bclean = cleanup_parse(params.get("boundaryCleanup"))
+    if bclean is not None:
+        sliver_limit(obj.data, bclean["sliverWidth"])
     open_uv = _open_uv_layer(obj, params.get("openCollapsedUvs"))
     flip = params.get("flipNormals")
     if flip is not None:
@@ -6711,17 +7024,19 @@ def op_clean_mesh(params):
             raise MifOpError("flipNormals is true or a list of face indices (true flips every face), got %r. NOTHING "
                              "was changed." % (flip,))
     if not (merge_distance > 0.0 or do_loose or do_degenerate or do_tri or do_normals or min_area > 0.0 or do_slots
+            or do_merge_slots or do_validate
             or fill_upto is not None or despike is not None or smooth_near is not None or quad is not None
-            or flip is not None or relax is not None or open_uv is not None or do_split_nm):
+            or flip is not None or relax is not None or open_uv is not None or do_split_nm or bclean is not None):
         raise MifOpError(
             "clean_mesh was asked to do nothing - every step is off. Set at least one of "
-            "mergeDistance, removeLoose, dissolveDegenerate, minFaceArea, despikeDistance, smoothLoopNear, "
-            "fillHolesUpTo, quadrify, triangulate, recalcNormals, flipNormals, removeUnusedSlots, relaxCrumples, "
-            "openCollapsedUvs, splitNonManifold. NOTHING was changed.")
+            "validate, mergeDistance, removeLoose, dissolveDegenerate, minFaceArea, despikeDistance, smoothLoopNear, "
+            "fillHolesUpTo, quadrify, triangulate, recalcNormals, flipNormals, removeUnusedSlots, dedupeSlots, "
+            "relaxCrumples, "
+            "openCollapsedUvs, splitNonManifold, boundaryCleanup. NOTHING was changed.")
     # Only the steps that leave every face and its corners' vertices in place: the normals are put back corner by corner.
     if keep_custom and (not (do_normals or do_split_nm or flip is not None) or merge_distance > 0.0 or do_loose or do_degenerate or do_tri
                         or min_area > 0.0 or fill_upto is not None or despike is not None or smooth_near is not None
-                        or quad is not None or relax is not None):
+                        or quad is not None or relax is not None or bclean is not None):
         raise MifOpError("keepCustomNormals goes with recalcNormals, flipNormals or splitNonManifold alone: the other steps add or remove "
                          "faces, so a corner's normal has nowhere certain to go. Send them in a call of their own. NOTHING "
                          "was changed.")
@@ -6768,6 +7083,16 @@ def op_clean_mesh(params):
 
     before = mesh_counts(obj)
     steps = {}
+    if do_validate:
+        v_before = {"verts": len(me.vertices), "edges": len(me.edges), "faces": len(me.polygons),
+                    "loops": len(me.loops)}
+        geometry_fixed = bool(me.validate(verbose=False, clean_customdata=False))
+        materials_fixed = bool(me.validate_material_indices())
+        me.update()
+        steps["validated"] = {"geometryChanged": geometry_fixed, "materialIndicesChanged": materials_fixed,
+                              "before": v_before,
+                              "after": {"verts": len(me.vertices), "edges": len(me.edges), "faces": len(me.polygons),
+                                        "loops": len(me.loops)}}
 
     bm = bmesh.new()
     bm.from_mesh(me)
@@ -6938,6 +7263,30 @@ def op_clean_mesh(params):
         me.normals_split_custom_set(rows)
         me.update()
         steps["keptCustomNormals"] = {"corners": len(rows)}
+    if bclean is not None:
+        steps["boundaryCleanup"] = boundary_cleanup(me, bclean)
+    if do_merge_slots:
+        names_before = [me.materials[p.material_index].name if p.material_index < len(me.materials)
+                        and me.materials[p.material_index] else None for p in me.polygons]
+        first, remap = {}, list(range(len(me.materials)))
+        for i, mat in enumerate(me.materials):
+            if mat is None:
+                continue
+            remap[i] = first.setdefault(mat.as_pointer(), i)
+        merged = [{"slot": i, "into": j, "material": me.materials[i].name} for i, j in enumerate(remap) if i != j]
+        if merged:
+            idx = [0] * len(me.polygons)
+            me.polygons.foreach_get("material_index", idx)
+            me.polygons.foreach_set("material_index", [remap[k] if k < len(remap) else k for k in idx])
+            for row in sorted(merged, key=lambda r: -r["slot"]):
+                me.materials.pop(index=row["slot"])
+        names_after = [me.materials[p.material_index].name if p.material_index < len(me.materials)
+                       and me.materials[p.material_index] else None for p in me.polygons]
+        if names_after != names_before:
+            raise MifOpError("merging the duplicate slots changed which material %d face(s) use - the mesh is now "
+                             "wrong; undo it." % sum(1 for a, b in zip(names_before, names_after) if a != b))
+        steps["dedupedSlots"] = {"merged": merged,
+                                         "slotsAfter": [m.name if m else None for m in me.materials]}
     if do_slots:
         names_before = [me.materials[p.material_index].name if p.material_index < len(me.materials)
                         and me.materials[p.material_index] else None for p in me.polygons]
@@ -6964,13 +7313,16 @@ def op_clean_mesh(params):
     flipped = bool((steps.get("flippedNormals") or {}).get("faces"))
     flipped = flipped or bool((steps.get("relaxedCrumples") or {}).get("relaxedVertices"))
     flipped = flipped or bool((steps.get("openedCollapsedUvs") or {}).get("faces"))
+    flipped = flipped or any(lp.get("maxMove") for lp in (steps.get("boundaryCleanup") or {}).get("loops") or [])
     out = {
         "object": obj.name,
         "before": before,
         "after": after,
         "steps": steps,
         # A dropped slot changes no count, so it is counted here or a slot-only clean reads as "already clean".
-        "changedAnything": before != after or bool((steps.get("removedUnusedSlots") or {}).get("slots")) or flipped,
+        "changedAnything": before != after or bool((steps.get("removedUnusedSlots") or {}).get("slots")) or flipped
+        or bool((steps.get("dedupedSlots") or {}).get("merged"))
+        or bool((steps.get("validated") or {}).get("materialIndicesChanged")),
     }
     unfilled = [h for h in ((steps.get("filledHoles") or {}).get("skipped") or []) if h.get("fillable")]
     if unfilled:
@@ -7573,13 +7925,14 @@ def _uv_corner_angle(prev_uv, uv, next_uv):
     return math.acos(max(-1.0, min(1.0, (ax * bx + ay * by) / (la * lb))))
 
 
-def uv_stretch(islands, uv_layer, m3, mode, limit=64):
+def uv_stretch(islands, uv_layer, m3, mode, limit=64, faces_out=None):
     """Per-island distortion of a UV layout against the mesh, the number the UV editor's Display Stretch paints.
 
     AREA: each face's share of its island's UV area over its share of the island's world area, r; the face's stretch is
     1 - min(r, 1/r) - 0 when the face is the size it should be, towards 1 as it is squashed or blown up.
     ANGLE: each face's mean |UV corner angle - world corner angle|, in degrees - 0 when the layout keeps every angle.
-    Per island the area-weighted mean and the worst face; for the layer the same over every face."""
+    Per island the area-weighted mean and the worst face; for the layer the same over every face. faces_out, a dict,
+    gets each measured face's own value by face index (uv_stretch_attribute writes them)."""
     rows = []
     all_w = all_s = 0.0
     worst_all = 0.0
@@ -7601,6 +7954,8 @@ def uv_stretch(islands, uv_layer, m3, mode, limit=64):
                 diffs = [abs(_uv_corner_angle(ls[j - 1][uv_layer].uv, ls[j][uv_layer].uv, ls[(j + 1) % n][uv_layer].uv)
                              - ls[j].calc_angle()) for j in range(n)]
                 st = math.degrees(sum(diffs) / n)
+            if faces_out is not None:
+                faces_out[f.index] = st
             acc_w += a3
             acc_s += st * a3
             if st >= worst:
@@ -9973,7 +10328,7 @@ def _mesh_stats(params):
     return out
 
 
-_SETUV_KEYS = {"object", "name", "layer", "active", "rename", "remove"}
+_SETUV_KEYS = {"object", "name", "layer", "active", "rename", "remove", "duplicate"}
 
 
 def _uv_layer_map(mesh):
@@ -10005,6 +10360,9 @@ def op_set_uv_layer(params):
       rename (str)          a new name; Blender suffixes a clash rather than refusing
       remove (bool | str)   delete it - excludes active and rename. A layer NAME here is read as
                             {layer: <name>, remove: true}, the shape a pipeline script sends (2026-11-26)
+      duplicate (str)       (2026-11-29) copy the layer's UVs into a NEW layer of this name, added last - the base UVs
+                            as the start of a lightmap channel, then uv_pack on the copy. With active: true the copy
+                            becomes the active layer. Excludes rename and remove; refused at Blender's 8 layers
     """
     reject_unknown(params, _SETUV_KEYS, "set_uv_layer")
     obj = get_object(take(params, "object", "name", required=True, kind=str), want_mesh=True)
@@ -10040,6 +10398,7 @@ def op_set_uv_layer(params):
 
     remove = take_bool(params, "remove", default=False)
     rename = take(params, "rename", default=None, kind=str)
+    dup = take(params, "duplicate", default=None, kind=str)
     make_active = params.get("active")
     # READ HERE, BEFORE THE RENAME (2026-09-21): it was read after the layer had been renamed, so {rename, active:
     # "flase"} renamed the layer and then refused.
@@ -10047,11 +10406,27 @@ def op_set_uv_layer(params):
     if remove and (rename is not None or make_active is not None):
         raise MifOpError("remove deletes the layer, so making it active or renaming it in the same "
                          "call is contradictory. NOTHING was changed.")
-    if not remove and rename is None and make_active is None:
-        raise MifOpError("nothing to do - pass active, rename or remove. NOTHING was changed.")
+    if dup is not None:
+        if remove or rename is not None:
+            raise MifOpError("duplicate copies the layer into a new one; renaming or removing it in the same call is "
+                             "a second edit - make it its own call. NOTHING was changed.")
+        if not dup.strip() or len(dup) > _ID_NAME_LIMIT:
+            raise MifOpError("duplicate is the new layer's name, 1-%d characters, got %r. NOTHING was changed."
+                             % (_ID_NAME_LIMIT, dup))
+        if mesh.uv_layers.get(dup) is not None:
+            raise MifOpError("'%s' already has a UV layer named '%s' - pick a new name. NOTHING was changed."
+                             % (obj.name, dup))
+        if len(mesh.uv_layers) >= 8:
+            raise MifOpError("'%s' has %d UV layers, Blender's most - remove one before duplicating. NOTHING was "
+                             "changed." % (obj.name, len(mesh.uv_layers)))
+        if obj.mode == "EDIT":
+            raise MifOpError("'%s' is in edit mode, where the UVs live in the edit mesh - leave edit mode first. "
+                             "NOTHING was changed." % obj.name)
+    if not remove and rename is None and make_active is None and dup is None:
+        raise MifOpError("nothing to do - pass active, rename, remove or duplicate. NOTHING was changed.")
     # ACTIVE FALSE ALONE IS NOTHING TO DO, and answered ok having changed nothing (found 2026-10-25): a mesh always has
     # one active UV layer, so a layer stops being active only when another one is made active.
-    if not remove and rename is None and not set_active:
+    if not remove and rename is None and not set_active and dup is None:
         raise MifOpError("active false on its own changes nothing - a mesh always has an active UV layer. Make "
                          "another layer active with set_uv_layer {layer: <that one>, active: true}. NOTHING was "
                          "changed.")
@@ -10059,7 +10434,7 @@ def op_set_uv_layer(params):
     before_map = _uv_layer_map(mesh)
     before_active = mesh.uv_layers.active.name if mesh.uv_layers.active else None
 
-    removed, moved, renamed_to = None, {}, None
+    removed, moved, renamed_to, copied = None, {}, None, None
     # TRACKED AS AN EVENT, not inferred by comparing NAMES before and after. Renaming the
     # active layer changes that name, so a name comparison called it a switch and the note
     # told a caller the active layer had moved when only its label had.
@@ -10085,6 +10460,19 @@ def op_set_uv_layer(params):
                                  "changed." % (len(asked), _ID_NAME_LIMIT))
             layer.name = asked
             renamed_to = layer.name
+        if dup is not None:
+            import array                                            # noqa: PLC0415
+            src_name = layer.name
+            buf = array.array("f", [0.0]) * (len(mesh.loops) * 2)
+            mesh.uv_layers[src_name].data.foreach_get("uv", buf)
+            new = mesh.uv_layers.new(name=dup, do_init=False)
+            new_name = new.name
+            mesh.uv_layers[new_name].data.foreach_set("uv", buf)
+            back = array.array("f", [0.0]) * (len(mesh.loops) * 2)
+            mesh.uv_layers[new_name].data.foreach_get("uv", back)
+            copied = {"from": src_name, "to": new_name, "requestedName": dup, "nameWasSuffixed": new_name != dup,
+                      "loops": len(mesh.loops), "identical": list(back) == list(buf)}
+            layer = mesh.uv_layers[new_name]
         # Read BEFORE the make_active test - see audit_blender_shortcircuit_take.
         if make_active is not None and set_active:
             mesh.uv_layers.active = layer
@@ -10102,6 +10490,7 @@ def op_set_uv_layer(params):
         "activeLayerIndex": after_map.get(active_now) if active_now else None,
         "activeChanged": active_now != before_active,
         "removed": removed,
+        "duplicated": copied,
         "renamedTo": renamed_to,
         "nameWasSuffixed": bool(renamed_to and rename is not None and renamed_to != str(rename)),
         # remove: <name> was read as layer: <name>, remove: true
@@ -10880,10 +11269,11 @@ def thickness_report(obj, method, samples, seed, min_cm):
 MESH_QUALITY_PARAMS = (
     "object", "name", "uvLayer", "texelDensityFor", "conventions", "kind", "module", "boundaryLoops", "bone",
     "armature", "poles", "jointRings", "facingAgainst", "flippedAgainst", "collection", "thickness", "thicknessMinCm",
-    "gameReady", "profile",
+    "gameReady", "profile", "printReady",
 )
 _KIT_ONE_MESH_KEYS = ("object", "name", "boundaryLoops", "bone", "armature", "poles", "jointRings", "facingAgainst",
-                      "flippedAgainst", "thickness", "thicknessMinCm", "gameReady")
+                      "flippedAgainst", "thickness", "thicknessMinCm", "gameReady",
+                      "printReady")
 _GAME_READY_KEYS = ("triangleBudget", "allowNgons", "uvOneTile", "allowFloating", "allowWaste")
 
 
@@ -11684,6 +12074,11 @@ def op_mesh_quality(params):
                                to. Under unity the SM_ name, UCX_ hulls and lightmap layer rules are not held against
                                it, nearZeroTangents moves to notJudged, and a lower-case _lod is named, each from reading
                                the import back in Unity.
+      printReady (bool | {minVolumeMm3})   add `printReady` (2026-11-29): will a slicer take the mesh - open edges,
+                               non-manifold edges, bow-tie vertices, wire edges, loose vertices, flipped normals,
+                               inside-out parts, self-intersections, degenerate faces and closed parts under minVolumeMm3
+                               (default 1), each a count with the first elements and the call that fixes it; sliceable is
+                               true when there is none. Every part listed with its volume and size in mm (ops_print)
       flippedAgainst (str)     add `flippedAgainst`: the faces whose normal turned over against the same face of a
                                reference copy (the mesh before a reshape, same faces vertex for vertex) - a fold
     """
@@ -11731,6 +12126,9 @@ def op_mesh_quality(params):
     # thicknessMinCm, the caller's threshold - the tool never picks the number (thickness_report).
     thick_min = take_float(params, "thicknessMinCm")
     thick_ask = parse_thickness(params.get("thickness"), thick_min)
+    # PRINT READY (2026-11-29), read before anything is measured: will a slicer take this mesh (ops_print)
+    from .ops_print import parse_print_ready, print_ready_report  # noqa: PLC0415
+    print_ask = parse_print_ready(params.get("printReady"))
 
     # A read off mesh.polygons is STALE in edit mode - the live data is in a BMesh nobody has
     # written back. Reporting numbers from it would describe the mesh as it was before the user
@@ -11986,6 +12384,8 @@ def op_mesh_quality(params):
         out["flippedAgainst"] = flipped_report(obj, flip_ref)
     if thick_ask is not None:
         out["thickness"] = thickness_report(obj, thick_ask[0], thick_ask[1], thick_ask[2], thick_min)
+    if print_ask is not None:
+        out["printReady"] = print_ready_report(obj, print_ask)
     out.update(stale)
     out.update(shared_data_note(obj))
     return out
@@ -12033,6 +12433,16 @@ def op_recipe_game_ready(params):
                              mesh somebody already laid out by hand is destructive and silent.
       uvMethod (str)         SMART, ANGLE or BOX (1 m per tile, OBJECT space), default SMART.
 
+    THE TARGET PASS - for a mesh going to one engine, a generated one above all:
+      target (str)           unreal, unity, roblox, uefn or mobile: the triangle budget comes from that target's row of
+                             budgets.table() (a default, or the engine's own limit where one is cited), the mesh is
+                             decimated to it when over (decimate_mesh COLLAPSE, after the transforms and BEFORE the
+                             unwrap, so UVs are laid on the final mesh), and the measure step adds mesh_quality gameReady
+                             at that budget. The answer's `target` block names the budget, its source, the engine
+                             limit, the texture size and LOD ratios to use next, and the target's own check.
+      triangleBudget (int)   with target: a budget of your own in place of the default; above the engine's cited limit
+                             it is refused.
+
     THE FULL PASS - each step off unless asked for, so a call without these keys does what it always did:
       full (bool)            every step below at its default: pivot 'kind', lightmap, collision 'auto' one hull
                              per part, ueName 'auto'. Any key given beside it wins.
@@ -12060,8 +12470,30 @@ def op_recipe_game_ready(params):
     """
     reject_unknown(params, {"object", "name", "applyTransform", "unwrap", "forceUnwrap",
                             "uvMethod", "full", "kind", "pivot", "lightmap", "collision", "perPart", "maxHulls",
-                            "ueName", "module"}, "recipe_game_ready")
+                            "ueName", "module", "target", "triangleBudget"}, "recipe_game_ready")
     obj = get_object(take(params, "object", "name", required=True, kind=str), want_mesh=True)
+
+    # ---- the target pass's keys, checked BEFORE anything is changed (budgets.py owns the numbers) ----------------
+    from . import budgets as _budgets             # noqa: PLC0415 - reads ops_handoff and ops_kit, which import this file
+    target = take(params, "target", kind=str)
+    tri_budget = take_int(params, "triangleBudget", default=None)
+    target_row = None
+    if target is not None:
+        target = target.strip().lower()
+        if target not in _budgets.TARGETS:
+            raise MifOpError("target must be one of %s; got %r. NOTHING was changed."
+                             % (", ".join(_budgets.TARGETS), target))
+        target_row = _budgets.table()[target]
+        hard = _budgets.hard_triangle_limit(target)
+        if tri_budget is not None:
+            if tri_budget < 1:
+                raise MifOpError("triangleBudget is a whole number of triangles, 1 or more, got %d. NOTHING was "
+                                 "changed." % tri_budget)
+            if hard is not None and tri_budget > hard:
+                raise MifOpError("triangleBudget %d is over %s's limit of %d triangles a mesh (%s). NOTHING was "
+                                 "changed." % (tri_budget, target, hard, target_row["limit"]["source"]))
+    elif tri_budget is not None:
+        raise MifOpError("triangleBudget is read with target (the engine it is a budget for). NOTHING was changed.")
 
     do_apply = take_bool(params, "applyTransform", default=True)
     do_unwrap = take_bool(params, "unwrap", default=True)
@@ -12203,6 +12635,35 @@ def op_recipe_game_ready(params):
                     "recipe stopped at applyTransform and NOTHING was changed: %s" % exc)
     else:
         _record("applyTransform", False, "skipped - applyTransform was false")
+
+    # ---- 1a. the target's triangle budget: decimate when over, before the UVs are laid --------------------------
+    target_block = None
+    if target is not None:
+        budget = tri_budget if tri_budget is not None else target_row["triangles"]
+        tris_before = sum(len(p.vertices) - 2 for p in obj.data.polygons)
+        if tris_before > budget:
+            try:
+                dec = op_decimate_mesh({"object": obj.name, "targetTris": budget})
+            except MifOpError as exc:
+                raise _stopped("budget", exc)
+            tris_after = sum(len(p.vertices) - 2 for p in obj.data.polygons)
+            _record("budget", tris_after != tris_before, "decimated %d -> %d triangles for %s's budget of %d"
+                    % (tris_before, tris_after, target, budget))
+            if tris_after > budget:
+                recipe_concerns.append("the decimate left %d triangles, over the budget of %d (ratioAchieved %s)"
+                                       % (tris_after, budget, dec.get("ratioAchieved")))
+        else:
+            tris_after = tris_before
+            _record("budget", False, "%d triangles, within %s's budget of %d" % (tris_before, target, budget))
+        hard = _budgets.hard_triangle_limit(target)
+        target_block = {"target": target, "triangleBudget": budget,
+                        "budgetFrom": "given" if tri_budget is not None else target_row["trianglesIs"],
+                        "trianglesBefore": tris_before, "triangles": tris_after, "withinBudget": tris_after <= budget,
+                        "limit": target_row["limit"], "withinLimit": None if hard is None else tris_after <= hard,
+                        "textureMax": target_row["textureMax"], "textureIs": target_row["textureIs"],
+                        "lodRatios": target_row["lodRatios"], "check": target_row["check"]}
+        if target_row.get("lodsNote"):
+            target_block["lodsNote"] = target_row["lodsNote"]
 
     # ---- 1b. the kind, read off the baked mesh - a turned wall is a wall only once its turn is in its bounds ----
     kind = None
@@ -12362,6 +12823,8 @@ def op_recipe_game_ready(params):
     # proof" failure in a new hat: the steps ran, and whether the result is shippable is a different
     # question that only a measurement answers.
     measure = {"object": obj.name}
+    if target_block is not None:
+        measure["gameReady"] = {"triangleBudget": target_block["triangleBudget"]}
     if full_pass:
         measure.update(conventions=True, kind=kind)
         if module_cm is not None:
@@ -12395,6 +12858,8 @@ def op_recipe_game_ready(params):
         out["conventionNotes"] = conv.get("notes") or []
         out["conventionsFollowed"] = conv.get("followCount")
         out["conventionsDiffer"] = conv.get("differCount")
+    if target_block is not None:
+        out["target"] = target_block
     return out
 
 # ---------------------------------------------------------------------------
@@ -13113,6 +13578,14 @@ _UV_PACK_KEYS = ("object", "name", "uvLayer", "margin", "rotate", "equalizeByAre
                  "targetTexelDensity", "unit", "region", "marginMethod", "marginPx", "stackIdentical",
                  # a token of UV space for faces nobody sees, on a layout that is only packed (2026-11-26)
                  "hiddenFaces")
+# uv_unwrap repack's keys: uv_pack's, less the ones the unwrap gives it (its object and the layer it wrote)
+_REPACK_KEYS = frozenset(_UV_PACK_KEYS) - {"object", "name", "uvLayer"}
+
+
+def _uv_flat(layer):
+    flat = [0.0] * (2 * len(layer.data))
+    layer.data.foreach_get("uv", flat)
+    return flat
 
 
 def _stack_identical(me, name, m3):
@@ -14166,6 +14639,15 @@ def op_set_skin_vertices(params):
     try:
         bm.from_mesh(me)
         bm.verts.ensure_lookup_table()
+        if bpy.app.version >= (5, 3, 0):
+            # 5.3 STORES THE SKIN AS GENERIC POINT ATTRIBUTES (skin_modifier_radius FLOAT2, skin_modifier_root and
+            # skin_modifier_loose BOOLEAN) - not in the release notes. Adding a Skin modifier makes radius and root but
+            # not loose, and layers.skin.verify() on an existing layer adds neither, so use_loose raised "skin layer has
+            # no associated root/loose layer" (measured on 5.3.0). Both bool layers are made first; 5.2.1 and before
+            # keep the flags inside the skin layer and have no such attributes.
+            for _flag in ("skin_modifier_root", "skin_modifier_loose"):
+                if bm.verts.layers.bool.get(_flag) is None:
+                    bm.verts.layers.bool.new(_flag)
         lay = bm.verts.layers.skin.verify()
         verts = [bm.verts[i] for i in idx]
         cleared = []

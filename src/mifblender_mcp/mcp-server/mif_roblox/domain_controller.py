@@ -1,3 +1,4 @@
+# Copyright 2026 Mifsopo. All Rights Reserved.
 """Roblox controller support: whether a game's UI and actions can be driven with a gamepad, read from a live Studio.
 
 A game adds gamepad support itself; this module is the check. Roblox's console guidelines

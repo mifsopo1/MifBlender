@@ -93,7 +93,73 @@ PRINCIPLED_ALIASES = {
 # where NAME is a module-level dict literal, and refuses anything it cannot read statically - which
 # is right, because an unverifiable parameter list is where drift hides.
 SET_MATERIAL_PROPERTY_PARAMS = {"material", "name", "rename", "viewportColor", "viewportMetallic",
-                                "viewportRoughness", "subsurfaceMethod", "weathering"} | set(PRINCIPLED_ALIASES)
+                                "viewportRoughness", "subsurfaceMethod", "weathering",
+                                "baseColorFromAttribute"} | set(PRINCIPLED_ALIASES)
+
+# BASE COLOR FROM A COLOR ATTRIBUTE (2026-11-26): one Attribute node, by this name, feeding Base Color - found building
+# the material-region soft mask, where the node recipe was three calls. Re-sent, the same node is repointed.
+_ATTR_NODE = "MifAttr BaseColor"
+
+
+def _attr_plan(params, tail):
+    """baseColorFromAttribute: the attribute's name to wire, False to take the wire out, or None when not given."""
+    if params.get("baseColorFromAttribute") is None:
+        return None
+    raw = params["baseColorFromAttribute"]
+    if raw is False:
+        return False
+    if not isinstance(raw, str) or not raw.strip():
+        raise MifOpError("baseColorFromAttribute is a color attribute's name (the mesh's, as Blender's Attribute node "
+                         "reads it), or false to take the wire out again, got %r. %s" % (raw, tail))
+    if params.get("baseColor") is not None:
+        raise MifOpError("baseColor and baseColorFromAttribute both feed Base Color, and a linked input ignores its value "
+                         "- pass one. %s" % tail)
+    return raw.strip()
+
+
+def _attr_check(bsdf, plan, tail):
+    """Refuse BEFORE ANY WRITE when Base Color is driven by a node other than this op's own Attribute node."""
+    if not plan:
+        return
+    sock = _resolve_input(bsdf, "baseColor")
+    if sock is None:
+        raise MifOpError("this Blender's Principled BSDF has no Base Color input. %s" % tail)
+    if sock.is_linked and sock.links[0].from_node.name != _ATTR_NODE:
+        raise MifOpError("Base Color is LINKED to '%s' - wiring an attribute in would cut it out. Remove that link first "
+                         "(or weathering false, for a weathering chain). %s" % (sock.links[0].from_node.name, tail))
+
+
+def _attr_apply(mat, bsdf, plan):
+    """Wire (or, plan False, unwire) the Attribute node into Base Color; the reply's baseColorFromAttribute block."""
+    tree = mat.node_tree
+    node = tree.nodes.get(_ATTR_NODE)
+    sock = _resolve_input(bsdf, "baseColor")
+    if plan is False:
+        removed = node is not None
+        if node is not None:
+            tree.nodes.remove(node)
+        return {"attribute": None, "removed": removed, "baseColorLinked": bool(sock is not None and sock.is_linked)}
+    if node is None:
+        node = tree.nodes.new("ShaderNodeAttribute")
+        node.name = node.label = _ATTR_NODE
+        node.location = (bsdf.location.x - 300.0, bsdf.location.y + 120.0)
+    node.attribute_type = "GEOMETRY"
+    node.attribute_name = plan
+    if not (sock.is_linked and sock.links[0].from_node == node):
+        tree.links.new(node.outputs["Color"], sock)
+    users = [o for o in bpy.data.objects if o.type == "MESH" and any(sl.material == mat for sl in o.material_slots)]
+    found = [o.name for o in users if o.data.attributes.get(plan) is not None]
+    missing = [o.name for o in users if o.data.attributes.get(plan) is None]
+    out = {"attribute": plan, "node": node.name, "attributeType": node.attribute_type,
+           "baseColorLinked": sock.is_linked and sock.links[0].from_node == node,
+           "foundOn": found, "missingOn": missing or None}
+    if missing:
+        out["warning"] = ("%s %s no attribute '%s', so Base Color reads black there until one is added (bl_set_vertex_"
+                          "colors / a color attribute of that name)." % (", ".join(missing[:10]),
+                                                                       "has" if len(missing) == 1 else "have", plan))
+    elif not users:
+        out["note"] = "no mesh uses this material yet; the attribute is read by name from whatever mesh gets it."
+    return out
 
 # THE VIEWPORT DISPLAY PANEL (2026-10-05): Material.diffuse_color, metallic and roughness - what Solid view and an asset
 # preview show, not the shader. A linked asset was grey in Solid view with no typed way to colour it.
@@ -381,10 +447,14 @@ def op_create_material(params):
     node driving it. That is the difference between this and the early-return that used to live on
     the reuse path: that one discarded values silently while claiming success. Off by default, so
     the guard still catches the caller who meant it.
+
+    baseColorFromAttribute (2026-11-26): Base Color from a color attribute by name, through one Attribute node - see
+    set_material_properties, whose rules it shares.
     """
     reject_unknown(params, ("name", "reuse", "baseColor", "metallic", "roughness",
-                            "skipLinkedInputs", "copyFrom"), "create_material")
+                            "skipLinkedInputs", "copyFrom", "baseColorFromAttribute"), "create_material")
     name = take(params, "name", required=True, kind=str)
+    attr_plan = _attr_plan(params, "NOTHING was changed.")
     reuse = take_bool(params, "reuse", default=False)
     # COPY A MATERIAL (2026-10-04): the node tree duplicated under a new name - one material per row of a hair atlas,
     # each picking its row by its Mapping offset. Blender names the copy; the name it gave comes back.
@@ -424,7 +494,7 @@ def op_create_material(params):
         created = True
 
     bsdf = next((n for n in mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED"), None) if mat.node_tree else None
-    if bsdf is None and source is not None and not inline:
+    if bsdf is None and source is not None and not inline and not attr_plan:
         pass        # a copy keeps whatever its source was built from; only inline values need a Principled BSDF
     elif bsdf is None:
         if created:
@@ -465,12 +535,17 @@ def op_create_material(params):
                     continue
                 staged.append((prop, held, _coerce_socket(sock, prop, val)))
                 continue
+            if attr_plan is False and sock.is_linked and sock.links[0].from_node.name == _ATTR_NODE:
+                staged.append((prop, sock, _coerce_socket(sock, prop, val)))   # the value under the wire taken out
+                continue
             if skip_linked and sock.is_linked:
                 src = sock.links[0].from_node if sock.links else None
                 skipped[prop] = src.name if src else "(unknown node)"
                 continue
             _check_unlinked(sock, prop)
             staged.append((prop, sock, _coerce_socket(sock, prop, val)))
+        if attr_plan:
+            _attr_check(bsdf, attr_plan, "NOTHING was changed.")
         for prop, sock, value in staged:
             sock.default_value = value
             applied[prop] = ("%s.%s" % (sock.node.name, sock.name) if sock.node.name.startswith(_WEAR_PREFIX)
@@ -480,11 +555,14 @@ def op_create_material(params):
             bpy.data.materials.remove(mat)
         raise
 
+    attr_out = _attr_apply(mat, bsdf, attr_plan) if attr_plan is not None and bsdf is not None else None
     if source is not None:
         # THROUGH assign_id_name: a plain `mat.name = name` on 3.6 can rename the material that already held the name
         # - the copy takes the suffix on every build instead.
         assign_id_name(mat, name, bpy.data.materials)
     out = _material_json(mat)
+    if attr_out is not None:
+        out["baseColorFromAttribute"] = attr_out
     out["created"] = created
     if source is not None:
         out["copiedFrom"] = source.name
@@ -508,7 +586,7 @@ def op_create_material(params):
         out["note"] = (
             "a material with that name already existed and reuse was requested, so it was NOT "
             "recreated." + (" The values you passed were applied to it - see applied[]."
-                            if applied else " No shading values were passed, so nothing about it "
+                            if applied or attr_out else " No shading values were passed, so nothing about it "
                                             "changed."))
     elif mat.name != name:
         out["nameNote"] = ("Blender renamed this to '%s' because '%s' was already taken - new() "
@@ -613,7 +691,12 @@ def _viewport_read(mat):
 # Cycles, so bake_texture_set (BASE_COLOR, ROUGHNESS, METALLIC, NORMAL) carries the whole look to any engine.
 _WEAR_PREFIX = "MifWear"
 _WEAR_KEYS = ("edgeWear", "grime", "rust", "scratches", "roughnessVariation", "colorVariation", "scale", "seed",
-              "regions", "objects", "armature")
+              "regions", "objects", "armature", "preset")
+# PRESETS (2026-11-29, found from use): the defaults are a worn, realistic look, and grime - even at amount 0.03 -
+# left smudges on flat stylized colors. Measured on 4.4.0 (a slab with a box on it, BASE_COLOR baked at 48 px): grime
+# 0.03 alone made 22.5% of the covered texels over 5% darker; grime off with colorVariation 0, 0.09%. A preset sets the
+# defaults of the keys it names; a key given beside it wins.
+_WEAR_PRESETS = {"stylized": {"grime": False, "colorVariation": 0.0}}
 _WEAR_EDGE_KEYS = ("amount", "width", "source", "color", "roughness", "metallic", "bump")
 _WEAR_GRIME_KEYS = ("amount", "distance", "color", "roughness")
 # RUST AND SCRATCHES (2026-11-25): a worn-metal prop needed a hand-built ~30-node chain per material for them. Both are off
@@ -664,7 +747,14 @@ def _weathering_plan(raw):
     if bad:
         raise MifOpError("weathering has no %s - its keys are %s. NOTHING was changed."
                          % (", ".join(bad), ", ".join(_WEAR_KEYS)))
-    plan = {"remove": False, "given": set()}
+    preset = raw.get("preset")
+    if preset is not None:
+        if not isinstance(preset, str) or preset.strip().lower() not in _WEAR_PRESETS:
+            raise MifOpError("weathering.preset is %s (edge wear with grime off and colorVariation 0, for flat "
+                             "stylized colors), got %r. NOTHING was changed." % (", ".join(sorted(_WEAR_PRESETS)), preset))
+        preset = preset.strip().lower()
+        raw = dict(_WEAR_PRESETS[preset], **{k: v for k, v in raw.items() if k != "preset"})
+    plan = {"remove": False, "given": set(), "preset": preset}
     for key, keys in (("edgeWear", _WEAR_EDGE_KEYS), ("grime", _WEAR_GRIME_KEYS)):
         blk = raw.get(key, True)
         if blk is False or blk is None:
@@ -1720,6 +1810,12 @@ def op_set_material_properties(params):
     'MifWear_<region>' per vertex on every mesh using the material (weathering.objects narrows it), from a vertex group,
     the bones named (within radius) or a rule off the mesh's armature (weathering.armature, default its Armature
     modifier's). A region that marks nothing is refused before anything is written.
+
+    BASE COLOR FROM A COLOR ATTRIBUTE (2026-11-26): baseColorFromAttribute names a color attribute, and one Attribute node
+    ('MifAttr BaseColor', GEOMETRY) reading it feeds Base Color - re-sent, the same node is repointed; false takes it out
+    (a baseColor in the same call is the value left). Refused beside baseColor (a linked input ignores its value), beside
+    weathering, or when another node drives Base Color. The reply's baseColorFromAttribute names the meshes using the
+    material that have the attribute and warns for the ones without (they read black there).
     """
     reject_unknown(params, SET_MATERIAL_PROPERTY_PARAMS, "set_material_properties")
     mat_name = take(params, "material", "name", required=True, kind=str)
@@ -1750,18 +1846,22 @@ def op_set_material_properties(params):
     method = take(params, "subsurfaceMethod", kind=str)
     # WEATHERING (1.4): validated whole here, before any write - see _weathering_apply
     wplan = _weathering_plan(params["weathering"]) if params.get("weathering") is not None else None
-    if not wanted and new_name is None and not viewport and method is None and wplan is None:
+    attr_plan = _attr_plan(params, "NOTHING was changed.")
+    if attr_plan is not None and wplan is not None:
+        raise MifOpError("baseColorFromAttribute and weathering both rewire Base Color - send them in separate calls. "
+                         "NOTHING was changed.")
+    if not wanted and new_name is None and not viewport and method is None and wplan is None and attr_plan is None:
         raise MifOpError(
-            "no property to set. Accepted: %s, %s, subsurfaceMethod, weathering, or rename. NOTHING was changed."
-            % (", ".join(sorted(PRINCIPLED_ALIASES)), ", ".join(sorted(_VIEWPORT_MAT))))
-    if not wanted and new_name is None and method is None and wplan is None:
+            "no property to set. Accepted: %s, %s, subsurfaceMethod, weathering, baseColorFromAttribute, or rename. "
+            "NOTHING was changed." % (", ".join(sorted(PRINCIPLED_ALIASES)), ", ".join(sorted(_VIEWPORT_MAT))))
+    if not wanted and new_name is None and method is None and wplan is None and attr_plan is None:
         for attr, value in viewport.items():
             setattr(mat, attr, value)
         out = _material_json(mat)
         out["applied"] = sorted(k for k in _VIEWPORT_MAT if k in params)
         out["viewport"] = _viewport_read(mat)
         return out
-    if not wanted and method is None and wplan is None:
+    if not wanted and method is None and wplan is None and attr_plan is None:
         was = mat.name
         # the clash is refused above, so this gets the plain name; assign_id_name is the one way an ID is named here
         assign_id_name(mat, new_name, bpy.data.materials)
@@ -1809,10 +1909,14 @@ def op_set_material_properties(params):
             resolved[prop] = held
             staged[prop] = _coerce_socket(sock, prop, wanted[prop])
             continue
+        if attr_plan is False and sock.is_linked and sock.links[0].from_node.name == _ATTR_NODE:
+            staged[prop] = _coerce_socket(sock, prop, wanted[prop])     # the value under the wire this call takes out
+            continue
         _check_unlinked(sock, prop)
         staged[prop] = _coerce_socket(sock, prop, wanted[prop])
     method_id = (_enum_value_or_refuse(bsdf, "subsurface_method", method, "subsurfaceMethod")
                  if method is not None else None)
+    _attr_check(bsdf, attr_plan, "NOTHING was changed.")
     # REGION MASKS COMPUTED BEFORE THE FIRST WRITE: a region that marks nothing, a missing armature or bone refuses here
     region_masks = None
     if wplan is not None and not wplan["remove"] and wplan["regions"]:
@@ -1831,6 +1935,14 @@ def op_set_material_properties(params):
             resolved_w, size_warns = _wear_size_defaults(mat, wplan)
         wear_out = {"removed": True, "restored": restored} if wplan["remove"] else _weathering_apply(mat, bsdf, wplan)
         if not wplan["remove"]:
+            if wplan.get("preset"):
+                wear_out["preset"] = wplan["preset"]
+                resolved_w["colorVariation"] = {"value": wplan["colorVariation"],
+                                                "from": "preset %s" % wplan["preset"]
+                                                if wplan["colorVariation"] == _WEAR_PRESETS[wplan["preset"]].get(
+                                                    "colorVariation") else "given"}
+                resolved_w["grime"] = {"value": wplan["grime"] is not None,
+                                       "from": "given" if wplan["grime"] is not None else "preset %s" % wplan["preset"]}
             wear_out["resolved"] = resolved_w
             if size_warns:
                 wear_out["warnings"] = size_warns
@@ -1840,6 +1952,7 @@ def op_set_material_properties(params):
             wear_out["replacedPrevious"] = wear_out["updatedInPlace"]
     if method_id is not None:
         bsdf.subsurface_method = method_id
+    attr_out = _attr_apply(mat, bsdf, attr_plan) if attr_plan is not None else None
     for attr, value in viewport.items():
         setattr(mat, attr, value)
     was = mat.name
@@ -1853,7 +1966,10 @@ def op_set_material_properties(params):
     if new_name is not None:
         out["renamedFrom"] = was
     out["applied"] = (sorted(wanted) + (["subsurfaceMethod"] if method_id is not None else [])
+                      + (["baseColorFromAttribute"] if attr_out is not None else [])
                       + sorted(k for k in _VIEWPORT_MAT if k in params))
+    if attr_out is not None:
+        out["baseColorFromAttribute"] = attr_out
     if method_id is not None:
         out["subsurfaceMethod"] = bsdf.subsurface_method      # read back off the node
     if viewport:
@@ -1945,6 +2061,9 @@ _BAKE_TYPES = {
     # 1.4 (2026-10-30): the albedo. A Cycles DIFFUSE color bake is base color x (1 - metallic), so a worn metal's
     # bare edges bake BLACK; BASE_COLOR routes the Base Color input itself through the emission, metallic or not
     "BASE_COLOR": "EMIT",
+    # 1.5 (2026-11-29): a color attribute baked into the image through the same temporary emission - the object's own
+    # (a self-bake) or a high poly's painted colors onto the low's UVs
+    "VERTEX_COLOR": "EMIT",
     "HEIGHT": "EMIT",          # composed of three internal bakes (_bake_height)
     "_POSITION_RAW": "EMIT", "_NORMAL_WORLD": "EMIT",
 }
@@ -2371,7 +2490,7 @@ def _curvature_material():
 # from its name. POSITION is world position mapped into the baked objects' bounds (0-1 per axis, the bounds returned).
 # THICKNESS is Cycles' Ambient Occlusion node looking INSIDE the mesh (thin is dark), over thicknessDistance.
 _EMIT_ROUTE = {"CURVATURE", "METALLIC", "ALPHA", "MATERIAL_ID", "POSITION", "THICKNESS", "_POSITION_RAW",
-               "_NORMAL_WORLD", "BASE_COLOR"}
+               "_NORMAL_WORLD", "BASE_COLOR", "VERTEX_COLOR"}
 _HEIGHT_BOUNDS = [None]          # set by _bake_height around its internal position bakes (one shared box)
 
 
@@ -2429,6 +2548,11 @@ def _emit_material(kind, mat, obj, ctx, image):
         elif kind == "CURVATURE":
             geo = nt.nodes.new("ShaderNodeNewGeometry")
             nt.links.new(geo.outputs["Pointiness"], em.inputs["Color"])
+        elif kind == "VERTEX_COLOR":
+            vc = nt.nodes.new("ShaderNodeVertexColor")
+            act = obj.data.color_attributes.active_color
+            vc.layer_name = ctx.get("vertexColor") or (act.name if act is not None else "")
+            nt.links.new(vc.outputs["Color"], em.inputs["Color"])
         elif kind == "MATERIAL_ID":
             key = obj.name if ctx["idBy"] == "OBJECT" else (mat.name if mat is not None else "(no material)")
             col = _id_color(key)
@@ -2724,6 +2848,8 @@ _COLLISION_PREFIXES = ("UCX_", "UBX_", "USP_", "UCP_")
 _GEOMETRY_TYPES = {"MESH", "CURVE", "SURFACE", "FONT", "META", "CURVES", "POINTCLOUD", "VOLUME"}
 # The ray types a high-to-low AO bake turns off on the low for the bake (camera stays: the low is the bake target).
 _LOW_RAYS = ("visible_diffuse", "visible_glossy", "visible_shadow", "visible_transmission", "visible_volume_scatter")
+# the bake types whose result depends on light reaching the source (Cycles' bake types that trace lights)
+_LIT_BAKES = frozenset(("COMBINED", "DIFFUSE", "GLOSSY", "TRANSMISSION", "SHADOW"))
 
 
 def _collection_paths(scene):
@@ -2738,24 +2864,52 @@ def _collection_paths(scene):
     return out
 
 
-def bake_visibility_problems(obj, role, scene=None):
-    """Why `obj` cannot take part in a bake, in words that name the object or collection to change - [] when it can.
+def _layer_chains(obj, vl):
+    """Every LayerCollection path from the view layer's root to a collection holding `obj` - [[root]] for an object
+    linked straight to the scene collection."""
+    out = []
+
+    def walk(lc, chain):
+        chain = chain + [lc]
+        if obj.name in lc.collection.objects:
+            out.append(chain)
+        for child in lc.children:
+            walk(child, chain)
+    walk(vl.layer_collection, [])
+    return out
+
+
+def _quoted(names):
+    return ", ".join("'%s'" % n for n in sorted(set(names)))
+
+
+def bake_visibility_problems(obj, role, scene=None, selects=True):
+    """Why `obj` cannot take part in a bake, in words that name the object or collection and the call that changes it -
+    [] when it can.
 
     FOUND 2026-11-18 by three builds: a low in a collection hidden from render baked every map into Cycles' 'Object ...
     is not enabled for rendering' after a minute, and a source left hidden from a clay shot failed as Blender's raw "No
     valid selected objects". Render: the object's hide_render, or every collection path to it hidden from render.
-    Viewport: a bake selects its objects, and a hidden or excluded one cannot be selected."""
+    Viewport: a bake selects its objects, and a hidden or excluded one cannot be selected.
+
+    EACH CAUSE NAMES ITS OWN STEP: the refusal named set_object_visibility hideViewport false
+    for every viewport cause, and the eye (hiddenInViewLayer) or a hidden collection is not undone by that call.
+
+    selects False is for an object the bake only LOOKS UP by name - a cage. Measured 2026-11-26 in plain bpy, a NORMAL
+    selected-to-active bake with a cage hidden in the viewport, by the eye or from render finishes on 3.6.23 and 5.0.1;
+    a cage in an excluded collection fails on 5.0.1 ('Cage object ... not found in evaluated scene, it may be hidden').
+    So a cage is held to the view layer alone."""
     scene = scene or bpy.context.scene
     probs = []
-    if obj.hide_render:
+    if selects and obj.hide_render:
         probs.append("%s '%s' is hidden from render (hide_render) - set_object_visibility hideRender false" % (role, obj.name))
-    else:
+    elif selects:
         paths = _collection_paths(scene)
         chains = [ch for c in obj.users_collection for ch in (paths.get(c) or ([] if c != scene.collection else [[]]))]
         if chains and all(any(c.hide_render for c in ch) for ch in chains):
-            names = sorted({c.name for ch in chains for c in ch if c.hide_render})
-            probs.append("%s '%s' is in collection %s, hidden from render - clear the collection's hide_render"
-                         % (role, obj.name, ", ".join("'%s'" % n for n in names)))
+            names = [c.name for ch in chains for c in ch if c.hide_render]
+            probs.append("%s '%s' is in collection %s, hidden from render - clear the collection's hide_render "
+                         "(set_collection_visibility hideRender false)" % (role, obj.name, _quoted(names)))
     vl = bpy.context.view_layer
     # THE VIEW LAYER SYNCS LAZILY (measured 2026-11-26 on 3.6, 4.2, 5.0, 5.2): an object linked a moment ago in the
     # same call - an op that makes a mesh and bakes it - is missing from view_layer.objects until the layer updates,
@@ -2763,16 +2917,33 @@ def bake_visibility_problems(obj, role, scene=None):
     if vl.objects.get(obj.name) is None:
         vl.update()
     if vl.objects.get(obj.name) is None:
-        probs.append("%s '%s' is not in the view layer (its collection is excluded) - include the collection"
-                     % (role, obj.name))
-    elif not obj.visible_get():
-        probs.append("%s '%s' is hidden in the viewport (hide_viewport, the eye, or its collection) - a bake selects it, "
-                     "and a hidden object cannot be selected; set_object_visibility hideViewport false" % (role, obj.name))
+        excl = [lc.name for ch in _layer_chains(obj, vl) for lc in ch if lc.exclude]
+        probs.append("%s '%s' is not in the view layer (its collection is excluded) - include the collection%s"
+                     % (role, obj.name, " (set_collection_visibility exclude false on %s)" % _quoted(excl)
+                                        if excl else ""))
+    elif selects and not obj.visible_get():
+        steps = []
+        if obj.hide_viewport:
+            steps.append("set_object_visibility hideViewport false")
+        if obj.hide_get(view_layer=vl):
+            steps.append("set_object_visibility hiddenInViewLayer false")
+        chains = _layer_chains(obj, vl)
+        if chains and all(any(lc.collection.hide_viewport or lc.hide_viewport for lc in ch[1:]) for ch in chains):
+            glob = [lc.name for ch in chains for lc in ch[1:] if lc.collection.hide_viewport]
+            eye = [lc.name for ch in chains for lc in ch[1:] if lc.hide_viewport]
+            if glob:
+                steps.append("set_collection_visibility hideViewport false on collection %s" % _quoted(glob))
+            if eye:
+                steps.append("set_collection_visibility hideInViewLayer false on collection %s" % _quoted(eye))
+        probs.append("%s '%s' is hidden in the viewport - a bake selects it, and a hidden object cannot be selected; %s"
+                     % (role, obj.name, " and ".join(steps) if steps else
+                        "show it in the viewport (hide_viewport, the eye, or its collection)"))
     return probs
 
 
 def op_bake_texture(params):
-    """Bake AO / normal / diffuse and the rest into an image, and prove the image actually moved.
+    """Bake AO / normal / base color and the rest into an image, and prove the image actually moved. For an albedo map
+    bake BASE_COLOR: DIFFUSE is the lit diffuse color pass, black on a metal and darker than the base color on the rest.
 
     THE FAILURE THIS IS ARRANGED AROUND IS A SILENT SUCCESS, measured rather than assumed. With no
     ACTIVE image-texture node in the material, bpy.ops.object.bake returns {'FINISHED'} and writes
@@ -2800,7 +2971,11 @@ def op_bake_texture(params):
                             # 1.3: a color-attribute target, the ID map's key, HEIGHT's range, THICKNESS's reach
                             "target", "colorAttribute", "idBy", "heightRange", "thicknessDistance",
                             # 1.4: what a high-to-low AO bake's rays may hit, and an existing image to bake into
-                            "aoAgainst", "image", "checkIslands"),
+                            "aoAgainst", "image", "checkIslands",
+                            # 1.5: a NORMAL bake's space, and the light passes a DIFFUSE or GLOSSY bake keeps
+                            "normalSpace", "passFilter", "vertexColor",
+                            # and what a lit high-to-low bake's light rays may hit
+                            "litAgainst"),
                    "bake_texture")
     # PER PIECE (2026-10-06): pieces [{object, source, cage}] bakes each low part from its OWN high part into the one
     # image - each pass selects only that pair, so a ray from one part cannot land on a neighbour's high. explode
@@ -2842,6 +3017,33 @@ def op_bake_texture(params):
     if bake_type not in _BAKE_TYPES or (bake_type.startswith("_") and _HEIGHT_BOUNDS[0] is None):
         raise MifOpError("unknown bake type %r - use one of %s. NOTHING was baked."
                          % (raw_type, ", ".join(sorted(t for t in _BAKE_TYPES if not t.startswith("_")))))
+    # NORMAL'S SPACE AND THE LIGHT PASSES (1.5, 2026-11-29). normalSpace TANGENT (default) is the map a material's
+    # Normal Map node reads; OBJECT is Cycles' own object-space bake (+X +Y +Z into R G B); WORLD has no Cycles space and
+    # goes through the emission route, the shading normal in world space as 0.5 + 0.5 n. passFilter picks a DIFFUSE or
+    # GLOSSY bake's passes from DIRECT, INDIRECT and COLOR: [DIRECT, INDIRECT] is the light alone - a lightmap - where
+    # DIFFUSE's default, [COLOR], is the albedo times (1 - metallic).
+    normal_space = str(take(params, "normalSpace", default="TANGENT", kind=str)).upper()
+    if normal_space not in ("TANGENT", "OBJECT", "WORLD"):
+        raise MifOpError("normalSpace is TANGENT (default), OBJECT or WORLD, got %r. %s" % (params.get("normalSpace"), tail))
+    if params.get("normalSpace") is not None and bake_type != "NORMAL":
+        raise MifOpError("normalSpace is a NORMAL bake's; this is %s. %s" % (bake_type, tail))
+    if normal_space != "TANGENT":
+        clash = [k for k in ("greenChannel", "blobFix") if params.get(k) is not None]
+        if clash:
+            raise MifOpError("%s belong%s to a tangent-space normal map, and normalSpace is %s. %s"
+                             % (" and ".join(clash), "" if len(clash) > 1 else "s", normal_space, tail))
+    pass_filter = None
+    if params.get("passFilter") is not None:
+        raw_pf = params["passFilter"]
+        if bake_type not in ("DIFFUSE", "GLOSSY"):
+            raise MifOpError("passFilter picks a DIFFUSE or GLOSSY bake's passes; this is %s. %s" % (bake_type, tail))
+        if (not isinstance(raw_pf, (list, tuple)) or not raw_pf
+                or not all(isinstance(x, str) and x.upper() in ("DIRECT", "INDIRECT", "COLOR") for x in raw_pf)):
+            raise MifOpError("passFilter is a list of DIRECT, INDIRECT and COLOR (one or more), got %r. %s"
+                             % (raw_pf, tail))
+        pass_filter = {x.upper() for x in raw_pf}
+    if normal_space == "WORLD":
+        bake_type = "_NORMAL_WORLD"
     if bake_type == "HEIGHT":
         return _bake_height(params)
     for key, owner in (("heightRange", "HEIGHT"), ("thicknessDistance", "THICKNESS"), ("idBy", "MATERIAL_ID")):
@@ -2912,6 +3114,7 @@ def op_bake_texture(params):
     plan = pieces or [(obj, sources, cage)]
     hidden_probs = [p_ for low_, srcs_, _c in plan for o_, role_ in [(low_, "target")] + [(s_, "source") for s_ in srcs_]
                     for p_ in bake_visibility_problems(o_, role_)]
+    hidden_probs += [p_ for _l, _s, c_ in plan if c_ is not None for p_ in bake_visibility_problems(c_, "cage", selects=False)]
     if hidden_probs:
         raise MifOpError("a bake cannot use a hidden object: %s. %s" % ("; ".join(hidden_probs), tail))
     # THE EMISSION ROUTE PER PIECE (1.4, FOUND 2026-11-18): BASE_COLOR, METALLIC and the rest were refused with pieces,
@@ -2921,6 +3124,20 @@ def op_bake_texture(params):
     if pieces and explode is not None and bake_type in ("POSITION", "_POSITION_RAW"):
         raise MifOpError("a POSITION map is mapped into the sources' box, and explode moves every piece along X for the "
                          "bake - bake it without explode. %s" % tail)
+    # VERTEX_COLOR (1.5): the attribute every emitter (each source, or the object itself) bakes from, checked on each
+    vertex_color = take(params, "vertexColor", default=None, kind=str)
+    if vertex_color is not None and bake_type != "VERTEX_COLOR":
+        raise MifOpError("vertexColor names the color attribute a VERTEX_COLOR bake reads; this is %s. %s"
+                         % (bake_type, tail))
+    if bake_type == "VERTEX_COLOR":
+        for em_ in (sources or [low_ for low_, _s, _c in plan]):
+            cas_ = em_.data.color_attributes
+            nm_ = vertex_color or (cas_.active_color.name if cas_.active_color is not None else None)
+            if nm_ is None or cas_.get(nm_) is None:
+                raise MifOpError("'%s' has no color attribute %s (it has %s) - a VERTEX_COLOR bake reads one from %s. %s"
+                                 % (em_.name, repr(nm_) if nm_ else "(none is active)",
+                                    ", ".join(a.name for a in cas_) or "none",
+                                    "each source" if sources else "the object", tail))
     thickness = take_float(params, "thicknessDistance", default=None)
     if thickness is not None and not thickness > 0:
         raise MifOpError("thicknessDistance must be above 0 (scene units), got %g. %s" % (thickness, tail))
@@ -2955,6 +3172,18 @@ def op_bake_texture(params):
     if params.get("aoAgainst") is not None and (bake_type != "AO" or not sources):
         raise MifOpError("aoAgainst chooses what a high-to-low AO bake's rays may hit - this is %s%s. %s"
                          % (bake_type, "" if sources else " with no source", tail))
+    # A LIT BAKE FROM A SOURCE IS SHADOWED BY THE LOW: a COMBINED 4096 bake from a high came
+    # out in black blotches, because the low just inside the high and an overlapping copy blocked the light rays. litAgainst
+    # SOURCES (the default for a lit type with a source) turns every other renderable geometry object's diffuse, glossy,
+    # shadow, transmission and volume rays off for the bake - include still keeps named ones - and puts each object's
+    # exact flags back after, on failure too; SCENE keeps today's behaviour. Camera rays are left alone: the bake does
+    # not use them, and a hidden object would stop being a valid selected target.
+    lit_against = str(take(params, "litAgainst", default="SOURCES", kind=str)).upper()
+    if lit_against not in ("SOURCES", "SCENE"):
+        raise MifOpError("litAgainst is SOURCES (default) or SCENE, got %r. %s" % (params.get("litAgainst"), tail))
+    if params.get("litAgainst") is not None and (bake_type not in _LIT_BAKES or not sources):
+        raise MifOpError("litAgainst chooses what a lit high-to-low bake's light rays may hit (%s with a source) - this is "
+                         "%s%s. %s" % ("/".join(sorted(_LIT_BAKES)), bake_type, "" if sources else " with no source", tail))
     check_islands = take_bool(params, "checkIslands", default=False)
     if check_islands and target == "COLOR_ATTRIBUTE":
         raise MifOpError("checkIslands reads the image's UV islands, and target COLOR_ATTRIBUTE writes the mesh. %s" % tail)
@@ -3234,7 +3463,7 @@ def op_bake_texture(params):
     kept = baked | set(include)
     one_object = not pieces and not sources
     ao_sources = bake_type == "AO" and bool(sources) and ao_against == "SOURCES"
-    hidden, rays_off = [], []
+    hidden, rays_off, lit_hidden = [], [], []
     try:
         for o in scene.objects:
             if o in kept or o.hide_render:
@@ -3249,13 +3478,25 @@ def op_bake_texture(params):
                 rays_off.append((low_, was))
                 for a in was:
                     setattr(low_, a, False)
+        if bake_type in _LIT_BAKES and sources and lit_against == "SOURCES":
+            source_set = {o for _l, srcs, _c in plan for o in srcs}
+            for o in scene.objects:
+                if o in source_set or o in include or o.type not in _GEOMETRY_TYPES or o.hide_render:
+                    continue
+                was = {a: getattr(o, a) for a in _LOW_RAYS if hasattr(o, a)}
+                if not any(was.values()):
+                    continue
+                rays_off.append((o, was))
+                lit_hidden.append(o.name)
+                for a in was:
+                    setattr(o, a, False)
         if bake_type in _EMIT_ROUTE:
             # THE EMITTERS: the sources of a high-to-low bake, else the object itself - whose temporary materials then
             # carry the bake target, since the slot it renders is the one the bake writes through
             self_bake = not sources
             emitters = sources if sources else [low_ for low_, _s, _c in plan]
             box = _HEIGHT_BOUNDS[0] or _world_box(emitters)
-            emit_ctx.update({"bounds": box, "idBy": id_by,
+            emit_ctx.update({"bounds": box, "idBy": id_by, "vertexColor": vertex_color,
                              "thickness": thickness if thickness is not None else max(max(box[1]), 1e-3) * 0.25})
             for src in emitters:
                 if not src.material_slots:
@@ -3378,11 +3619,15 @@ def op_bake_texture(params):
                                                   else max_ray)
                 if pcage is not None:
                     kwargs["cage_object"] = pcage.name
-            if bake_type == "NORMAL":
+            if bake_type == "NORMAL" and normal_space == "OBJECT":
+                kwargs.update(normal_space="OBJECT", normal_r="POS_X", normal_g="POS_Y", normal_b="POS_Z")
+            elif bake_type == "NORMAL":
                 kwargs["normal_space"] = "TANGENT"
                 kwargs["normal_g"] = "NEG_Y" if green == "DIRECTX" else "POS_Y"
             if bake_type == "DIFFUSE":
-                kwargs["pass_filter"] = {"COLOR"}
+                kwargs["pass_filter"] = pass_filter or {"COLOR"}
+            elif pass_filter:
+                kwargs["pass_filter"] = pass_filter
             if target == "COLOR_ATTRIBUTE":
                 kwargs["target"] = "VERTEX_COLORS"
             if masks is not None:
@@ -3566,8 +3811,16 @@ def op_bake_texture(params):
                                                                               " (%s)" % e["material"] if e["material"]
                                                                               else "")
                                                           for e in island_cov["empty"][:8])))
+    # A DIFFUSE COLOR BAKE IS NOT THE ALBEDO (FOUND 2026-11-29 from use; measured on 4.4.0): base color 0.8 baked 0.768
+    # on a dielectric - the specular layer's share comes off - and 0 on a metal, where BASE_COLOR baked 0.8 on both. A
+    # warning, not a refusal: DIFFUSE is the right pass for a lightmap (passFilter DIRECT, INDIRECT) and for the lit
+    # diffuse color itself, so the call is valid; what it is not is an albedo map.
+    if bake_type == "DIFFUSE" and "COLOR" in (pass_filter or {"COLOR"}):
+        warnings.append("DIFFUSE with the COLOR pass is the lit diffuse color - base color x (1 - metallic), less the "
+                        "specular layer's share - not the albedo: a metal bakes black and other surfaces darker. For "
+                        "an albedo (base color) map bake BASE_COLOR.")
     normal_check = None
-    if bake_type == "NORMAL":
+    if bake_type == "NORMAL" and normal_space == "TANGENT":
         normal_check = _normal_check(image, plan, masks, written_all, sources, probes)
         warnings += normal_check.pop("warnings")
     blob_stats = fix_normal_blobs(image, *blob_rule) if blob_rule is not None else None
@@ -3606,7 +3859,9 @@ def op_bake_texture(params):
 
     result = {
         "object": obj.name,
-        "bakeType": bake_type,
+        "bakeType": "NORMAL" if bake_type == "_NORMAL_WORLD" else bake_type,
+        "normalSpace": normal_space if bake_type in ("NORMAL", "_NORMAL_WORLD") else None,
+        "passFilter": sorted(pass_filter or ({"COLOR"} if bake_type == "DIFFUSE" else ())) or None,
         "image": image.name,
         # WHICH TRANSFER THE FILE CARRIES. A normal or roughness map written as sRGB is wrong in
         # every engine and looks fine to the eye, so the caller is told rather than left to assume.
@@ -3635,7 +3890,7 @@ def op_bake_texture(params):
         "sources": [o.name for o in sources] or None,
         "extrusion": (extrusion if extrusion is not None else (0.01 if cage is None else None)) if sources else None,
         "maxRayDistance": max_ray, "cage": cage.name if cage is not None else None,
-        "greenChannel": (green or "OPENGL") if bake_type == "NORMAL" else None,
+        "greenChannel": (green or "OPENGL") if bake_type == "NORMAL" and normal_space == "TANGENT" else None,
         "blobFix": dict(zip(("maxTiltDeg", "minBlobPx"), blob_rule), **blob_stats) if blob_rule else None,
         "pieces": piece_rows or None, "explode": explode,
         "piecesSeconds": pieces_seconds if pieces else None,
@@ -3645,7 +3900,9 @@ def op_bake_texture(params):
         # What the rays could not hit: every other geometry object for a one-object bake, collision meshes always.
         "excluded": len(hidden), "excludedNames": [o.name for o in hidden][:40],
         "aoAgainst": ao_against if bake_type == "AO" and sources else None,
-        "lowRaysOff": [lo_.name for lo_, _w in rays_off] or None,
+        "litAgainst": lit_against if bake_type in _LIT_BAKES and sources else None,
+        "lightRaysOff": lit_hidden or None,
+        "lowRaysOff": [lo_.name for lo_, _w in rays_off if lo_.name not in lit_hidden] or None,
         "included": [o.name for o in include] or None,
     }
     if bake_type in _EMIT_ROUTE:
@@ -3660,6 +3917,8 @@ def op_bake_texture(params):
                                         "encoding": "(world position - min) / size, per axis"}
         if bake_type == "THICKNESS":
             result["thicknessDistance"] = round(emit_ctx["thickness"], 6)
+        if bake_type == "VERTEX_COLOR":
+            result["vertexColor"] = vertex_color or "each emitter's active color attribute"
     if len(created_materials) > 1:
         result["createdMaterials"] = created_materials
     if note_renamed:
@@ -3703,18 +3962,34 @@ def op_assign_material_to_faces(params):
     no polygon uses that slot, unlike an empty `faces` list: asking for nothing is a
     request, but believing faces live on an empty slot is a wrong assumption about the
     mesh, and changed:0 would let it pass as success.
+
+    `material` (FOUND 2026-11-26) takes a material BY NAME instead of `slot`: the first slot holding it, or a slot
+    appended to the mesh's materials when none does (slotAdded) - a caller no longer reads object_info's materialSlots
+    to find an index first. Every refusal fires before that slot is added.
     """
-    reject_unknown(params, ("object", "name", "slot", "slotIndex", "faces", "fromSlot"),
+    reject_unknown(params, ("object", "name", "slot", "slotIndex", "material", "faces", "fromSlot"),
                    "assign_material_to_faces")
     obj = get_object(take(params, "object", "name", required=True), want_mesh=True)
-    slot = take_int(params, "slot", "slotIndex", required=True)
+    slot = take_int(params, "slot", "slotIndex", default=None)
+    mat_name = take(params, "material", default=None, kind=str)
     mesh = obj.data
-
-    if not obj.material_slots:
+    if (slot is None) == (mat_name is None):
+        raise MifOpError(
+            "pass slot (an index into '%s''s material slots) OR material (a material by name, its slot added when "
+            "the object has none holding it), not %s. NOTHING was changed."
+            % (obj.name, "both" if slot is not None else "neither"))
+    mat = None
+    if mat_name is not None:
+        mat = bpy.data.materials.get(mat_name)
+        if mat is None:
+            have = sorted(m.name for m in bpy.data.materials)[:25]
+            raise MifOpError("no material named '%s'. Present: %s. NOTHING was changed."
+                             % (mat_name, ", ".join(have) or "(none)"))
+    elif not obj.material_slots:
         raise MifOpError(
             "'%s' has no material slots, so there is nothing to assign to. set_material_slots "
-            "creates them." % obj.name)
-    if slot < 0 or slot >= len(obj.material_slots):
+            "creates them, or pass material by name to add its slot." % obj.name)
+    if mat is None and (slot < 0 or slot >= len(obj.material_slots)):
         raise MifOpError(
             "slot %d is out of range - '%s' has %d slot(s) (0..%d). Faces store the slot INDEX, "
             "so an out-of-range one would render as the last slot with no error at all."
@@ -3770,6 +4045,15 @@ def op_assign_material_to_faces(params):
                 "looking assigned when it is not." % (bad[:10], total, total - 1))
         targets = faces
 
+    added = False
+    if mat is not None:
+        held = [i for i, s_ in enumerate(obj.material_slots) if s_.material == mat]
+        if held:
+            slot = held[0]
+        else:
+            # THE MESH'S LIST, as set_material_slots writes it: every object using this mesh gains the slot too.
+            mesh.materials.append(mat)
+            slot, added = len(obj.material_slots) - 1, True
     changed = 0
     for i in targets:
         if mesh.polygons[i].material_index != slot:
@@ -3785,6 +4069,7 @@ def op_assign_material_to_faces(params):
         "slot": slot,
         "slotMaterial": (obj.material_slots[slot].material.name
                          if obj.material_slots[slot].material else None),
+        "slotAdded": added if mat is not None else None,
         # len(targets), NOT the mesh size. `faces is None` is true on the fromSlot branch
         # too, where targets is only the polygons currently on that slot - so moving 12
         # faces off a slot on a 121-polygon mesh reported requested:121 changed:12 and read
@@ -4548,7 +4833,7 @@ def _enum_or_refuse(holder, attr, value, label):
 
 _MATSET_KEYS = {"material", "name", "blendMethod", "shadowMethod", "backfaceCulling",
                 "alphaThreshold", "screenRefraction", "displacementMethod", "surfaceRenderMethod",
-                "transparentShadow", "raytraceRefraction"}
+                "transparentShadow", "raytraceRefraction", "passIndex"}
 
 # param -> (real property name, which builds have it)
 #
@@ -4575,11 +4860,15 @@ _MATSET_MAP = {
     "surfaceRenderMethod":  ("surface_render_method", "4.2 and later"),
     "transparentShadow":    ("use_transparent_shadow", "4.2 and later"),
     "raytraceRefraction":   ("use_raytrace_refraction", "4.2 and later"),
+    # THE MATERIAL'S PASS INDEX (2026-11-29): Cycles writes it to the Material Index pass, which the compositor's ID Mask
+    # node cuts by - read by nothing and writable by nothing until now
+    "passIndex":            ("pass_index", "every build"),
 }
 _MATSET_BOOL = {"backfaceCulling", "screenRefraction", "transparentShadow", "raytraceRefraction"}
 _MATSET_FLOAT = {"alphaThreshold"}
+_MATSET_INT = {"passIndex"}
 # THE ONE KEY CYCLES READS - see inertUnderThisEngine in op_set_material_settings.
-_MATSET_CYCLES_READS = {"displacementMethod"}
+_MATSET_CYCLES_READS = {"displacementMethod", "passIndex"}
 
 
 def op_set_material_settings(params):
@@ -4625,6 +4914,7 @@ def op_set_material_settings(params):
       surfaceRenderMethod (str)  DITHERED | BLENDED - 4.2 and later
       transparentShadow (bool)   4.2 and later
       raytraceRefraction (bool)  4.2 and later
+      passIndex (int)            0-32767: the Material Index pass value Cycles writes (the compositor's ID Mask cuts by it)
     """
     reject_unknown(params, _MATSET_KEYS, "set_material_settings")
     want = take(params, "material", "name", required=True, kind=str)
@@ -4674,6 +4964,11 @@ def op_set_material_settings(params):
             value = take_bool(params, key, default=True)
         elif key in _MATSET_FLOAT:
             value = take_float(params, key)
+        elif key in _MATSET_INT:
+            value = take_int(params, key)
+            if not 0 <= value <= 32767:
+                raise MifOpError("passIndex is a whole number 0-32767 (the range of material.pass_index), got %r. "
+                                 "NOTHING was changed." % (raw,))
         else:
             # AN ENUM, VALIDATED AGAINST ITS OWN ITEMS so the refusal names what this build offers
             # rather than letting RNA raise a TypeError about types.

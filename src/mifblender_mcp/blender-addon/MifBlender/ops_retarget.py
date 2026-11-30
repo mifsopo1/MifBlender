@@ -93,9 +93,41 @@ def _auto_map(src, tgt):
 
 # --------------------------------------------------------------------------------------------- retarget_action
 
+_MAP_ONLY_EXTRA = ("action", "frameRange", "newAction", "rootBone", "sourceRoot", "rootScale", "assign", "sampleFrames")
+
+
+def _map_only(src, tgt, params, tail):
+    """retarget_action mapOnly (2026-11-29): the bone map AUTO makes (or the map given, checked) and the bones left
+    out on each side - no action needed, nothing baked or written. The map a retarget would use, to read or correct
+    before it runs."""
+    stray = [k for k in _MAP_ONLY_EXTRA if params.get(k) is not None]
+    if stray:
+        raise MifOpError("mapOnly reads the map and bakes nothing, so %s do%s nothing here. %s"
+                         % (", ".join(stray), "es" if len(stray) == 1 else "", tail))
+    raw_map = params.get("map", "AUTO")
+    if isinstance(raw_map, str) and raw_map.upper() == "AUTO":
+        bone_map, how = _auto_map(src, tgt), "AUTO"
+    elif isinstance(raw_map, dict) and raw_map:
+        bad = [(t, s) for t, s in raw_map.items() if tgt.data.bones.get(t) is None or not isinstance(s, str)
+               or src.data.bones.get(s) is None]
+        if bad:
+            raise MifOpError("map pairs name bones the armatures do not have (target: source): %s. %s" % (bad[:10], tail))
+        bone_map, how = dict(raw_map), "explicit"
+    else:
+        raise MifOpError("map is {targetBone: sourceBone} or 'AUTO'. %s" % tail)
+    used = {}
+    for t, s_ in bone_map.items():
+        used.setdefault(s_, []).append(t)
+    return {"source": src.name, "target": tgt.name, "mapOnly": True, "map": how, "boneMap": dict(sorted(bone_map.items())),
+            "mapped": len(bone_map), "targetBones": len(tgt.data.bones), "sourceBones": len(src.data.bones),
+            "unmappedTarget": sorted(b.name for b in tgt.data.bones if b.name not in bone_map)[:200],
+            "unmappedSource": sorted(set(b.name for b in src.data.bones) - set(bone_map.values()))[:200],
+            "sourceUsedTwice": {k: v for k, v in sorted(used.items()) if len(v) > 1}}
+
+
 _RT_KEYS = ("source", "target", "action", "map", "frameRange", "newAction", "rootBone", "sourceRoot", "rootScale",
              "assign", "sampleFrames", "mode", "fbx", "fbxOptions", "keepSource", "translation", "translationTree",
-             "skeleton", "reference", "referenceSpace")
+             "skeleton", "reference", "referenceSpace", "mapOnly")
 _RT_UNREAL_ONLY = ("fbx", "fbxOptions", "keepSource", "translation", "translationTree", "skeleton", "reference",
                    "referenceSpace")
 _RT_WORLD_ONLY = ("rootBone", "sourceRoot", "rootScale")
@@ -121,6 +153,8 @@ def op_retarget_action(params):
       sampleFrames (int)       frames the error is measured at (default 8)
       mode (str)               WORLD (default, below) | UNREAL (1.4): the clip played the way Unreal plays it on a mesh of
                                the same skeleton - see _retarget_unreal
+      mapOnly (bool)           (2026-11-29) only the map: AUTO's (or map's, checked), the unmapped bones of each
+                               side and any source bone mapped twice - no action needed, nothing baked
     REST-POSE COMPENSATION: each mapped bone takes the source bone's WORLD rotation change from ITS rest, applied to the
     target bone's own rest - so an A-pose clip plays on a T-pose rig. Unmapped target bones keep their rest. Reply per
     mapped bone: the largest world-rotation difference between what the target shows and what the source asked, in
@@ -133,6 +167,8 @@ def op_retarget_action(params):
         raise MifOpError("mode is WORLD (default: rest-pose difference compensated) or UNREAL (the clip's local "
                          "rotations played as Unreal plays them), got %r. %s" % (params.get("mode"), tail))
     if mode == "UNREAL":
+        if params.get("mapOnly") is not None:
+            raise MifOpError("mapOnly reads mode WORLD's map; UNREAL plays the clip by bone name. %s" % tail)
         return _retarget_unreal(params, tail)
     stray = [k for k in _RT_UNREAL_ONLY if params.get(k) is not None]
     if stray:
@@ -142,6 +178,8 @@ def op_retarget_action(params):
     tgt = _armature(take(params, "target", required=True, kind=str), tail, "target")
     if src is tgt:
         raise MifOpError("source and target are one armature. %s" % tail)
+    if take_bool(params, "mapOnly", default=False):
+        return _map_only(src, tgt, params, tail)
     require_editable(tgt, "animate")
     act_name = take(params, "action", default=None, kind=str)
     if act_name is not None:

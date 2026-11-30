@@ -800,16 +800,20 @@ def _blend_frame(obj, layer, a, b, num, t, ktype):
     return new
 
 
+def _frame_strokes(obj, fr):
+    """A keyframe's strokes on either generation: frame.drawing.strokes on v3, frame.strokes on legacy (build_road's
+    sketch reads them too)."""
+    return fr.drawing.strokes if _is_v3(obj) else fr.strokes
+
+
 def _stroke_shape(obj, fr):
-    strokes = fr.drawing.strokes if _is_v3(obj) else fr.strokes
-    return [len(s.points) for s in strokes]
+    return [len(s.points) for s in _frame_strokes(obj, fr)]
 
 
 def _stroke_detail(obj, fr, mw, limit, used):
     """Each stroke of a keyframe with its points - the read half of draw_grease_pencil_strokes (1.3 gap audit)."""
     rows = []
-    strokes = fr.drawing.strokes if _is_v3(obj) else fr.strokes
-    for si, s in enumerate(strokes):
+    for si, s in enumerate(_frame_strokes(obj, fr)):
         pts = []
         for p in s.points:
             if used[0] >= limit:
@@ -1255,7 +1259,8 @@ _EDIT_KEYS = ("object", "layer", "frame", "strokes", "action", "settings")
 _EDIT_ACTIONS = {"SIMPLIFY": ("distance",), "SMOOTH": ("iterations", "factor"), "SUBDIVIDE": ("cuts",),
                  "MERGE_BY_DISTANCE": ("threshold",), "SET_THICKNESS": ("value",), "SET_OPACITY": ("value",),
                  "SET_CAPS": ("start", "end"), "CYCLICAL": ("value",), "SWITCH_DIRECTION": (), "JOIN": (),
-                 "REPROJECT": ("surface", "offset"), "SEPARATE": (), "OUTLINE": ("radius", "offsetFactor")}
+                 "REPROJECT": ("surface", "offset"), "SEPARATE": (), "OUTLINE": ("radius", "offsetFactor"),
+                 "SET_MATERIAL": ("material",)}
 
 
 def _read_stroke(s, v3):
@@ -1332,6 +1337,9 @@ def op_edit_grease_pencil_strokes(params):
                   normal
         SEPARATE - the chosen strokes to a new object (4.3+)
         OUTLINE {radius, offsetFactor} - Blender's outline (5.0+)
+        SET_MATERIAL {material} - the strokes drawn with that Grease Pencil material, added to the object's materials
+                  when it is not there (2026-11-29: draw_grease_pencil_strokes set a stroke's material once, and
+                  nothing changed it after)
     Reply: generation, per stroke the points before and after, and the frame's strokes and points before and after.
     """
     tail = _CHANGED
@@ -1469,6 +1477,22 @@ def op_edit_grease_pencil_strokes(params):
             else:
                 s.line_width = int(round(val))
         out["thickness"] = {"value": val, "unit": "metres (point radius)" if v3 else "pixels (line_width)"}
+    elif action == "SET_MATERIAL":
+        mname = st.get("material")
+        if not isinstance(mname, str) or not mname:
+            raise MifOpError("SET_MATERIAL needs settings.material: a Grease Pencil material's name. %s" % tail)
+        mat = bpy.data.materials.get(mname)
+        if mat is None:
+            raise MifOpError("no material named '%s'. %s" % (mname, tail))
+        if mat.grease_pencil is None:
+            raise MifOpError("'%s' has no Grease Pencil data, so a stroke cannot draw with it - "
+                             "set_grease_pencil_material gives it some. %s" % (mname, tail))
+        had = mname in [m.name for m in obj.data.materials if m is not None]
+        slot = _slot_of(obj, mat)
+        for i in idx:
+            strokes[i].material_index = slot
+        out["material"] = {"name": mat.name, "index": slot, "addedToObject": not had,
+                           "strokes": [{"stroke": i, "materialIndex": int(strokes[i].material_index)} for i in idx]}
     elif action == "SET_CAPS":
         want = {}
         for k in ("start", "end"):

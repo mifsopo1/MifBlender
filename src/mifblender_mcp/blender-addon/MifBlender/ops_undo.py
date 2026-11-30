@@ -35,24 +35,67 @@ from .ops_common import MifOpError, reject_unknown, take_int
 # images it loads. Everything NOT listed here pushes a step: a redundant step costs one slot of 32, a missing one
 # loses a write on the next undo.
 READ_ONLY_OPS = frozenset({
-    "audit_placement", "call_log", "closest_point_on_mesh", "compare_to_reference", "compositor_info",
+    "audit_placement", "call_log", "retopo_ring_report", "closest_point_on_mesh", "compare_to_reference", "compositor_info", "curve_measure",
+    "audit_placement", "call_log", "closest_point_on_mesh", "compare_to_reference", "compositor_info", "curve_bend_check", "curve_measure",
     "describe_material", "describe_op", "evaluate_at_frame", "face_info", "file_info", "gen_status", "image_stats",
     "list_actions", "list_animation_data",
     "list_bones", "list_cameras", "list_collections", "list_constraints", "list_custom_properties", "list_group_nodes",
     "artifact_inventory", "list_images", "list_keyframes", "list_lights", "list_markers", "list_materials", "list_modifiers",
     "list_node_groups", "list_objects", "list_particles", "list_previews", "list_scenes", "list_shape_keys",
     "list_vertex_groups",
-    "list_view_layers", "list_worlds", "mesh_quality", "mesh_stats", "object_info", "objects_overlap", "physics_info",
-    "ping", "ray_cast", "render_info", "render_status", "scene_info", "uv_info", "vertex_info", "world_info",
+    "list_view_layers", "list_worlds", "camera_frustum_check", "light_exposure_meter", "material_pbr_check",
+    "material_texture_audit", "material_complexity_report", "material_uv_usage", "node_group_input_usage", "mesh_quality", "mesh_stats", "object_info", "objects_overlap", "physics_info",
+    "list_view_layers", "list_worlds", "camera_frustum_check", "camera_occlusion_report", "light_exposure_meter", "light_linking_report",
+    "light_power_budget", "world_ambient_probe", "material_pbr_check",
+    "material_texture_audit", "mesh_quality", "mesh_stats", "object_info", "objects_overlap", "physics_info",
+    "ping", "print_overhangs", "print_wall_thickness", "ray_cast", "render_info", "render_status", "scene_info", "uv_info", "vertex_info", "world_info",
+    "uv_overlap_report",
+    "select_boundary_loop", "select_by_attribute", "select_by_vertex_group", "select_grow_shrink", "select_linked", "select_mirror",
+    "select_random", "select_shortest_path", "select_similar",
+    "mesh_diff", "modifier_cost", "node_graph_cost", "diff_node_graphs",
+    "ping", "print_overhangs", "print_wall_thickness", "ray_cast", "render_info", "render_status",
+    "scene_dependency_report", "scene_info", "scene_name_collision_report", "scene_scale_audit", "scene_stats",
+    "scene_transform_audit", "scene_unused_report", "uv_info", "vertex_info", "world_info",
+    "ping", "print_overhangs", "print_wall_thickness", "ray_cast", "render_info", "rigid_body_overlap_report", "render_status", "scene_info", "uv_info", "vertex_info", "vse_gap_report", "vse_sync_check", "world_info",
+    "ping", "print_overhangs", "print_wall_thickness", "ray_cast", "render_info", "rigid_body_overlap_report", "render_status", "scene_info", "uv_info", "vertex_info", "vse_gap_report", "world_info",
+    "anim_foot_slide_report", "anim_pose_diff",
+    "cloth_intersection_report", "fluid_domain_report", "render_noise_report", "sim_cache_report", "sim_stability_check", "ik_chain_report",
+    "list_addons", "memory_report", "performance_profile",
+    "anim_audit", "driver_diagnose", "ping", "print_overhangs", "print_wall_thickness", "ray_cast", "render_info", "render_status", "rig_audit", "rig_weight_report", "scene_info", "shape_key_delta_report", "uv_info", "vertex_info", "world_info",
+    "anim_audit", "driver_diagnose", "ping", "print_overhangs", "print_wall_thickness", "ray_cast", "render_info", "render_status", "rig_audit", "rig_deform_test", "rig_skeleton_profile", "rig_weight_report", "scene_info", "shape_key_delta_report", "uv_info", "vertex_info", "world_info",
+    "file_recover", "gltf_validate", "unity_humanoid_check", "usd_stage_report",
+    "addon_conflict_check", "file_diff",
+    "list_exr_layers",
+    "scene_keyframe_summary",
+    "modifier_order_audit", "lod_chain_report", "collision_hull_check",
+    # a timed-out call's record, read (2026-11-29): answered on the socket thread, and through describe_op or a batch here
+    "request_status",
 })
-# The undo ops themselves move through the stack; pushing after them would erase the redo they just made.
-UNDO_OPS = frozenset({"undo", "redo", "undo_history"})
+# STATUS POLLS OF AN OP THAT ALSO WRITES (FOUND 2026-11-29 from use: every bake status poll pushed an undo step, so
+# polling a bake filled Blender's 32 steps with nothing). bake_texture_set and recipe_detail_bake START a job and, called
+# with that one key alone, read its status - so READ_ONLY_OPS, which goes by op name, cannot hold them. A call whose
+# only key is the one named here pushes no step and counts no write, unless the poll itself writes: the poll that sees
+# the job finish builds the baked material (and draws a detail bake's stitches) in this session, and calls poll_writes()
+# first, so that one keeps its step.
+STATUS_POLLS = {"bake_texture_set": "jobId", "recipe_detail_bake": "jobId"}
+_POLL = {"active": False, "wrote": False}
+# The undo ops themselves move through the stack; pushing after them would erase the redo they just made. undo_settings
+# writes two preferences, not the scene: a step after it would spend a slot on nothing and end the redo history.
+UNDO_OPS = frozenset({"undo", "redo", "undo_history", "undo_settings"})
+# OPS WHOSE ONLY EFFECT IS A FILE ON DISK (2026-11-29): they read the scene and write a file, so they are neither a write
+# to count nor a step to push. render_farm_job counted one, so the session read as unsaved right after it and the next
+# render offload (which reads render_farm_job's unsavedChanges) refused a file saved a moment before. Not READ_ONLY_OPS:
+# those also mark the MCP tool read-only (gen_tool_access), and a file written is not read-only.
+FILE_ONLY_OPS = frozenset({"render_farm_job"})
 # A FILE LOAD REPLACES THE STACK. After it the next write pushes a fresh base.
 RESETS_STACK = frozenset({"open_file"})
 # WHAT UNDO CANNOT TAKE BACK: files written to disk and renders. Named in the response when one is in the range undone.
-EXTERNAL_EFFECTS = frozenset({"export_mesh", "export_scene", "save_file", "render_still", "render_animation",
+EXTERNAL_EFFECTS = frozenset({"export_mesh", "export_scene", "save_file", "render_still", "render_animation", "render_batch",
                               "bake_texture", "gen_image", "gen_texture", "gen_mesh", "gen_asset", "mixdown_audio",
-                              "extract_audio"})
+                              "extract_audio", "asset_bundle", "asset_catalog", "io_roundtrip_check",
+                              "uefn_marker_manifest", "render_farm_job", "vse_export_edl",
+                              "pose_json", "action_json", "layout_json",
+                              "vse_export_subtitles"})
 
 _STATE = {"based": False, "journal": [], "cursor": 0, "skipped": None, "writes": 0, "dropped": 0, "unrecorded": 0}
 # "unrecorded" counts the calls that changed the scene with no undo step holding them (recording off, a push skipped
@@ -178,9 +221,39 @@ def _extension_read(endpoint):
     return extensions.undo_class(endpoint) == "read"
 
 
+def status_poll(endpoint, params):
+    """True for a call that only reads a job's status (STATUS_POLLS): the op's poll key and nothing else."""
+    key = STATUS_POLLS.get(endpoint)
+    return key is not None and isinstance(params, dict) and set(params) == {key}
+
+
+def begin_poll(endpoint, params):
+    """server.py, before the call: arm the poll flag. True when this call is a status poll."""
+    _POLL.update(active=status_poll(endpoint, params), wrote=False)
+    return _POLL["active"]
+
+
+def poll_writes(endpoint):
+    """Called by a status poll right before it writes into the session (the baked material): the step it then needs,
+    with the base step first when the stack has none yet."""
+    if _POLL["active"] and not _POLL["wrote"]:
+        _POLL["wrote"] = True
+        before_write(endpoint)
+
+
+def end_poll():
+    """server.py, after the call: (was a poll, the poll wrote). Disarms the flag."""
+    out = (_POLL["active"], _POLL["wrote"])
+    _POLL.update(active=False, wrote=False)
+    return out
+
+
 def before_write(endpoint):
     """Called by server.py before a call that can change the scene: the base step, once per stack."""
-    if endpoint in READ_ONLY_OPS or endpoint in UNDO_OPS or _STATE["based"] or _extension_read(endpoint):
+    if _POLL["active"] and not _POLL["wrote"]:
+        return                                  # a status poll: poll_writes() bases the stack if it comes to write
+    if (endpoint in READ_ONLY_OPS or endpoint in UNDO_OPS or endpoint in FILE_ONLY_OPS or _STATE["based"]
+            or _extension_read(endpoint)):
         return
     if not recording()[0]:
         return
@@ -200,6 +273,8 @@ def after_write(endpoint, label=None, result=None, refused=False):
     atomicNote says, since whether undo can take a batch back depends on it."""
     if endpoint in UNDO_OPS or endpoint in READ_ONLY_OPS or _extension_read(endpoint):
         return False, "%s changes nothing an undo step would hold" % endpoint
+    if endpoint in FILE_ONLY_OPS:
+        return False, "%s writes a file and changes nothing in the scene" % endpoint
     if endpoint in RESETS_STACK:
         if result is not None:
             reset()
@@ -360,10 +435,69 @@ def op_undo_history(params):
                      "not listed here - undo walks back through them in the order they happened.")}
 
 
+_UNDO_PREFS = (("steps", "undo_steps"), ("memoryLimitMB", "undo_memory_limit"))
+
+
+def op_undo_settings(params):
+    """Read or set how much undo Blender keeps: the step count and the memory limit, in one call.
+
+    params (each optional; none reads):
+      steps (int)           preferences.edit.undo_steps - how many steps back Blender keeps (32 by default)
+      memoryLimitMB (int)   preferences.edit.undo_memory_limit - the stack's ceiling in MB, 0 for none (the default)
+    The ranges are this build's own (5.0.1: steps 0-256, memoryLimitMB 0 and up); a value outside one is refused, and
+    both are checked before either is written.
+
+    RUNTIME STATE, NEVER SAVED BY THIS CALL (FOUND 2026-11-26 measuring a SUBSURF's evaluated size: the stack's count and
+    ceiling are part of what a heavy edit costs, and nothing read or set them). Both are preferences, and Blender writes
+    dirty preferences to userpref.blend on quit when Auto-Save Preferences is on. So the preferences' dirty flag is put
+    back to what it was before the write: this call alone never makes Blender save them. The values hold until Blender
+    quits; a preferences save afterwards - by the person, or the auto-save when something else made them dirty - keeps
+    them. Reply: before, after, changed, preferencesDirty, autoSavePreferences and a note saying so.
+    """
+    reject_unknown(params, {"steps", "memoryLimitMB"}, "undo_settings")
+    prefs = bpy.context.preferences
+    edit = getattr(prefs, "edit", None)
+    if edit is None or not all(hasattr(edit, a) for _k, a in _UNDO_PREFS):
+        raise MifOpError("this Blender (%s) has no preferences.edit.undo_steps / undo_memory_limit to read. NOTHING was "
+                         "changed." % bpy.app.version_string)
+
+    def read():
+        return {k: int(getattr(edit, a)) for k, a in _UNDO_PREFS}
+
+    plan = []
+    for key, attr in _UNDO_PREFS:
+        if params.get(key) is None:
+            continue
+        value = take_int(params, key)
+        prop = edit.bl_rna.properties[attr]
+        lo, hi = int(prop.hard_min), int(prop.hard_max)
+        if not lo <= value <= hi:
+            raise MifOpError("%s is %d to %d on this Blender (%s), got %d. NOTHING was changed."
+                             % (key, lo, hi, bpy.app.version_string, value))
+        plan.append((attr, value))
+    before = read()
+    was_dirty = bool(getattr(prefs, "is_dirty", False))
+    for attr, value in plan:
+        setattr(edit, attr, value)
+    if plan and hasattr(prefs, "is_dirty"):
+        # NOT SAVED: the write marks the preferences dirty, and a dirty set is written on quit when auto-save is on
+        prefs.is_dirty = was_dirty
+    after = read()
+    return {"before": before, "after": after, "changed": sorted(k for k in after if after[k] != before[k]),
+            "unlimitedMemory": after["memoryLimitMB"] == 0,
+            "preferencesDirty": bool(getattr(prefs, "is_dirty", False)),
+            "autoSavePreferences": bool(getattr(prefs, "use_preferences_save", False)),
+            "note": ("runtime state: these hold until Blender quits and this call saved nothing - the preferences' "
+                     "dirty flag was put back. A preferences save afterwards (by hand, or Blender's auto-save on quit "
+                     "when something else made them dirty) would keep them. A lower step count takes effect at the "
+                     "next step pushed.") if plan else None}
+
+
 OPS = {
     "undo": op_undo,
     "redo": op_redo,
     "undo_history": op_undo_history,
+    "undo_settings": op_undo_settings,
 }
 
 

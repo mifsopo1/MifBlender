@@ -1,3 +1,4 @@
+# Copyright 2026 Mifsopo. All Rights Reserved.
 """Save the open place to its own local file through Roblox's built-in Studio MCP server, with no dialog (opt-in).
 
 WHY THIS EXISTS. No member a plugin can reach writes a local place file without a dialog on 0.748: ExportPlace opened an

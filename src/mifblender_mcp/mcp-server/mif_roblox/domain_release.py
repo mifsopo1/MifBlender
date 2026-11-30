@@ -1,3 +1,4 @@
+# Copyright 2026 Mifsopo. All Rights Reserved.
 """Release machinery on the MCP side (batch 15): the coverage number per domain.
 
     rbx_coverage   counted members a typed rbx_* call has reached AND read back on this machine, per the internal notes domain, over

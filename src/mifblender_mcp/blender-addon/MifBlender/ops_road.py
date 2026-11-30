@@ -58,7 +58,7 @@ from .ops_mesh import FBX_EXPORT_ARGS, _UE_HULL_VERT_LIMIT, _build_hull, _hull_a
 BUILD_ROAD_PARAMS = (
     "name", "points", "curve", "closed", "width", "designSpeed", "sideFriction", "maxBank", "bankRate", "crown",
     "smoothing", "shoulder", "curbs", "barriers", "markings", "sections", "jumps", "chunkLength", "lods", "uvTile",
-    "materials", "collision", "collection", "file", "overwrite", "dressing", "decals",
+    "materials", "collision", "collection", "file", "overwrite", "dressing", "decals", "join", "sketch",
 )
 ROAD_REPORT_PARAMS = ("road", "points", "curve", "closed", "designSpeed", "thresholds")
 
@@ -88,6 +88,14 @@ _ROAD_NOTES = {
     "skid": "decals {\"skid\": true} lays skid marks in the braking zone before each tight corner.",
     "fit": "smoothing takes {\"fit\": true} to follow a Bezier curve as drawn (its handles).",
     "handles": "smoothing {\"fit\": true} with a Bezier 'curve' follows its knots and handles.",
+    "junction": "join {\"road\": name} ends this road at another one's side, with a junction piece between them.",
+    "host": "join {\"road\": name} names the road this one meets.",
+    "outline": "sketch {\"object\": name} reads a drawn outline (closed) as a road along its middle.",
+    "stroke": "sketch {\"object\": name} reads a Grease Pencil stroke, a curve or a mesh line as the centreline.",
+    "drawing": "sketch takes the drawing: object, annotation, or left + right edge lines.",
+    "apron": "a parking apron is a short wide road: two points, width the apron's, crown 0, markings false, curbs false, "
+             "barriers none; join a road into it.",
+    "parking": "a parking apron is a short wide road (two points, crown 0); join a road into it with join.",
 }
 _REPORT_NOTES = {
     "object": "road names the road's root (the name build_road was given); points or curve measure an alignment alone.",
@@ -179,6 +187,11 @@ _THRESHOLDS = {
                                                    "tangent"),
     "jumpWidthCoverage": (1.0, "fraction", "design", "a ramp's width against the paved road (racing surface and both "
                                                      "curb strips)"),
+    "maxJoinStep": (0.005, "m", "design", "a junction's surface against either road's at the seam, in height and in "
+                    "plan - a step a tyre would feel (the same 5 mm as a jump's entry)"),
+    "joinRadiusTolerance": (0.05, "fraction", "design", "a junction corner's measured radius against the one asked"),
+    "maxJoinLineFaces": (0, "faces", "mutcd", "marking faces across a junction: an edge line is not carried through an "
+                         "intersection or a major driveway (3B.06), and the joining road's lines stop at it"),
     "approachFaceToleranceDeg": (1.0, "deg", "design",
                                  "a face toward the oncoming car may be no steeper than the ramp's takeoff angle (on the "
                                  "ramp) or the landing's own slope (on the landing), plus this"),
@@ -903,16 +916,40 @@ def _side_slopes(bank_deg, crown):
 class _Road:
     """Everything build_road needs to place a vertex: the alignment, the cross-section sizes, the section table."""
 
-    def __init__(self, al, cfg, sect):
+    def __init__(self, al, cfg, sect, mouths=(), ease=None):
         self.al, self.cfg, self.sect = al, cfg, sect
         self.hw = cfg["width"] / 2.0
         self.cw = cfg["curbWidth"]
         self.jump_profiles = []          # (station, profile) of every full-width jump: the barriers ride up on them
         self.gap_walls = []              # (s0, s1) where a gap jump's road falls away: its faces are wall, not asphalt
+        self.mouths = [dict(m) for m in mouths]  # {side, a, b, A, B} where a joining road meets this one (join)
+        self.ease = ease                 # (s0, s1, left, right): the cross slopes this road's end blends to (join)
 
     def frame(self, s):
         x, y, th, k = self.al.plan(s)
         return x, y, th, k, self.al.z(s), self.al.bank(s)
+
+    def slopes(self, s):
+        """(left, right) cross slopes at s: from the bank and crown, blended over a join's ease to the host's plane."""
+        sl, sr = _side_slopes(self.al.bank(s), self.cfg["crown"])
+        if self.ease is not None and s > self.ease[0]:
+            s0, s1, tl, tr = self.ease
+            u = min(1.0, (s - s0) / max(1e-9, s1 - s0))
+            f = u * u * (3.0 - 2.0 * u)
+            sl, sr = sl + (tl - sl) * f, sr + (tr - sr) * f
+        return sl, sr
+
+    def in_mouth(self, side, s0, s1=None, edge=False):
+        """True when [s0, s1] lies in a mouth on this side - or, with edge, when s0 lies where its edge line breaks."""
+        for m in self.mouths:
+            if m["side"] != side:
+                continue
+            if edge:
+                if m["A"] - 1e-4 <= s0 < m["B"] - 1e-4:
+                    return True
+            elif m["a"] - 1e-4 <= s0 and (s0 if s1 is None else s1) <= m["b"] + 1e-4:
+                return True
+        return False
 
     def side_cols(self, s, side, slope):
         """[(code, n, h, slot_after)] outward on one side; h relative to the centre; slot_after is the role of the face
@@ -924,7 +961,9 @@ class _Road:
         ss = min(slope, -ss)
         cols = []
         if self.cfg["edgeLines"]:
-            cols.append((2, hw - _EDGE_LINE_W, slope * (hw - _EDGE_LINE_W), "marking"))
+            # THE EDGE LINE BREAKS ACROSS A MOUTH (join): mutcd 3B.06, not carried through an intersection
+            cols.append((2, hw - _EDGE_LINE_W, slope * (hw - _EDGE_LINE_W),
+                         "asphalt" if self.mouths and self.in_mouth(side, s, edge=True) else "marking"))
         cols.append((1, hw, slope * hw, "asphalt"))
         zs = slope * (hw + cw)
         cols.append((3, hw + cw, zs, sh))
@@ -935,7 +974,7 @@ class _Road:
 
     def columns(self, s, dash_on):
         """The surface's columns across, left (+n) to right: [(code, n, h, role_of_face_to_the_right)]."""
-        sl, sr = _side_slopes(self.al.bank(s), self.cfg["crown"])
+        sl, sr = self.slopes(s)
         left = self.side_cols(s, 1, sl)
         right = self.side_cols(s, -1, sr)
         if self.cfg["centre"] != "none":
@@ -1272,9 +1311,10 @@ def _parse_build(params):
         raise MifOpError("'name' must start with a letter and hold only letters, digits and underscores (an engine's "
                          "and Fab's rule for asset names), at most 24 characters; got %r. NOTHING was created." % name)
     pts_raw, curve_name = params.get("points"), take(params, "curve", kind=str)
-    if (pts_raw is None) == (curve_name is None):
-        raise MifOpError("build_road takes 'points' or 'curve' (a curve object's control polygon), one of them. "
-                         "NOTHING was created.")
+    sketch = params.get("sketch")
+    if sum(x is not None for x in (pts_raw, curve_name, sketch)) != 1:
+        raise MifOpError("build_road takes 'points' or 'curve' (a curve object's control polygon), one of them - or "
+                         "'sketch' (a drawn stroke, outline or two edge lines). NOTHING was created.")
     notes = []
     closed = params.get("closed")
     sm = _dict(params, "smoothing", ("spiral", "verticalRadius", "fit"))
@@ -1308,6 +1348,15 @@ def _parse_build(params):
                              "{\"fit\": true} follows the drawn curve instead." % curve_name)
             pis = _parse_points(raw)
         closed = cyc if closed is None else take_bool(params, "closed")
+    elif sketch is not None:
+        if fit:
+            raise MifOpError("smoothing.fit follows a drawn Bezier curve; a sketch is laid as a tangent polygon - leave "
+                             "fit out. NOTHING was created.")
+        if closed is not None:
+            raise MifOpError("a sketch is closed when its drawing is (a closed outline is a road along its middle; "
+                             "sketch.as centreline makes a closed drawing a circuit) - leave 'closed' out. NOTHING was "
+                             "created.")
+        pis, closed = None, False
     else:
         if fit:
             raise MifOpError("smoothing.fit follows a drawn Bezier curve; give 'curve', not 'points'. NOTHING was "
@@ -1368,6 +1417,11 @@ def _parse_build(params):
     cfg["centre"] = mk.get("centre", "none")
     if not isinstance(cfg["edgeLines"], bool) or cfg["centre"] not in ("none", "dashed", "solid"):
         raise MifOpError("markings takes {\"edge\": bool, \"centre\": none|dashed|solid}. NOTHING was created.")
+    cfg["sketch"] = None
+    if sketch is not None:
+        # THE DRAWING IS READ HERE, after the cross-section: a drawn outline sets the width, and the jumps' width
+        # limits below are the road's
+        pis, cfg["closed"], cfg["sketch"] = _sketch_points(sketch, cfg, params.get("width") is not None)
     cfg["chunkLength"] = _num(take_float(params, "chunkLength", default=60.0), "chunkLength", 10.0, 500.0)
     cfg["lods"] = take_bool(params, "lods", default=True)
     cfg["uvTile"] = _num(take_float(params, "uvTile", default=4.0), "uvTile", 0.1, 100.0)
@@ -1649,8 +1703,41 @@ def op_build_road(params):
                             stands - thin strips lifted off the surface, each kind its own slot (_decals)
     """
     reject_unknown(params, BUILD_ROAD_PARAMS, "build_road", _ROAD_NOTES)
+    if params.get("join") is not None:
+        return _build_joined(params)
+    return _build_road(params)
+
+
+def _make_alignment(cfg, pis):
+    """The road's alignment from parsed build parameters: (alignment, the fit's answer or None)."""
+    rc, rs = _vertical_radii(cfg)
+    fit_out = None
+    if cfg["fitSegs"] is not None:
+        # FOLLOW THE DRAWING: the centreline is the drawn Bezier with each knot's curvature jump spread (_fit_path)
+        fit = _fit_path(cfg["fitSegs"], cfg["closed"], rc, rs)
+        al = _fit_alignment(fit, cfg["closed"], cfg["designSpeed"])
+        al.set_table_profile(fit)
+        fit_out = {"knots": len(fit["knots"]) - (1 if cfg["closed"] else 0),
+                   "maxDeviation": round(fit["maxDeviation"], 4), "meanDeviation": round(fit["meanDeviation"], 4),
+                   "maxHeightDeviation": round(fit["maxHeightDeviation"], 4), "worstAt": round(fit["worstAt"], 2),
+                   "curvatureSpread": fit["spread"] or None, "kinksRounded": fit["kinks"] or None,
+                   "gradeBreaksRounded": fit["gradeBreaks"] or None,
+                   "measure": "the road's centreline against the drawn curve at the same station, in plan (an upper "
+                              "bound on the nearest distance)"}
+    else:
+        al = _layout(pis, cfg["closed"], cfg["smooth"], cfg["designSpeed"], cfg["spiralP"])
+        vpis = [(al.pi_station[i], pis[i]["co"][2]) for i in sorted(al.pi_station)]
+        al.set_profile(vpis, rc, rs, cfg["smooth"])
+    al.set_bank(cfg["designSpeed"], cfg["sideFriction"], cfg["maxBank"], cfg["bankRate"], cfg["smooth"])
+    return al, fit_out, rc, rs
+
+
+def _build_road(params, parsed=None, mouths=(), ease=None, keep=None, design_extra=None):
+    """build_road's body. parsed: (cfg, pis) already read; mouths: where joining roads meet this one (a host rebuilt
+    by join); ease: (meters, left, right) - the cross slopes this road's end blends to (a joining road); keep: filled
+    with what join needs afterwards (road, rows, collection, root, materials)."""
     started = time.perf_counter()
-    cfg, pis = _parse_build(params)
+    cfg, pis = parsed if parsed is not None else _parse_build(params)
     name = cfg["name"]
     parent_coll = _resolve_collection(params)
     if bpy.data.collections.get(name) is not None or bpy.data.objects.get(name) is not None:
@@ -1670,30 +1757,45 @@ def op_build_road(params):
             raise MifOpError("%s exists and overwrite is false. NOTHING was created." % path)
 
     # ------------------------------------------------------------------ alignment
-    rc, rs = _vertical_radii(cfg)
-    fit_out = None
-    if cfg["fitSegs"] is not None:
-        # FOLLOW THE DRAWING: the centreline is the drawn Bezier with each knot's curvature jump spread (_fit_path)
-        fit = _fit_path(cfg["fitSegs"], cfg["closed"], rc, rs)
-        al = _fit_alignment(fit, cfg["closed"], cfg["designSpeed"])
-        al.set_table_profile(fit)
-        fit_out = {"knots": len(fit["knots"]) - (1 if cfg["closed"] else 0),
-                   "maxDeviation": round(fit["maxDeviation"], 4), "meanDeviation": round(fit["meanDeviation"], 4),
-                   "maxHeightDeviation": round(fit["maxHeightDeviation"], 4), "worstAt": round(fit["worstAt"], 2),
-                   "curvatureSpread": fit["spread"] or None, "kinksRounded": fit["kinks"] or None,
-                   "gradeBreaksRounded": fit["gradeBreaks"] or None,
-                   "measure": "the road's centreline against the drawn curve at the same station, in plan (an upper "
-                              "bound on the nearest distance)"}
-    else:
-        al = _layout(pis, cfg["closed"], cfg["smooth"], cfg["designSpeed"], cfg["spiralP"])
-        vpis = [(al.pi_station[i], pis[i]["co"][2]) for i in sorted(al.pi_station)]
-        al.set_profile(vpis, rc, rs, cfg["smooth"])
+    al, fit_out, rc, rs = _make_alignment(cfg, pis)
     L = al.length
     # EVERY DRESSING STATION IS CHECKED AGAINST THE ALIGNMENT HERE, before anything is made: _dress runs last, after
     # the road's collection, meshes and hulls exist, so a refusal there could not say nothing was created
     _check_dressing_stations(cfg["dressing"], L, al.closed)
-    al.set_bank(cfg["designSpeed"], cfg["sideFriction"], cfg["maxBank"], cfg["bankRate"], cfg["smooth"])
-    road = _Road(al, cfg, _Section())
+    if ease is not None:
+        e_len, e_l, e_r = ease
+        if e_len > L - 1.0:
+            raise MifOpError("join.ease is %.1f m and the road is %.1f m long; lower it. NOTHING was created."
+                             % (e_len, L))
+        late = [c for c in al.corners if c["s1"] > L - e_len]
+        if late:
+            raise MifOpError("join eases the road's last %.1f m into the host's cross slope, and its corner at point %d "
+                             "ends %.1f m from the end, inside that; lower join.ease or move the point. NOTHING was "
+                             "created." % (e_len, late[0]["pi"], L - late[0]["s1"]))
+    # EVERY JUMP IS CHECKED HERE, before the road holds anything: its length against the road's and each one's zone
+    # (with a gap's climb back) against the next. Both refusals sat in the loop that writes the gaps into the
+    # alignment, after the road had taken its mouths and ease.
+    jshapes, zones = [], []
+    for ji, j in enumerate(cfg["jumps"]):
+        shp = _jump_shape(j)
+        jshapes.append(shp)
+        if not al.closed and j["at"] + shp["length"] > L:
+            raise MifOpError("jump at %.1f m runs %.1f m and the road ends at %.1f m. NOTHING was created."
+                             % (j["at"], shp["length"], L))
+        if j["kind"] == "gap":
+            b0 = j["at"] + shp["footX"] + j["runOut"]
+            zones.append((j["at"], b0 + 2.0 * math.sqrt(j["drop"] * max(rc, rs)), ji))
+        else:
+            zones.append((j["at"], j["at"] + shp["length"], ji))
+    zones.sort()
+    for (a, b, i), (c, _d, k) in zip(zones, zones[1:]):
+        if c < b:
+            raise MifOpError("jump %d (from %.1f m) starts inside jump %d, which with its landing%s runs to %.1f m; move "
+                             "one. NOTHING was created." % (k, c, i, " and the road's climb back from its gap"
+                                                             if cfg["jumps"][i]["kind"] == "gap" else "", b))
+    # the mouths and the ease go in through the constructor: the road is this call's own object, and nothing of it
+    # reaches the file until the meshes are made below, so a refusal from here to there still makes nothing
+    road = _Road(al, cfg, _Section(), mouths=mouths, ease=(L - e_len, L, e_l, e_r) if ease is not None else None)
 
     # ------------------------------------------------------------------ the section table
     sect = road.sect
@@ -1715,10 +1817,7 @@ def op_build_road(params):
         curb_runs.append({"side": -inside, "s0": apex, "s1": e1, "zone": "exit", "corner": c["pi"]})
         if cfg["tyres"] and c["radius"] <= 150.0:
             tyre_zones.append((-inside, apex, c["s1"] + 15.0))
-    jshapes, zones = [], []
-    for ji, j in enumerate(cfg["jumps"]):
-        shp = _jump_shape(j)
-        jshapes.append(shp)
+    for j, shp in zip(cfg["jumps"], jshapes):
         if j["kind"] == "gap":
             # THE ROAD FALLS AWAY past the lip, runs on lower under the landing and its run-out, and climbs back at the
             # crest or sag radius the design speed asks for (the larger), the two parabolas 2 sqrt(D R) long in all
@@ -1728,26 +1827,14 @@ def op_build_road(params):
             al.drops.append((a0, a0 + _GAP_WALL, b0, b0 + span, j["drop"]))
             road.gap_walls.append((a0, a0 + _GAP_WALL))
             shp["drops"] = (a0, a0 + _GAP_WALL, b0, b0 + span)
-            zones.append((j["at"], b0 + span, ji))
             # the barriers ride the ramp, follow the road down into the gap, and ride the landing over the lower road
             road.jump_profiles.append((j["at"], shp["rampRows"]))
             road.jump_profiles.append((j["at"], [(x, y + j["drop"]) for x, y in shp["landRows"]]))
-        else:
-            zones.append((j["at"], j["at"] + shp["length"], ji))
-            if j["width"] is None:
-                road.jump_profiles.append((j["at"], shp["rampRows"] + shp["landRows"][1:]))
+        elif j["width"] is None:
+            road.jump_profiles.append((j["at"], shp["rampRows"] + shp["landRows"][1:]))
         if cfg["fence"] == "auto":
             for side in (1, -1):
                 fence_zones.append((side, j["at"] - 10.0, j["at"] + shp["length"] + 30.0))
-        if not al.closed and j["at"] + shp["length"] > L:
-            raise MifOpError("jump at %.1f m runs %.1f m and the road ends at %.1f m. NOTHING was created."
-                             % (j["at"], shp["length"], L))
-    zones.sort()
-    for (a, b, i), (c, _d, k) in zip(zones, zones[1:]):
-        if c < b:
-            raise MifOpError("jump %d (from %.1f m) starts inside jump %d, which with its landing%s runs to %.1f m; move "
-                             "one. NOTHING was created." % (k, c, i, " and the road's climb back from its gap"
-                                                             if cfg["jumps"][i]["kind"] == "gap" else "", b))
     if cfg["fence"] == "auto":
         for c in al.vcurves:
             if c and c["kind"] == "crest" and abs(c["A"]) >= 0.03:
@@ -1775,6 +1862,9 @@ def op_build_road(params):
             for k in ("barrier", "shoulder", "curbs", "tyres", "fence"):
                 if k in sec:
                     sect.ranges[side].append((float(sec["from"]), float(sec["to"]), k, sec[k]))
+    # A MOUTH (join) is open: no barrier and no curb along it - the junction is there
+    for m in road.mouths:
+        sect.ranges[m["side"]] += [(m["a"], m["b"], "barrier", "none"), (m["a"], m["b"], "curbs", False)]
     # curbs: the automatic runs, less the sections that turn curbs off
     # A CURB KEEPS ITS OWN STATIONS ON A CIRCUIT, even past 0 or the length (the first corner's exit runs over the
     # start), so its taper and stripes stay whole; each chunk takes it at whichever lap offset overlaps it (curb_pieces)
@@ -1831,6 +1921,9 @@ def op_build_road(params):
     # a gap's near wall is its own hull and row pair: no hull spans the edge the road falls away from
     breaks = sorted(x for shp in jshapes if shp.get("drops") for x in shp["drops"][:2])
     forced.update(x % L if al.closed else x for x in breaks)
+    # A MOUTH'S ENDS AND ITS CORNERS' ENDS ARE CUT EXACTLY (join): the junction shares those rows' vertices
+    hard = {x for m in road.mouths for x in (m["a"], m["A"], m["B"], m["b"])}
+    forced.update(hard)
     forced = sorted(s for s in forced if 0.0 < s < L)
 
     def seg_len(s):
@@ -1889,7 +1982,7 @@ def op_build_road(params):
         nxt = min(L, s + seg_len(s))
         while fi < len(forced) and forced[fi] <= s + 1e-6:
             fi += 1
-        if fi < len(forced) and forced[fi] < nxt - 0.05:
+        if fi < len(forced) and (forced[fi] < nxt - 0.05 or (forced[fi] in hard and forced[fi] <= nxt + 1e-9)):
             nxt = forced[fi]
         if L - nxt < 1.0:
             nxt = L
@@ -2039,7 +2132,8 @@ def op_build_road(params):
             # by uefn_check counting 22-25 hulls on each surface of the first proof circuit)
             sname = base + "_Road"
             # surface
-            levels = [crow] + ([_thin(crow, 2), _thin(crow, 4)] if cfg["lods"] else [])
+            keep_rows = {round(x, 6) for x in hard}
+            levels = [crow] + ([_thin(crow, 2, keep_rows), _thin(crow, 4, keep_rows)] if cfg["lods"] else [])
             objs = []
             for li, lr in enumerate(levels):
                 buf = _surface(road, lr, tile, drop_marks=(li == 2))
@@ -2209,7 +2303,12 @@ def op_build_road(params):
         "open": {str(side): [[round(a2, 3), round(b2, 3)] for a2, b2 in _open_ranges(sect, side, L)]
                  for side in (1, -1)},
         "jumps": jumps_out,
+        # WHAT IT WAS BUILT FROM, so join can rebuild it with a mouth: a sketch is kept as the tangent polygon it laid
+        "params": _stored_params(params, cfg, pis),
     }
+    if road.mouths:
+        design["mouths"] = road.mouths
+    design.update(design_extra or {})
     root["mif_road"] = json.dumps(design)
     out = {"ok": True, "road": name, "collection": coll.name, "length": round(L, 3), "closed": al.closed,
            "chunks": len(chunks), "segments": len(segs), "rows": len(rows),
@@ -2231,6 +2330,7 @@ def op_build_road(params):
                            "barriers" % tile,
                   "RoadUV": "surface only: u 0-1 across the racing surface (left to right), v meters along / uvTile"},
            "fit": fit_out,
+           "sketch": cfg.get("sketch"),
            "decals": _decal_summary(decal_plan),
            "notes": cfg["notes"] or None,
            "next": "road_report {\"road\": \"%s\"} measures it" % name}
@@ -2248,7 +2348,1328 @@ def op_build_road(params):
     if path is not None:
         out["file"] = _export(coll, root, path, before_file)
     out["elapsedSeconds"] = round(time.perf_counter() - started, 2)
+    if keep is not None:
+        keep.update({"road": road, "rows": rows, "coll": coll, "root": root, "mats": mats, "cfg": cfg, "L": L})
     return out
+
+
+def _stored_params(params, cfg, pis):
+    """The build parameters as JSON, a sketch replaced by the tangent polygon and width it laid."""
+    try:
+        out = json.loads(json.dumps(params))
+    except (TypeError, ValueError):
+        return None
+    if out.get("sketch") is not None and pis:
+        out.pop("sketch")
+        out["points"] = [{"co": list(p["co"]), "radius": p["radius"], "speed": p["speed"], "spiral": p["spiral"]}
+                         for p in pis]
+        out["width"] = cfg["width"]
+        if cfg["closed"]:
+            out["closed"] = True
+    return out
+
+
+# ============================================================================================== join (2026-11-29)
+# A ROAD THAT MEETS ANOTHER AT A T OR A Y. join {"road": host} ends the new road at the host's side: the new road stops
+# where its whole cross-section clears the host's shoulder, and a JUNCTION piece fills the mouth between the two - the
+# new road's racing surface and curb strip carried on, rounded into the host's paved edge by a circular corner each side
+# (radius, default 4 m: a design choice in the 3-5 m range of a street corner), the rest shoulder. The host is REBUILT
+# from the parameters it was built with (stored on its root), with a mouth: no barrier, no curb and no shoulder faces
+# along it, its edge line broken between the corners, and its rows and hull cuts placed on the mouth's ends and the
+# corners' ends, so the junction shares every seam vertex with both roads and its hulls meet theirs face to face. The
+# new road's last `ease` meters (default 20) blend its crown into the plane of the host's cross slope carried out to it,
+# so its end row lies on that plane: the step at both seams is zero by construction, and road_report measures it.
+_JOIN_KEYS = ("road", "radius", "ease")
+_JOIN_RADIUS = 4.0            # design: a street corner's kerb radius, 3-5 m
+_JOIN_EASE = 20.0             # design: the length the new road blends its crown into the host's over
+_JOIN_CLEAR = 0.5             # design: the new road's end row stands this far outside the host's shoulder
+_JOIN_MIN_SIN = 0.5           # design: the roads meet at 30 degrees or more (a sharper Y folds its acute corner)
+_JOIN_SEAM, _JOIN_HOST, _JOIN_NEW, _JOIN_ARC_L, _JOIN_ARC_R = 30, 31, 32, 33, 34   # the junction's mif_col codes
+
+
+class _Proj:
+    """Nearest station and signed lateral offset (left positive) of a plan point against an alignment: a KD-tree over
+    the centreline every meter, then Newton steps along the tangent."""
+
+    def __init__(self, al, step=1.0):
+        from mathutils.kdtree import KDTree  # noqa: PLC0415
+        self.al = al
+        n = max(2, int(math.ceil(al.length / step)))
+        self.S = [al.length * i / n for i in range(n + 1)]
+        self.kd = KDTree(len(self.S))
+        for i, s in enumerate(self.S):
+            x, y, _t, _k = al.plan(s)
+            self.kd.insert((x, y, 0.0), i)
+        self.kd.balance()
+
+    def __call__(self, x, y):
+        _co, i, _d = self.kd.find((x, y, 0.0))
+        s, L = self.S[i], self.al.length
+        for _ in range(12):
+            cx, cy, th, _k = self.al.plan(s)
+            ds = (x - cx) * math.cos(th) + (y - cy) * math.sin(th)
+            s2 = (s + ds) % L if self.al.closed else min(max(s + ds, 0.0), L)
+            done = abs(s2 - s) < 1e-7
+            s = s2
+            if done:
+                break
+        cx, cy, th, _k = self.al.plan(s)
+        return s, -(x - cx) * math.sin(th) + (y - cy) * math.cos(th)
+
+
+def _host_ext(road, proj, x, y):
+    """The host's surface carried outward at its own cross slope (the side's slope from the crown): what the junction
+    and the new road's end row lie on."""
+    s, n = proj(x, y)
+    _x, _y, _th, _k, z, _b = road.frame(s)
+    sl, sr = road.slopes(s)
+    return z + (sl if n > 0 else sr) * abs(n)
+
+
+def _base_section(road, cfg):
+    """The section table's base and the caller's sections - what places a surface column (the automatic tyre and fence
+    zones place none)."""
+    sect = road.sect
+    for side, bk in ((1, "barrierL"), (-1, "barrierR")):
+        sect.base[side] = {"shoulder": cfg["shoulder"], "shoulderWidth": cfg["shoulderWidth"], "barrier": cfg[bk],
+                           "curbs": cfg["curbs"], "tyres": False, "fence": cfg["fence"] is True}
+    for sec in cfg["sections"]:
+        for side in {"left": (1,), "right": (-1,), "both": (1, -1)}[sec.get("side", "both")]:
+            for k in ("barrier", "shoulder", "curbs", "tyres", "fence"):
+                if k in sec:
+                    sect.ranges[side].append((float(sec["from"]), float(sec["to"]), k, sec[k]))
+
+
+def _parse_join(raw):
+    if not isinstance(raw, dict):
+        raise MifOpError("'join' takes {\"road\": name, \"radius\": m or [left, right], \"ease\": m}. NOTHING was "
+                         "created.")
+    bad = sorted(set(raw) - set(_JOIN_KEYS))
+    if bad:
+        raise MifOpError("'join' does not take %s; its keys are %s. NOTHING was created."
+                         % (", ".join(bad), ", ".join(_JOIN_KEYS)))
+    host = raw.get("road")
+    if not isinstance(host, str) or not host:
+        raise MifOpError("join.road names the road to meet (its root, the name build_road was given). NOTHING was "
+                         "created.")
+    r = raw.get("radius", _JOIN_RADIUS)
+    if isinstance(r, (list, tuple)):
+        if len(r) != 2:
+            raise MifOpError("join.radius takes one radius or [left, right], got %r. NOTHING was created." % (r,))
+        rl, rr = (_num(v, "join.radius", 1.0, 100.0) for v in r)
+    else:
+        rl = rr = _num(r, "join.radius", 1.0, 100.0)
+    return host, rl, rr, _num(raw.get("ease", _JOIN_EASE), "join.ease", 2.0, 500.0)
+
+
+def _join_geometry(road_h, cfg_h, pis, cfg_n, rl, rr):
+    """Where the new road meets the host: its last straight (its last two points) carried to the host, the corner
+    circle each side, where the new road's end row goes, the host's mouth, and the slopes the new road eases to."""
+    al = road_h.al
+    proj = _Proj(al)
+    L = al.length
+    a0, a1 = pis[-2]["co"], pis[-1]["co"]
+    dx, dy = a1[0] - a0[0], a1[1] - a0[1]
+    ln = math.hypot(dx, dy)
+    t = (dx / ln, dy / ln)
+    lv = (-t[1], t[0])
+    s0, n0 = proj(a0[0], a0[1])
+    hpe = road_h.hw + road_h.cw
+    hout = hpe + cfg_h["shoulderWidth"]
+    if abs(n0) <= hout + _JOIN_CLEAR:
+        raise MifOpError("the road's second-to-last point lies %.2f m from the host's centreline, on its paved road or "
+                         "shoulder (%.2f m out); join meets the host from outside it - move that point out. NOTHING was "
+                         "created." % (abs(n0), hout))
+    sig = 1 if n0 > 0 else -1
+
+    def lat(x, y):
+        s, n = proj(x, y)
+        return s, sig * n
+
+    def at(u):
+        return a0[0] + t[0] * u, a0[1] + t[1] * u
+
+    # THE CROSSING: march along the last straight from the second-to-last point until it passes the host's centreline
+    umax = ln + 3.0 * abs(n0) + 200.0
+    u, prev, cross = 0.0, (0.0, sig * n0), None
+    while u < umax:
+        u += 0.5
+        _s, f = lat(*at(u))
+        if f <= 0.0:
+            cross = (prev[0], u)
+            break
+        prev = (u, f)
+    if cross is None:
+        raise MifOpError("the road's last straight (from its second-to-last point through its last) never reaches the "
+                         "host '%s'; point it at the host. NOTHING was created." % cfg_h["name"])
+    lo, hi = cross
+    for _ in range(50):
+        mid = 0.5 * (lo + hi)
+        if lat(*at(mid))[1] > 0.0:
+            lo = mid
+        else:
+            hi = mid
+    ux = 0.5 * (lo + hi)
+    X = at(ux)
+    sx, _n = proj(*X)
+    thh = al.plan(sx)[2]
+    cos_p = t[0] * math.cos(thh) + t[1] * math.sin(thh)
+    sin_p = abs(t[0] * math.sin(thh) - t[1] * math.cos(thh))
+    if sin_p < _JOIN_MIN_SIN:
+        raise MifOpError("the road meets the host at %.1f degrees; join takes 30 degrees or more (a sharper Y folds "
+                         "its acute corner) - turn the last straight. NOTHING was created."
+                         % math.degrees(math.asin(min(1.0, sin_p))))
+    hw_n = cfg_n["width"] / 2.0
+    npe = hw_n + cfg_n["curbWidth"]
+    nout = npe + cfg_n["shoulderWidth"]
+
+    def q(w, off):
+        return X[0] - t[0] * w + lv[0] * off, X[1] - t[1] * w + lv[1] * off
+
+    def root(fun, lo_, hi_):
+        """The w in [lo_, hi_] where fun crosses zero going up (fun rises as the point moves away from the host)."""
+        if fun(hi_) < 0.0:
+            return None
+        if fun(lo_) >= 0.0:
+            return lo_
+        for _ in range(60):
+            m = 0.5 * (lo_ + hi_)
+            if fun(m) >= 0.0:
+                hi_ = m
+            else:
+                lo_ = m
+        return hi_
+
+    span = 4.0 * (hout + nout + max(rl, rr)) / sin_p + 50.0
+    corners = {}
+    for side, r in ((1, rl), (-1, rr)):
+        wc = root(lambda w, _s=side, _r=r: lat(*q(w, _s * (npe + _r)))[1] - (hpe + _r), -span, span)
+        if wc is None:
+            raise MifOpError("a %.1f m corner on the road's %s side finds no place against the host. NOTHING was "
+                             "created." % (r, "left" if side > 0 else "right"))
+        c = q(wc, side * (npe + r))
+        sc, _nc = proj(*c)
+        xh, yh, thc, _k = al.plan(sc)
+        th_pt = (xh - math.sin(thc) * sig * hpe, yh + math.cos(thc) * sig * hpe)
+        tn_pt = q(wc, side * npe)
+        if lat(*tn_pt)[1] < hpe - 1e-3:
+            raise MifOpError("the %s corner would start on the host's paved road - the roads meet too sharply for a %.1f "
+                             "m radius there. NOTHING was created." % ("left" if side > 0 else "right", r))
+        corners[side] = {"r": r, "w": wc, "centre": c, "hostStation": sc, "tHost": th_pt, "tNew": tn_pt}
+    # THE END ROW: both its outer corners clear of the host's shoulder, and a straight run before either corner starts
+    clears = [root(lambda w, _s=side: lat(*q(w, _s * nout))[1] - (hout + _JOIN_CLEAR), -span, span)
+              for side in (1, -1)]
+    wclear = max(span if w is None else w for w in clears)
+    we = max(wclear, corners[1]["w"] + 0.5, corners[-1]["w"] + 0.5)
+    if ux - we < 1.0:
+        raise MifOpError("the road's last straight is %.1f m from its second-to-last point to the host's centreline, and "
+                         "the join needs its end %.1f m back from it; move that point further out. NOTHING was created."
+                         % (ux, we))
+    pe = q(we, 0.0)
+    # THE MOUTH along the host: each corner's end on the host's paved edge, and past it (by at least 50 cm) the station
+    # beside the end row's outer corner - where the host's shoulder stops and the junction's starts
+    mouth_s = {}
+    for side in (1, -1):
+        st = corners[side]["hostStation"]
+        se, _n = proj(*q(we, side * nout))
+        d = 1.0 if st >= sx else -1.0
+        mouth_s[side] = st + d * max(0.5, d * (se - st) + 0.5)
+    A, B = sorted((corners[1]["hostStation"], corners[-1]["hostStation"]))
+    a, b = sorted(mouth_s.values())
+    if a < 2.0 or b > L - 2.0:
+        raise MifOpError("the join's mouth would run from %.1f m to %.1f m along the host, past its %s; move the join. "
+                         "NOTHING was created." % (a, b, "start" if a < 2.0 else "end"))
+    zc = _host_ext(road_h, proj, pe[0], pe[1])
+    tl = (_host_ext(road_h, proj, pe[0] + lv[0] * hw_n, pe[1] + lv[1] * hw_n) - zc) / hw_n
+    tr = (_host_ext(road_h, proj, pe[0] - lv[0] * hw_n, pe[1] - lv[1] * hw_n) - zc) / hw_n
+    return {"side": sig, "t": t, "l": lv, "X": X, "station": sx, "angleDeg": math.degrees(math.acos(max(-1.0, min(1.0, cos_p)))),
+            "we": we, "end": (pe[0], pe[1], zc), "corners": corners, "mouthStations": mouth_s,
+            "mouth": {"side": sig, "a": a, "b": b, "A": A, "B": B}, "slopes": (tl, tr)}
+
+
+def _set_aside(name):
+    """Rename a road's collection, objects and their data out of its names, to be restored or removed."""
+    coll = bpy.data.collections.get(name)
+    objs = list(coll.objects) if coll is not None else []
+    root = bpy.data.objects.get(name)
+    if root is not None and root not in objs:
+        objs.append(root)
+    renamed, seen = [], set()
+    for o in objs:
+        renamed.append((o, o.name))
+        o.name = ("MifOld_" + o.name)[:63]
+        d = o.data
+        if d is not None and d.as_pointer() not in seen:
+            seen.add(d.as_pointer())
+            renamed.append((d, d.name))
+            d.name = ("MifOld_" + d.name)[:63]
+    if coll is not None:
+        renamed.append((coll, coll.name))
+        coll.name = ("MifOld_" + coll.name)[:63]
+    return {"coll": coll, "objs": objs, "renamed": renamed}
+
+
+def _restore(aside):
+    for idb, nm in reversed(aside["renamed"]):
+        idb.name = nm
+
+
+def _discard(objs, coll):
+    meshes = {o.data.as_pointer(): o.data for o in objs if o.type == "MESH" and o.data is not None}
+    remove_objects(objs)
+    for me in meshes.values():
+        try:
+            if me.users == 0:
+                bpy.data.meshes.remove(me)
+        except ReferenceError:
+            pass
+    if coll is not None:
+        try:
+            bpy.data.collections.remove(coll)
+        except ReferenceError:
+            pass
+
+
+def _discard_road(name):
+    coll = bpy.data.collections.get(name)
+    if coll is not None:
+        _discard(list(coll.objects), coll)
+
+
+def _in_poly(x, y, poly):
+    inside = False
+    j = len(poly) - 1
+    for i in range(len(poly)):
+        xi, yi = poly[i]
+        xj, yj = poly[j]
+        if (yi > y) != (yj > y) and x < (xj - xi) * (y - yi) / (yj - yi) + xi:
+            inside = not inside
+        j = i
+    return inside
+
+
+def _in_convex(p, poly, tol=1e-3):
+    """p inside or within tol of a convex counter-clockwise polygon, in plan."""
+    n = len(poly)
+    for k in range(n):
+        ax, ay = poly[k]
+        bx, by = poly[(k + 1) % n]
+        ln = math.hypot(bx - ax, by - ay)
+        if ln > 1e-12 and ((bx - ax) * (p[1] - ay) - (by - ay) * (p[0] - ax)) / ln < -tol:
+            return False
+    return True
+
+
+def _convex_pieces(tris, xy):
+    """Triangles merged greedily into convex polygons in plan (Hertel-Mehlhorn): each becomes one hull."""
+    polys = {i: list(t) for i, t in enumerate(tris)}
+
+    def convex(loop):
+        n = len(loop)
+        for k in range(n):
+            ax, ay = xy[loop[k]]
+            bx, by = xy[loop[(k + 1) % n]]
+            cx, cy = xy[loop[(k + 2) % n]]
+            # collinear counts as convex: a row of the end row or of the host's paved edge is a straight line
+            if ((bx - ax) * (cy - by) - (by - ay) * (cx - bx)
+                    < -1e-6 * math.hypot(bx - ax, by - ay) * math.hypot(cx - bx, cy - by)):
+                return False
+        return True
+
+    merged = True
+    while merged:
+        merged = False
+        edges = {}
+        for pid, loop in polys.items():
+            for k in range(len(loop)):
+                edges[(loop[k], loop[(k + 1) % len(loop)])] = pid
+        for (u, v), pid in list(edges.items()):
+            qid = edges.get((v, u))
+            if qid is None or qid == pid or pid not in polys or qid not in polys:
+                continue
+            p, q_ = polys[pid], polys[qid]
+            i, j = p.index(u), q_.index(v)
+            pr = p[i + 1:] + p[:i + 1]          # starts after u ... ends at u: [v, ..., u]
+            qr = q_[j + 1:] + q_[:j + 1]        # [u, ..., v]
+            cand = pr + qr[1:-1]
+            if convex(cand):
+                polys[pid] = cand
+                del polys[qid]
+                merged = True
+                break
+    return list(polys.values())
+
+
+def _junction(geo, keep_h, keep_n, coll, made, collision):
+    """The junction's mesh and hulls, from the rebuilt host's rows and the new road's end row (both shared exactly)."""
+    from mathutils.geometry import delaunay_2d_cdt  # noqa: PLC0415
+    road_h, rows_h = keep_h["road"], keep_h["rows"]
+    road_n, s_end = keep_n["road"], keep_n["rows"][-1]
+    cfg_n, mats, tile = keep_n["cfg"], keep_n["mats"], keep_n["cfg"]["uvTile"]
+    sig = geo["side"]
+    proj = _Proj(road_h.al)
+    verts = []
+
+    def add(co, code, s):
+        verts.append((co[0], co[1], co[2], code, s))
+        return len(verts) - 1
+
+    x, y, th, _k, z, _b = road_n.frame(s_end)
+    cols, _r = road_n.columns(s_end, False)
+    endrow = [add(_pt(x, y, th, n, z + h), _JOIN_NEW, s_end) for _c, n, h in cols]
+    codes = [c[0] for c in cols]
+    i_l3, i_r3 = endrow[codes.index(3)], endrow[codes.index(-3)]
+
+    def host_pt(s, code):
+        hx, hy, hth, _hk, hz, _hb = road_h.frame(s)
+        hcols, _hr = road_h.columns(s, False)
+        n, h = next((c[1], c[2]) for c in hcols if c[0] == code)
+        return _pt(hx, hy, hth, n, hz + h)
+
+    def row_near(s):
+        r = min(rows_h, key=lambda v: abs(v - s))
+        if abs(r - s) > 1e-3:
+            raise MifOpError("the rebuilt host has no row at %.4f m (nearest %.4f m) - a defect in build_road's join. The "
+                             "host was restored." % (s, r))
+        return r
+
+    s_l, s_r = row_near(geo["mouthStations"][1]), row_near(geo["mouthStations"][-1])
+    t_l, t_r = row_near(geo["corners"][1]["hostStation"]), row_near(geo["corners"][-1]["hostStation"])
+    step = 1 if s_l > s_r else -1
+    run = sorted((r for r in rows_h if min(s_l, s_r) - 1e-4 <= r <= max(s_l, s_r) + 1e-4), key=lambda v: step * v)
+    loop = list(endrow)
+    host_idx = {}
+    for code in (5, 4):
+        loop.append(add(host_pt(s_r, sig * code), _JOIN_HOST, s_r))
+    for r in run:
+        host_idx[r] = add(host_pt(r, sig * 3), _JOIN_HOST, r)
+        loop.append(host_idx[r])
+    for code in (4, 5):
+        loop.append(add(host_pt(s_l, sig * code), _JOIN_HOST, s_l))
+    # the corners: from the new road's paved edge (its end row's curb-strip edge, carried on) round to the host's
+    arcs = {}
+    for side, i3, ts, code in ((1, i_l3, t_l, _JOIN_ARC_L), (-1, i_r3, t_r, _JOIN_ARC_R)):
+        c = geo["corners"][side]
+        cx, cy = c["centre"]
+        tn = c["tNew"]
+        th_ = verts[host_idx[ts]]
+        a0 = math.atan2(tn[1] - cy, tn[0] - cx)
+        a1 = math.atan2(th_[1] - cy, th_[0] - cx)
+        d = math.atan2(math.sin(a1 - a0), math.cos(a1 - a0))
+        n_seg = max(6, int(math.ceil(abs(d) * c["r"] / 0.4)))
+        chain = [i3]
+        for k in range(n_seg):
+            ang = a0 + d * k / n_seg
+            px, py = cx + c["r"] * math.cos(ang), cy + c["r"] * math.sin(ang)
+            chain.append(add((px, py, _host_ext(road_h, proj, px, py)), code, 0.0))
+        chain.append(host_idx[ts])
+        arcs[side] = chain
+    edges = [(p, q) for side in (1, -1) for p, q in zip(arcs[side], arcs[side][1:])]
+    ox, oy = verts[endrow[0]][0], verts[endrow[0]][1]
+    xy = [(v[0] - ox, v[1] - oy) for v in verts]
+    area = sum(xy[loop[k]][0] * xy[loop[(k + 1) % len(loop)]][1] - xy[loop[(k + 1) % len(loop)]][0] * xy[loop[k]][1]
+               for k in range(len(loop)))
+    if area < 0:
+        loop.reverse()
+    out = delaunay_2d_cdt([Vector(p) for p in xy], edges, [loop], 1, 1e-7)
+    o_verts, o_faces, o_orig = out[0], out[2], out[3]
+    if len(o_verts) != len(verts) or any(len(ov) != 1 for ov in o_orig):
+        raise MifOpError("the junction's outline crosses itself (the roads meet too sharply for these corners, or a "
+                         "corner overlaps the end row) - widen the angle or lower the radius. The host was restored.")
+    remap = [ov[0] for ov in o_orig]
+    # THE PAVED PART: the new road's surface and curb strip carried to the corners, the corners, the host's paved edge
+    row_part = endrow[codes.index(3):codes.index(-3) + 1]
+    host_part = [host_idx[r] for r in sorted(host_idx, key=lambda v: (1 if t_l > t_r else -1) * v)
+                 if min(t_l, t_r) - 1e-4 <= r <= max(t_l, t_r) + 1e-4]
+    paved = row_part + arcs[-1][1:-1] + host_part + list(reversed(arcs[1][1:-1]))
+    paved_xy = [xy[i] for i in paved]
+    buf = _Buf()
+    vid = {}
+    for oi, ii in enumerate(remap):
+        v = verts[ii]
+        vid[oi] = buf.vert((v[0], v[1], v[2]), v[4], v[3])
+    shoulder = cfg_n["shoulder"]
+    tris = []
+    for f in o_faces:
+        ids = [remap[i] for i in f]
+        if len(ids) != 3:
+            continue
+        (x0, y0), (x1, y1), (x2, y2) = (xy[i] for i in ids)
+        if (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0) < 0:
+            f = list(reversed(f))
+            ids = list(reversed(ids))
+        cxm, cym = sum(xy[i][0] for i in ids) / 3.0, sum(xy[i][1] for i in ids) / 3.0
+        role = "asphalt" if _in_poly(cxm, cym, paved_xy) else shoulder
+        bids = [vid[i] for i in f]
+        uv = [(buf.v[i][0] / tile, buf.v[i][1] / tile) for i in bids]
+        buf.face(bids, role, uv, list(uv))
+        tris.append(ids)
+    if not tris:
+        raise MifOpError("the junction triangulated to nothing - a defect in build_road's join. The host was restored.")
+    jname = "%s_Junction" % cfg_n["name"]
+    me = buf.to_mesh(jname, _slot_roles(buf), mats, "RoadUV", attrs=True)
+    obj = bpy.data.objects.new(me.name, me)
+    coll.objects.link(obj)
+    made.append(obj)
+    _tag(obj, cfg_n["name"], 0, "junction", road_h.cfg["name"])
+    hulls = []
+    if collision:
+        # THE HULLS ARE CUT FROM THE OUTLINE ALONE: the corners' vertices inside it would split every convex piece round
+        # them, so the outline is triangulated without them, merged into convex pieces, and each piece then takes every
+        # junction vertex inside it - its top stays on the surface
+        out2 = delaunay_2d_cdt([Vector(xy[i]) for i in loop], [], [list(range(len(loop)))], 1, 1e-7)
+        tris2 = []
+        for f in out2[2]:
+            ids = [loop[out2[3][i][0]] for i in f]
+            (x0, y0), (x1, y1), (x2, y2) = (xy[i] for i in ids)
+            tris2.append(ids if (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0) > 0 else list(reversed(ids)))
+        pieces = _convex_pieces(tris2, xy)
+        if len(pieces) > _HULL_BUDGET:
+            raise MifOpError("the junction needs %d convex hulls, over the budget of %d - a gentler angle or one radius "
+                             "lowers it. The host was restored." % (len(pieces), _HULL_BUDGET))
+        on_loop = set(loop)
+        for k, piece in enumerate(pieces):
+            poly = [xy[i] for i in piece]
+            inner = [i for i in range(len(verts)) if i not in on_loop and _in_convex(xy[i], poly)]
+            use = list(piece) + inner
+            pts = [verts[i][:3] for i in use] + [(verts[i][0], verts[i][1], verts[i][2] - 0.6) for i in use]
+            h = _hull_object("UCX_%s_%02d" % (jname, k), pts, coll, made)
+            _tag(h, cfg_n["name"], 0, "hull", jname)
+            hulls.append(h)
+    return obj, hulls, {"object": jname, "role": "junction", "lods": [_tris(me)], "hulls": len(hulls),
+                        "pavedFaces": sum(1 for r in buf.role if r == "asphalt"),
+                        "shoulderFaces": sum(1 for r in buf.role if r != "asphalt")}
+
+
+def _build_joined(params):
+    """build_road with join: the new road, the host rebuilt with a mouth, and the junction between them - all or none."""
+    started = time.perf_counter()
+    host, rl, rr, ease = _parse_join(params.get("join"))
+    hroot = bpy.data.objects.get(host)
+    if hroot is None or not hroot.get("mif_road"):
+        raise MifOpError("no road named '%s' to join (build_road's root Empty, which carries mif_road). NOTHING was "
+                         "created." % host)
+    hd = json.loads(hroot["mif_road"])
+    if not hd.get("params"):
+        raise MifOpError("the road '%s' was built before build_road kept its parameters on its root, so it cannot be "
+                         "rebuilt with a mouth; build it again, then join. NOTHING was created." % host)
+    if hd.get("mouths"):
+        raise MifOpError("the road '%s' already has a join (from %s); a second join onto one road is not built yet. "
+                         "NOTHING was created." % (host, ", ".join(m.get("by", "?") for m in hd["mouths"])))
+    if hd.get("join"):
+        raise MifOpError("the road '%s' itself joins '%s'; a road that ends in a join cannot take one. NOTHING was "
+                         "created." % (host, hd["join"].get("host")))
+    pn = {k: v for k, v in params.items() if k != "join"}
+    cfg_n, pis_n = _parse_build(pn)
+    if cfg_n["name"] == host:
+        raise MifOpError("the new road and the road it joins are both named '%s'. NOTHING was created." % host)
+    if cfg_n["closed"] or cfg_n["fitSegs"] is not None:
+        raise MifOpError("join ends an open road laid on points (or a curve's control polygon); a circuit or "
+                         "smoothing.fit has no end to join. NOTHING was created.")
+    file_n = cfg_n["file"]
+    cfg_n["file"] = None
+    path = before_file = None
+    if file_n is not None:
+        path = _resolve_out_path(file_n)
+        check_output_path(file_n, path, "exported")
+        before_file = file_before(path)
+        if before_file and not cfg_n["overwrite"]:
+            raise MifOpError("%s exists and overwrite is false. NOTHING was created." % path)
+    hp = dict(hd["params"])
+    host_notes = []
+    if hp.pop("file", None):
+        host_notes.append("the host's own FBX was not rewritten; export it again to carry the mouth")
+    cfg_h, pis_h = _parse_build(hp)
+    al_h = _make_alignment(cfg_h, pis_h)[0]
+    if abs(al_h.length - hd["length"]) > 1e-3:
+        raise MifOpError("rebuilt from its parameters the road '%s' is %.3f m long, and it was built %.3f m long - its "
+                         "curve has changed since; build it again, then join. NOTHING was created."
+                         % (host, al_h.length, hd["length"]))
+    road_h = _Road(al_h, cfg_h, _Section())
+    _base_section(road_h, cfg_h)
+    geo = _join_geometry(road_h, cfg_h, pis_n, cfg_n, rl, rr)
+    given_z = pis_n[-1]["co"][2]
+    pis_n[-1] = dict(pis_n[-1], co=geo["end"])
+    tl, tr = geo["slopes"]
+    keep_n = {}
+    out = _build_road(pn, parsed=(cfg_n, pis_n), ease=(ease, tl, tr), keep=keep_n)
+    mouth = dict(geo["mouth"], by=cfg_n["name"])
+    try:
+        aside = _set_aside(host)
+        try:
+            keep_h = {}
+            out_h = _build_road(hp, mouths=[mouth], keep=keep_h, design_extra={"mouths": [mouth]})
+            jobj, jhulls, jpart = _junction(geo, keep_h, keep_n, keep_n["coll"], [], keep_n["cfg"]["collision"])
+        except Exception:
+            _discard_road(host)
+            _restore(aside)
+            raise
+        _discard(aside["objs"], aside["coll"])
+    except Exception:
+        _discard_road(cfg_n["name"])
+        raise
+    c = geo["corners"]
+    join_out = {
+        "host": host, "side": "left" if geo["side"] > 0 else "right", "angleDeg": round(geo["angleDeg"], 2),
+        "hostStation": round(geo["station"], 3), "junction": jobj.name, "hulls": len(jhulls),
+        "radius": {"left": c[1]["r"], "right": c[-1]["r"]},
+        "mouth": {k: round(v, 3) for k, v in geo["mouth"].items() if k != "side"},
+        "edgeLineBroken": [round(geo["mouth"]["A"], 3), round(geo["mouth"]["B"], 3)] if cfg_h["edgeLines"] else None,
+        "end": [round(v, 4) for v in geo["end"]], "endHeightGiven": round(given_z, 4),
+        "ease": {"from": round(keep_n["L"] - ease, 3), "to": round(keep_n["L"], 3),
+                 "slopes": [round(tl, 5), round(tr, 5)],
+                 "measure": "the new road's crown over its last meters blends into the host's cross slope carried "
+                            "out to it; its end row lies on that plane, and so does the junction"},
+        "measure": "road_report on this road judges the join: the step at both seams, each corner's radius, no line "
+                   "across the join, hulls without gap or overlap"}
+    rootn = keep_n["root"]
+    d = json.loads(rootn["mif_road"])
+    d["join"] = {"host": host, "side": geo["side"], "junction": jobj.name, "radius": [c[1]["r"], c[-1]["r"]],
+                 "mouth": geo["mouth"], "easeFrom": keep_n["L"] - ease, "edgeLines": cfg_h["edgeLines"]}
+    rootn["mif_road"] = json.dumps(d)
+    out["parts"].append(jpart)
+    out["join"] = join_out
+    out["host"] = {"road": host, "rebuilt": True, "chunks": out_h["chunks"], "parts": len(out_h["parts"]),
+                   "notes": host_notes or None}
+    out["next"] = "road_report {\"road\": \"%s\"} measures it and judges the join" % cfg_n["name"]
+    if path is not None:
+        out["file"] = _export(keep_n["coll"], rootn, path, before_file)
+    out["elapsedSeconds"] = round(time.perf_counter() - started, 2)
+    return out
+
+
+def _hull_planes(obj):
+    mw = obj.matrix_world
+    vs = [mw @ v.co for v in obj.data.vertices]
+    if not vs:
+        return None
+    cen = sum(vs, Vector((0.0, 0.0, 0.0))) / len(vs)
+    planes = []
+    for p in obj.data.polygons:
+        a, b, c = (vs[i] for i in p.vertices[:3])
+        n = (b - a).cross(c - a)
+        if n.length < 1e-12:
+            continue
+        n.normalize()
+        d = n.dot(a)
+        if n.dot(cen) - d > 0:
+            n, d = -n, -d
+        planes.append((n, d))
+    lo = Vector((min(v.x for v in vs), min(v.y for v in vs), min(v.z for v in vs)))
+    hi = Vector((max(v.x for v in vs), max(v.y for v in vs), max(v.z for v in vs)))
+    return planes, lo, hi
+
+
+def _depth(hp, p):
+    """How far p stands outside a convex hull: the largest signed distance to its face planes (negative inside)."""
+    planes, lo, hi = hp
+    out = max(lo.x - p.x, p.x - hi.x, lo.y - p.y, p.y - hi.y, lo.z - p.z, p.z - hi.z)
+    if out > 0.05:
+        return out
+    return max(n.dot(p) - d for n, d in planes)
+
+
+def _join_check(road_name, design, thr, judge):
+    """road_report's judgement of a join, measured on the meshes: the seams, the corners, the lines, the hulls."""
+    from mathutils.kdtree import KDTree  # noqa: PLC0415
+    jd = design["join"]
+    host, sig, mouth = jd["host"], jd["side"], jd["mouth"]
+    jparts = _parts(road_name, ("junction",))
+    if not jparts:
+        judge("joinSeam", False, None, thr["maxJoinStep"], "maxJoinStep", error="the junction mesh is missing")
+        return {"junction": None}
+    jobj = jparts[0][0]
+    me = jobj.data
+    mw = jobj.matrix_world
+    ca = me.attributes.get("mif_col")
+    jv = [mw @ v.co for v in me.vertices]
+    jc = [ca.data[i].value for i in range(len(me.vertices))] if ca else [0] * len(jv)
+    out = {"junction": jobj.name}
+    # ---- the seams: every junction vertex on a seam against the nearest vertex of that road's surface
+    seam = {}
+    for code, rn in ((_JOIN_HOST, host), (_JOIN_NEW, road_name)):
+        surf = [o for o, _t in _parts(rn, ("surface",))]
+        pts = [o.matrix_world @ v.co for o in surf for v in o.data.vertices]
+        if not pts:
+            seam[rn] = {"vertices": 0, "maxStep": None, "maxGap": None}
+            continue
+        kd = KDTree(len(pts))
+        for i, p in enumerate(pts):
+            kd.insert((p.x, p.y, 0.0), i)
+        kd.balance()
+        step = gap = 0.0
+        n = 0
+        for v, c in zip(jv, jc):
+            if c != code:
+                continue
+            _co, i, dist = kd.find((v.x, v.y, 0.0))
+            n += 1
+            gap = max(gap, dist)
+            step = max(step, abs(pts[i].z - v.z))
+        seam[rn] = {"vertices": n, "maxStep": round(step, 5), "maxGap": round(gap, 5)}
+    worst = max((max(r["maxStep"] or 0.0, r["maxGap"] or 0.0) for r in seam.values()), default=None)
+    ok = all(r["vertices"] for r in seam.values()) and worst is not None and worst <= thr["maxJoinStep"] + 1e-9
+    judge("joinSeam", ok, None if worst is None else round(worst, 5), thr["maxJoinStep"], "maxJoinStep", seams=seam,
+          measure="each junction vertex on a seam against the nearest vertex of that road's surface: the larger of the "
+                  "height step and the gap in plan")
+    out["seams"] = seam
+    # ---- the corners: a circle fitted (least squares) to each corner's vertices
+    corners = {}
+    for code, side, r_asked in ((_JOIN_ARC_L, "left", jd["radius"][0]), (_JOIN_ARC_R, "right", jd["radius"][1])):
+        pts = [(v.x, v.y) for v, c in zip(jv, jc) if c == code]
+        rad = None
+        if len(pts) >= 3:
+            mx, my = sum(p[0] for p in pts) / len(pts), sum(p[1] for p in pts) / len(pts)
+            uu = [p[0] - mx for p in pts]
+            vv = [p[1] - my for p in pts]
+            suu, svv, suv = sum(u * u for u in uu), sum(v * v for v in vv), sum(u * v for u, v in zip(uu, vv))
+            suuu = sum(u ** 3 for u in uu)
+            svvv = sum(v ** 3 for v in vv)
+            suvv = sum(u * v * v for u, v in zip(uu, vv))
+            svuu = sum(v * u * u for u, v in zip(uu, vv))
+            det = suu * svv - suv * suv
+            if abs(det) > 1e-12:
+                uc = (0.5 * (suuu + suvv) * svv - 0.5 * (svvv + svuu) * suv) / det
+                vc = (0.5 * (svvv + svuu) * suu - 0.5 * (suuu + suvv) * suv) / det
+                rad = math.sqrt(uc * uc + vc * vc + (suu + svv) / len(pts))
+        okc = rad is not None and abs(rad - r_asked) <= thr["joinRadiusTolerance"] * r_asked
+        corners[side] = {"asked": r_asked, "measured": None if rad is None else round(rad, 3), "vertices": len(pts)}
+        judge("joinCorner%s" % side.capitalize(), okc, corners[side]["measured"], r_asked, "joinRadiusTolerance",
+              vertices=len(pts))
+    out["corners"] = corners
+    # ---- the lines: none across the join - the host's edge line broken over the mouth, none on the junction
+    marking = design["materials"].get("marking")
+    in_mouth = outside = 0
+    if jd.get("edgeLines", True):
+        for o, _t in _parts(host, ("surface",)):
+            hme = o.data
+            sa, hc = hme.attributes.get("mif_s"), hme.attributes.get("mif_col")
+            slots = [mm.name if mm else None for mm in hme.materials]
+            if sa is None or hc is None:
+                continue
+            for p in hme.polygons:
+                cs = {hc.data[i].value for i in p.vertices}
+                if not cs <= {2 * sig, sig} or len(cs) != 2 or slots[p.material_index] != marking:
+                    continue
+                sm = sum(sa.data[i].value for i in p.vertices) / len(p.vertices)
+                if mouth["A"] + 0.01 < sm < mouth["B"] - 0.01:
+                    in_mouth += 1
+                elif mouth["a"] - 10.0 < sm < mouth["A"] or mouth["B"] < sm < mouth["b"] + 10.0:
+                    outside += 1
+    jslots = [mm.name if mm else None for mm in me.materials]
+    j_marks = sum(1 for p in me.polygons if jslots[p.material_index] == marking)
+    okm = in_mouth + j_marks <= thr["maxJoinLineFaces"] and (outside > 0 or not jd.get("edgeLines", True))
+    judge("joinMarkings", okm, in_mouth + j_marks, thr["maxJoinLineFaces"], "maxJoinLineFaces",
+          hostEdgeLineFacesInMouth=in_mouth, hostEdgeLineFacesBeside=outside, junctionMarkingFaces=j_marks,
+          measure="marking faces across the join: the host's edge line between the corners and any on the junction "
+                  "(the edge line beside the mouth must still be there)")
+    out["markings"] = {"hostEdgeLineFacesInMouth": in_mouth, "hostEdgeLineFacesBeside": outside,
+                       "junctionMarkingFaces": j_marks}
+    # ---- the hulls: points over the junction 2 cm under its surface, each inside exactly one hull of either road
+    hull_objs = ([o for o, t in _parts(road_name, ("hull",)) if t.get("of") in (jobj.name,)]
+                 + _hulls_of(host, {o.name for o, _t in _parts(host, ("surface",))})
+                 + _hulls_of(road_name, {o.name for o, _t in _parts(road_name, ("surface",))}))
+    planes = [hp for hp in (_hull_planes(o) for o in hull_objs) if hp]
+    me.calc_loop_triangles()
+    gaps = overlaps = probes = 0
+    jh = _bvh([o for o, t in _parts(road_name, ("hull",)) if t.get("of") == jobj.name])
+    worst_dev = 0.0
+    asphalt = design["materials"].get("asphalt")
+    for tri in me.loop_triangles:
+        a, b, c = (jv[i] for i in tri.vertices)
+        for wa, wb, wc in ((1 / 3, 1 / 3, 1 / 3), (0.6, 0.2, 0.2), (0.2, 0.6, 0.2), (0.2, 0.2, 0.6)):
+            p = a * wa + b * wb + c * wc
+            probes += 1
+            # A GAP is a point in no hull even 5 mm out of it; an OVERLAP one in two, each by more than 5 mm (a point by
+            # a shared face is in both by nothing)
+            ds = [_depth(hp, Vector((p.x, p.y, p.z - 0.02))) for hp in planes]
+            if not any(d < 0.005 for d in ds):
+                gaps += 1
+            elif sum(1 for d in ds if d < -0.005) > 1:
+                overlaps += 1
+            if jh is not None and jslots[tri.material_index] == asphalt:
+                hit = jh.ray_cast(Vector((p.x, p.y, p.z + 5.0)), Vector((0, 0, -1)), 12.0)[0]
+                if hit is not None:
+                    worst_dev = max(worst_dev, abs(hit.z - p.z))
+    okh = probes > 0 and gaps == 0 and overlaps == 0 and (jh is None or worst_dev <= thr["maxCollisionDeviation"])
+    judge("joinCollision", okh, round(worst_dev, 4), thr["maxCollisionDeviation"], "maxCollisionDeviation",
+          probes=probes, gaps=gaps, overlaps=overlaps, hulls=len(planes),
+          measure="points over every junction triangle 2 cm under its surface, each inside one hull of the junction "
+                  "or either road's surface: a gap is a point in none (by 5 mm), an overlap one deep in two; the "
+                  "junction hulls' top against its paved surface by vertical rays")
+    out["collision"] = {"probes": probes, "gaps": gaps, "overlaps": overlaps, "maxDeviation": round(worst_dev, 4)}
+    return out
+
+
+# ============================================================================================== sketch (2026-11-29)
+# A DRAWN ROAD. sketch reads a drawing - a Grease Pencil stroke, the scene's annotation, a curve, a mesh outline, or
+# two edge lines - as a centreline and a width, and lays the road's tangent polygon on it. A CLOSED outline is a road
+# along its middle (its medial axis, the chordal axis of its triangulation), not a filled shape; an open stroke is the
+# centreline itself; two edge lines are the road between them. The centreline is simplified (Ramer-Douglas-Peucker, to
+# `tolerance`) into straights; each straight is the line through the middle half of its stretch of the drawing, and
+# the tangent polygon's corners are where those lines meet, each rounded by the largest radius that fits. Ends may be
+# snapped to named objects - a parking spot's empty, a gate - the road arriving or leaving along the target's axis for
+# `approach` meters. The answer says how far the road strays from the drawing, measured against the laid alignment.
+_SKETCH_KEYS = ("object", "annotation", "left", "right", "layer", "stroke", "as", "tolerance", "start", "end", "axis",
+                "approach")
+_SKETCH_AXES = {"X": (1.0, 0.0, 0.0), "Y": (0.0, 1.0, 0.0), "-X": (-1.0, 0.0, 0.0), "-Y": (0.0, -1.0, 0.0)}
+
+
+def _plan_len(pts, closed=False):
+    seq = list(pts) + ([pts[0]] if closed and pts else [])
+    return sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(seq, seq[1:]))
+
+
+def _resample(pts, closed, step):
+    """Points every `step` meters along a polyline in plan, heights carried; the last point kept on an open line."""
+    seq = list(pts) + ([pts[0]] if closed else [])
+    out, carry = [tuple(seq[0])], 0.0
+    for a, b in zip(seq, seq[1:]):
+        ln = math.hypot(b[0] - a[0], b[1] - a[1])
+        if ln < 1e-9:
+            continue
+        d = step - carry
+        while d <= ln + 1e-12:
+            t = d / ln
+            out.append(tuple(a[k] + (b[k] - a[k]) * t for k in range(3)))
+            d += step
+        carry = ln - (d - step)
+    if closed:
+        if math.hypot(out[-1][0] - out[0][0], out[-1][1] - out[0][1]) < 0.5 * step:
+            out.pop()
+    elif math.hypot(out[-1][0] - seq[-1][0], out[-1][1] - seq[-1][1]) > 1e-6:
+        out.append(tuple(seq[-1]))
+    return out
+
+
+def _rdp_idx(pts, eps, closed):
+    """Ramer-Douglas-Peucker in plan over indices, iterative: the kept indices in order."""
+
+    def run(seq, i0, i1):
+        keep, stack = {i0, i1}, [(i0, i1)]
+        while stack:
+            a, b = stack.pop()
+            ax, ay = seq[a][0], seq[a][1]
+            bx, by = seq[b][0], seq[b][1]
+            ln = math.hypot(bx - ax, by - ay)
+            worst, at = -1.0, None
+            for i in range(a + 1, b):
+                px, py = seq[i][0], seq[i][1]
+                d = (math.hypot(px - ax, py - ay) if ln < 1e-12
+                     else abs((bx - ax) * (py - ay) - (by - ay) * (px - ax)) / ln)
+                if d > worst:
+                    worst, at = d, i
+            if at is not None and worst > eps:
+                keep.add(at)
+                stack += [(a, at), (at, b)]
+        return keep
+    n = len(pts)
+    if not closed:
+        return sorted(run(pts, 0, n - 1))
+    far = max(range(n), key=lambda i: math.hypot(pts[i][0] - pts[0][0], pts[i][1] - pts[0][1]))
+    ext = list(pts) + [pts[0]]
+    return sorted({i % n for i in run(ext, 0, far) | run(ext, far, n)})
+
+
+def _line_fit(pts):
+    """(centroid, unit direction) of the least-squares line through plan points."""
+    n = len(pts)
+    mx, my = sum(p[0] for p in pts) / n, sum(p[1] for p in pts) / n
+    sxx = sum((p[0] - mx) ** 2 for p in pts)
+    syy = sum((p[1] - my) ** 2 for p in pts)
+    sxy = sum((p[0] - mx) * (p[1] - my) for p in pts)
+    ang = 0.5 * math.atan2(2.0 * sxy, sxx - syy)
+    return (mx, my), (math.cos(ang), math.sin(ang))
+
+
+def _tangent_polygon(dense, idx, closed):
+    """The tangent polygon of a simplified centreline: each stretch between kept indices is a straight - the line
+    through the middle half of the drawing there - and each corner is where two of them meet."""
+    n = len(dense)
+    spans = list(zip(idx, idx[1:])) + ([(idx[-1], idx[0] + n)] if closed else [])
+
+    def pts_of(a, b):
+        return [dense[i % n] for i in range(a, b + 1)]
+    lines = []
+    for a, b in spans:
+        q = (b - a) // 4
+        seg = pts_of(a + q, b - q) if b - a >= 4 else pts_of(a, b)
+        c, d = _line_fit(seg)
+        if d[0] * (dense[b % n][0] - dense[a][0]) + d[1] * (dense[b % n][1] - dense[a][1]) < 0:
+            d = (-d[0], -d[1])
+        lines.append((c, d, a, b))
+
+    def meet(l1, l2, fallback):
+        (c1, d1, _a1, _b1), (c2, d2, _a2, _b2) = l1, l2
+        den = d1[0] * d2[1] - d1[1] * d2[0]
+        if abs(den) < math.sin(math.radians(1.0)):
+            return None
+        t = ((c2[0] - c1[0]) * d2[1] - (c2[1] - c1[1]) * d2[0]) / den
+        p = (c1[0] + d1[0] * t, c1[1] + d1[1] * t)
+        # two lines meeting far past the drawing (a shallow turn between long stretches) keep the drawn vertex instead
+        reach = min(_plan_len(pts_of(l1[2], l1[3])), _plan_len(pts_of(l2[2], l2[3])))
+        if math.hypot(p[0] - fallback[0], p[1] - fallback[1]) > reach:
+            return fallback[:2]
+        return p
+    poly = []
+    if not closed:
+        poly.append(dense[0])
+    rng = range(len(lines)) if closed else range(1, len(lines))
+    for k in rng:
+        l1, l2 = lines[k - 1], lines[k]
+        v = dense[l2[2] % n]
+        p = meet(l1, l2, v)
+        if p is not None:
+            poly.append((p[0], p[1], v[2]))
+    if not closed:
+        poly.append(dense[-1])
+    out = []
+    for p in poly:
+        if out and math.hypot(p[0] - out[-1][0], p[1] - out[-1][1]) < 0.5:
+            continue
+        out.append(p)
+    return out
+
+
+def _sketch_obj_lines(name, layer, tail):
+    """[(points, closed)] in world space from a curve, a Grease Pencil object (any generation) or a mesh."""
+    from .ops_gpencil import _cyclic_of, _find_layer, _frame_strokes, _is_v3, _layers, _read_stroke  # noqa: PLC0415
+    obj = get_object(name)
+    mw = obj.matrix_world
+    notes = []
+    if obj.type == "CURVE":
+        if not obj.data.splines:
+            raise MifOpError("the curve '%s' has no splines. %s" % (name, tail))
+        pts, closed, _poly = _evaluate_curve(obj)
+        if len(obj.data.splines) > 1:
+            notes.append("'%s' has %d splines; the first was read." % (name, len(obj.data.splines)))
+        return [(pts, closed)], notes
+    if obj.type in ("GPENCIL", "GREASEPENCIL"):
+        v3 = _is_v3(obj)
+        if layer is not None:
+            lay = _find_layer(obj, layer, tail)[0]
+        else:
+            lay = getattr(obj.data.layers, "active", None) or (_layers(obj) or [None])[-1]
+        if lay is None:
+            raise MifOpError("the Grease Pencil object '%s' has no layers. %s" % (name, tail))
+        fr = _sketch_frame(lay)
+        if fr is None:
+            raise MifOpError("the layer of '%s' has no frames to read. %s" % (name, tail))
+        lines = [([tuple(mw @ co) for co, _sz, _op in _read_stroke(s, v3)], _cyclic_of(s, v3))
+                 for s in _frame_strokes(obj, fr)]
+        return [ln for ln in lines if len(ln[0]) >= 2], notes
+    if obj.type == "MESH":
+        me = obj.data
+        if me.polygons:
+            count = {}
+            for p in me.polygons:
+                for ek in p.edge_keys:
+                    count[ek] = count.get(ek, 0) + 1
+            ekeys = [ek for ek, c in count.items() if c == 1]
+        else:
+            ekeys = [tuple(e.vertices) for e in me.edges]
+        adj = {}
+        for a, b in ekeys:
+            adj.setdefault(a, []).append(b)
+            adj.setdefault(b, []).append(a)
+        if any(len(v) > 2 for v in adj.values()):
+            raise MifOpError("the mesh '%s' branches (a vertex on three or more outline edges); a drawn road is one "
+                             "loop or one chain. %s" % (name, tail))
+        seen, lines = set(), []
+        for start in sorted(adj, key=lambda v: len(adj[v])):
+            if start in seen:
+                continue
+            chain, prev, cur = [start], None, start
+            seen.add(start)
+            while True:
+                nxt = [v for v in adj[cur] if v != prev and v not in seen]
+                if not nxt:
+                    break
+                prev, cur = cur, nxt[0]
+                seen.add(cur)
+                chain.append(cur)
+            closed = len(chain) > 2 and chain[0] in adj[chain[-1]] and len(adj[chain[0]]) == 2
+            lines.append(([tuple(mw @ me.vertices[i].co) for i in chain], closed))
+        return lines, notes
+    raise MifOpError("'%s' is a %s; sketch reads a Grease Pencil object, a curve or a mesh (or the scene's annotation). "
+                     "%s" % (name, obj.type, tail))
+
+
+def _sketch_frame(layer):
+    """The layer's keyframe shown at the scene's current frame (the last one at or before it), else its first."""
+    frames = list(layer.frames)
+    if not frames:
+        return None
+    cur = bpy.context.scene.frame_current
+    before = [f for f in frames if f.frame_number <= cur]
+    return max(before, key=lambda f: f.frame_number) if before else min(frames, key=lambda f: f.frame_number)
+
+
+def _sketch_annotation_lines(layer, tail):
+    """[(points, closed)] from the scene's annotation (scene.grease_pencil to 4.5, scene.annotation from 5.0), whose
+    strokes are the legacy kind on every build: layers named by info, points with co, in world space."""
+    sc = bpy.context.scene
+    data = None
+    for attr in ("annotation", "grease_pencil"):
+        if attr in sc.bl_rna.properties:
+            data = getattr(sc, attr)
+            break
+    if data is None:
+        raise MifOpError("the scene has no annotation to read. %s" % tail)
+    lays = list(data.layers)
+    if isinstance(layer, str):
+        lay = next((x for x in lays if x.info == layer), None)
+        if lay is None:
+            raise MifOpError("the scene's annotation has no layer '%s' (it has: %s). %s"
+                             % (layer, ", ".join(x.info for x in lays) or "none", tail))
+    else:
+        lay = getattr(data.layers, "active", None) or (lays[-1] if lays else None)
+    if lay is None:
+        raise MifOpError("the scene's annotation has no layers. %s" % tail)
+    fr = _sketch_frame(lay)
+    if fr is None:
+        raise MifOpError("the annotation layer '%s' has no frames. %s" % (lay.info, tail))
+    # AN ANNOTATION POINT HAS ONLY co ON 5.x (no pressure or strength), so it is read here, not by ops_gpencil's
+    # _read_stroke, which reads a Grease Pencil object's points with their size and opacity
+    return [([tuple(p.co) for p in s.points], bool(getattr(s, "use_cyclic", False)))
+            for s in fr.strokes if len(s.points) >= 2]
+
+
+def _medial_axis(outline, tail):
+    """The middle of a closed outline: the chordal axis of its constrained triangulation (each inner edge's midpoint,
+    joined across each triangle), its longest path, the ends trimmed where the outline closes in (an end cap's corner
+    branches) and carried straight on to the outline. Returns (centreline points, half widths along it)."""
+    from mathutils.geometry import delaunay_2d_cdt  # noqa: PLC0415
+    from mathutils.kdtree import KDTree  # noqa: PLC0415
+    per = _plan_len(outline, True)
+    area = 0.5 * sum(a[0] * b[1] - b[0] * a[1] for a, b in zip(outline, outline[1:] + outline[:1]))
+    w_est = 2.0 * abs(area) / max(per, 1e-9) * 2.0
+    step = min(2.0, max(0.1, w_est / 8.0, per / 4000.0))
+    pts = _resample(outline, True, step)
+    if area < 0:
+        pts.reverse()
+    n = len(pts)
+    ox, oy = pts[0][0], pts[0][1]
+    out = delaunay_2d_cdt([Vector((p[0] - ox, p[1] - oy)) for p in pts], [], [list(range(n))], 1, 1e-7)
+    if len(out[0]) != n:
+        raise MifOpError("the outline crosses itself; draw it as one loop that does not cross. %s" % tail)
+    faces = [[o[0] for o in (out[3][i] for i in f)] for f in out[2]]
+    em = {}
+    for fi, f in enumerate(faces):
+        for k in range(3):
+            a, b = f[k], f[(k + 1) % 3]
+            em.setdefault((min(a, b), max(a, b)), []).append(fi)
+    nodes, adj = {}, {}
+
+    def node(key, p):
+        nodes.setdefault(key, p)
+        adj.setdefault(key, [])
+        return key
+
+    def link(a, b):
+        d = math.hypot(nodes[a][0] - nodes[b][0], nodes[a][1] - nodes[b][1])
+        adj[a].append((b, d))
+        adj[b].append((a, d))
+    for fi, f in enumerate(faces):
+        inner = []
+        for k in range(3):
+            a, b = f[k], f[(k + 1) % 3]
+            e = (min(a, b), max(a, b))
+            if len(em[e]) == 2:
+                inner.append(node(("e",) + e, ((pts[a][0] + pts[b][0]) / 2, (pts[a][1] + pts[b][1]) / 2,
+                                               (pts[a][2] + pts[b][2]) / 2)))
+        if len(inner) == 2:
+            link(inner[0], inner[1])
+        elif len(inner) == 3:
+            c = node(("f", fi), tuple(sum(pts[v][k] for v in f) / 3.0 for k in range(3)))
+            for e in inner:
+                link(c, e)
+    if len(nodes) < 2:
+        raise MifOpError("the outline is too small or too round to have a middle line. %s" % tail)
+
+    def farthest(src):
+        dist, prev, stack = {src: 0.0}, {src: None}, [src]
+        while stack:
+            u = stack.pop()
+            for v, d in adj[u]:
+                if v not in dist:
+                    dist[v] = dist[u] + d
+                    prev[v] = u
+                    stack.append(v)
+        far = max(dist, key=dist.get)
+        return far, prev
+    a_end, _p = farthest(next(iter(nodes)))
+    b_end, prev = farthest(a_end)
+    path, cur = [], b_end
+    while cur is not None:
+        path.append(nodes[cur])
+        cur = prev[cur]
+    kd = KDTree(n)
+    for i, p in enumerate(pts):
+        kd.insert((p[0], p[1], 0.0), i)
+    kd.balance()
+
+    def clear(p):
+        _co, i, _d = kd.find((p[0], p[1], 0.0))
+        best = 1e18
+        for j in (i - 1, i):
+            a, b = pts[j % n], pts[(j + 1) % n]
+            ex, ey = b[0] - a[0], b[1] - a[1]
+            ll = ex * ex + ey * ey
+            t = 0.0 if ll < 1e-18 else min(1.0, max(0.0, ((p[0] - a[0]) * ex + (p[1] - a[1]) * ey) / ll))
+            best = min(best, math.hypot(a[0] + ex * t - p[0], a[1] + ey * t - p[1]))
+        return best
+    dense = _resample(path, False, 0.5)
+    hws = [clear(p) for p in dense]
+    med = sorted(hws)[len(hws) // 2]
+    i0 = next((i for i, h in enumerate(hws) if h >= 0.8 * med), 0)
+    i1 = len(hws) - 1 - next((i for i, h in enumerate(reversed(hws)) if h >= 0.8 * med), 0)
+    if i1 - i0 < 4:
+        raise MifOpError("the outline's middle is too short for a road (its width is %.1f m along %.1f m). %s"
+                         % (2.0 * med, _plan_len(dense), tail))
+    core = dense[i0:i1 + 1]
+    # smoothed over the half width either side (the chordal axis steps by the outline's sampling)
+    k = max(1, int(med / 0.5))
+    sm = []
+    for i in range(len(core)):
+        lo, hi = max(0, i - k), min(len(core), i + k + 1)
+        sm.append(tuple(sum(core[j][c] for j in range(lo, hi)) / (hi - lo) for c in range(3)))
+    sm[0], sm[-1] = core[0], core[-1]
+    poly2 = [(p[0], p[1]) for p in pts]
+    for end in (0, -1):
+        a, b = (sm[1], sm[0]) if end == 0 else (sm[-2], sm[-1])
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        ln = math.hypot(dx, dy) or 1.0
+        p, d = b, 0.0
+        while d < 4.0 * med and _in_poly(p[0], p[1], poly2):
+            d += 0.1
+            p = (b[0] + dx / ln * d, b[1] + dy / ln * d, b[2])
+        if end == 0:
+            sm.insert(0, p)
+        else:
+            sm.append(p)
+    return _resample(sm, False, 0.5), [clear(p) for p in core]
+
+
+def _sketch_target(raw, key, axis, tail):
+    name = raw.get(key)
+    if name is None:
+        return None
+    if not isinstance(name, str):
+        raise MifOpError("sketch.%s names an object (a parking spot's empty, a gate), got %r. %s" % (key, name, tail))
+    obj = get_object(name)
+    mw = obj.matrix_world
+    v = mw.to_3x3() @ Vector(_SKETCH_AXES[axis])
+    ln = math.hypot(v.x, v.y)
+    if ln < 1e-6:
+        raise MifOpError("the %s target '%s' has its %s axis pointing straight up or down, so it gives no heading. %s"
+                         % (key, name, axis, tail))
+    loc = mw.translation
+    return {"object": name, "co": (loc.x, loc.y, loc.z), "dir": (v.x / ln, v.y / ln)}
+
+
+def _sketch_points(raw, cfg, width_given):
+    """build_road's sketch: (tangent polygon as corner dicts, closed, the answer's sketch summary)."""
+    tail = "NOTHING was created."
+    if not isinstance(raw, dict):
+        raise MifOpError("'sketch' takes a dict: object, annotation or left + right, with layer, stroke, as, tolerance, "
+                         "start, end, axis, approach. %s" % tail)
+    bad = sorted(set(raw) - set(_SKETCH_KEYS))
+    if bad:
+        raise MifOpError("'sketch' does not take %s; its keys are %s. %s" % (", ".join(bad), ", ".join(_SKETCH_KEYS), tail))
+    tol = _num(raw.get("tolerance", 0.5), "sketch.tolerance", 0.01, 50.0)
+    approach = _num(raw.get("approach", 20.0), "sketch.approach", 1.0, 500.0)
+    axis = raw.get("axis", "Y")
+    if axis not in _SKETCH_AXES:
+        raise MifOpError("sketch.axis is the target's local axis the road runs along: %s, got %r. %s"
+                         % (", ".join(_SKETCH_AXES), axis, tail))
+    as_ = raw.get("as")
+    if as_ not in (None, "outline", "centreline", "centerline"):
+        raise MifOpError("sketch.as takes outline or centreline, got %r. %s" % (as_, tail))
+    if (raw.get("left") is None) != (raw.get("right") is None):
+        raise MifOpError("sketch.left and sketch.right go together: the road's two drawn edges. %s" % tail)
+    srcs = [k for k in ("object", "annotation", "left") if raw.get(k) is not None]
+    if len(srcs) != 1:
+        raise MifOpError("sketch takes one drawing: 'object' (a Grease Pencil object, a curve or a mesh), "
+                         "'annotation' (true or a layer name) or 'left' and 'right' (two edge lines). %s" % tail)
+    stroke = raw.get("stroke")
+    if stroke is not None and (isinstance(stroke, bool) or not isinstance(stroke, int) or stroke < 0):
+        raise MifOpError("sketch.stroke is a stroke's index (0 the first), got %r. %s" % (stroke, tail))
+    layer = raw.get("layer")
+    if layer is not None and not isinstance(layer, str):
+        raise MifOpError("sketch.layer is a layer's name, got %r. %s" % (layer, tail))
+    notes = []
+
+    def pick(lines, label):
+        lines = [ln for ln in lines if len(ln[0]) >= 2 and _plan_len(ln[0], ln[1]) > 1.0]
+        if not lines:
+            raise MifOpError("%s holds no stroke or line longer than 1 m to read. %s" % (label, tail))
+        if stroke is not None:
+            if stroke >= len(lines):
+                raise MifOpError("%s has %d strokes; sketch.stroke %d is not one. %s" % (label, len(lines), stroke, tail))
+            return lines[stroke]
+        if len(lines) > 1:
+            notes.append("%s holds %d strokes; the longest was read (sketch.stroke picks another)." % (label, len(lines)))
+        return max(lines, key=lambda ln: _plan_len(ln[0], ln[1]))
+
+    widths = None
+    if raw.get("left") is not None:
+        kind = "edges"
+        sides = []
+        for key in ("left", "right"):
+            lines, nts = _sketch_obj_lines(raw[key], layer, tail)
+            notes += nts
+            pts, closed = pick(lines, "'%s'" % raw[key])
+            if closed:
+                raise MifOpError("the %s edge '%s' is closed; an edge line is open. %s" % (key, raw[key], tail))
+            sides.append(pts)
+        lft, rgt = sides
+        if (math.dist(lft[0][:2], rgt[0][:2]) + math.dist(lft[-1][:2], rgt[-1][:2])
+                > math.dist(lft[0][:2], rgt[-1][:2]) + math.dist(lft[-1][:2], rgt[0][:2])):
+            rgt = list(reversed(rgt))
+        # EACH LEFT POINT PAIRS WITH THE NEAREST POINT OF THE RIGHT EDGE (not the same share of its length: round a
+        # bend the inner edge is shorter, and pairing by share skews the pairs and widens the road)
+        lr = _resample(lft, False, 0.5)
+        dense, widths = [], []
+        for p in lr:
+            best, bq = 1e18, None
+            for a, b in zip(rgt, rgt[1:]):
+                ex, ey = b[0] - a[0], b[1] - a[1]
+                ll = ex * ex + ey * ey
+                t = 0.0 if ll < 1e-18 else min(1.0, max(0.0, ((p[0] - a[0]) * ex + (p[1] - a[1]) * ey) / ll))
+                q = (a[0] + ex * t, a[1] + ey * t, a[2] + (b[2] - a[2]) * t)
+                d = math.hypot(q[0] - p[0], q[1] - p[1])
+                if d < best:
+                    best, bq = d, q
+            dense.append(tuple((p[c] + bq[c]) / 2.0 for c in range(3)))
+            widths.append(best)
+        dense = _resample(dense, False, 0.5)
+        ref_pts = [(p[0], p[1], "edge") for p in lft + rgt]
+        closed_road = False
+        source = {"left": raw["left"], "right": raw["right"]}
+    else:
+        if raw.get("annotation") is not None:
+            ann = raw["annotation"]
+            if ann is not True and not isinstance(ann, str):
+                raise MifOpError("sketch.annotation takes true (the active layer) or a layer's name, got %r. %s"
+                                 % (ann, tail))
+            pts, closed = pick(_sketch_annotation_lines(ann if isinstance(ann, str) else layer, tail),
+                               "the scene's annotation")
+            source = {"annotation": ann}
+        else:
+            lines, nts = _sketch_obj_lines(raw["object"], layer, tail)
+            notes += nts
+            pts, closed = pick(lines, "'%s'" % raw["object"])
+            source = {"object": raw["object"]}
+        length = _plan_len(pts)
+        gap = math.hypot(pts[-1][0] - pts[0][0], pts[-1][1] - pts[0][1])
+        if not closed and len(pts) > 3 and gap < max(2.0 * tol, 0.02 * length):
+            closed = True
+            pts = pts[:-1] if gap < 1e-6 else pts
+            notes.append("the drawing's ends meet (%.2f m apart), so it was read as closed." % gap)
+        if as_ == "outline" and not closed:
+            raise MifOpError("sketch.as outline needs a closed drawing; this one's ends are %.1f m apart. %s"
+                             % (gap, tail))
+        if closed and as_ not in ("centreline", "centerline"):
+            kind = "outline"
+            dense, hws = _medial_axis(list(pts), tail)
+            widths = [2.0 * h for h in hws]
+            ref_pts = [(p[0], p[1], "edge") for p in pts]
+            closed_road = False
+        else:
+            kind = "circuit" if closed else "stroke"
+            dense = _resample(list(pts), closed, 0.5)
+            ref_pts = [(p[0], p[1], "centre") for p in dense]
+            closed_road = closed
+    if widths and not width_given:
+        med = sorted(widths)[len(widths) // 2]
+        cfg["width"] = min(60.0, max(3.0, med))
+        if cfg["width"] != med:
+            notes.append("the drawing's median width %.2f m is outside build_road's 3-60 m; %.2f m was used."
+                         % (med, cfg["width"]))
+    hw = cfg["width"] / 2.0
+    start = _sketch_target(raw, "start", axis, tail)
+    end = _sketch_target(raw, "end", axis, tail)
+    if closed_road and (start or end):
+        raise MifOpError("a closed drawing laid as a circuit has no ends to snap; leave start and end out or give "
+                         "sketch.as outline. %s" % tail)
+    if len(dense) < 3:
+        raise MifOpError("the drawing is too short to read a road from. %s" % tail)
+    best, eps, err = None, tol, None
+    for _attempt in range(5):
+        idx = _rdp_idx(dense, eps, closed_road)
+        poly = _tangent_polygon(dense, idx, closed_road)
+        if start:
+            p0 = start["co"]
+            p1 = (p0[0] + start["dir"][0] * approach, p0[1] + start["dir"][1] * approach, p0[2])
+            rest = [p for p in poly[1:] if math.hypot(p[0] - p0[0], p[1] - p0[1]) > 1.5 * approach]
+            poly = [p0, p1] + rest
+        if end:
+            p0 = end["co"]
+            p1 = (p0[0] - end["dir"][0] * approach, p0[1] - end["dir"][1] * approach, p0[2])
+            rest = [p for p in poly[:-1] if math.hypot(p[0] - p0[0], p[1] - p0[1]) > 1.5 * approach]
+            poly = rest + [p1, p0]
+        clean = []
+        for p in poly:
+            if clean and math.hypot(p[0] - clean[-1][0], p[1] - clean[-1][1]) < 0.5:
+                continue
+            clean.append(p)
+        pis = [{"co": tuple(p), "radius": None, "speed": None, "spiral": None} for p in clean]
+        if len(pis) < (3 if closed_road else 2):
+            err = "the simplified drawing has %d points" % len(pis)
+            eps *= 0.5
+            continue
+        try:
+            al = _layout(pis, closed_road, cfg["smooth"], cfg["designSpeed"], cfg["spiralP"])
+        except MifOpError as e:
+            err = str(e)
+            eps *= 1.6
+            continue
+        proj = _Proj(al, 0.5)
+        lo_s = approach if start else 0.0
+        hi_s = al.length - (approach if end else 0.0)
+        devs = []
+        for x, y, what in ref_pts:
+            s, n = proj(x, y)
+            if not closed_road and (s <= lo_s + 1e-3 or s >= hi_s - 1e-3):
+                continue
+            devs.append((abs(abs(n) - (hw if what == "edge" else 0.0)), x, y, s))
+        if not devs:
+            err = "no point of the drawing lies beside the laid road"
+            break
+        worst = max(devs)
+        res = {"pis": pis, "max": worst[0], "mean": sum(d[0] for d in devs) / len(devs), "at": worst[1:],
+               "eps": eps, "n": len(devs)}
+        if best is None or res["max"] < best["max"]:
+            best = res
+        if res["max"] <= tol:
+            break
+        eps *= 0.5
+    if best is None:
+        raise MifOpError("the drawing's tangent polygon could not be laid out: %s" % (err or "no attempt succeeded"))
+    summary = {
+        "kind": kind, "source": source, "closed": closed_road, "tolerance": tol, "simplifiedTo": round(best["eps"], 4),
+        "tangentPolygon": [[round(c, 3) for c in p["co"]] for p in best["pis"]],
+        "width": {"used": round(cfg["width"], 3), "given": bool(width_given)},
+        "deviation": {"max": round(best["max"], 4), "mean": round(best["mean"], 4),
+                      "worstAt": [round(best["at"][0], 2), round(best["at"][1], 2)],
+                      "worstStation": round(best["at"][2], 2), "points": best["n"],
+                      "withinTolerance": best["max"] <= tol,
+                      "measure": ("each drawn point against the laid alignment in plan: a centreline point's distance "
+                                  "from it, an edge or outline point's distance from the road's edge at half the width "
+                                  "used; the ends' caps and snapped approaches are left out")},
+        "start": None if not start else {"target": start["object"], "heading": [round(v, 4) for v in start["dir"]],
+                                         "approach": approach},
+        "end": None if not end else {"target": end["object"], "heading": [round(v, 4) for v in end["dir"]],
+                                     "approach": approach},
+        "notes": notes or None}
+    if widths:
+        ws = sorted(widths)
+        summary["width"].update({"drawnMin": round(ws[0], 3), "drawnMedian": round(ws[len(ws) // 2], 3),
+                                 "drawnMax": round(ws[-1], 3),
+                                 "measure": "build_road lays one width; the drawing's span along its middle is given, "
+                                            "and its median used unless width is"})
+    return best["pis"], closed_road, summary
 
 
 # ============================================================================================== dressing
@@ -2554,7 +3975,7 @@ def _dress(road, cfg, name, coll, mats, jumps_out):
         hi_z = -1e9
         for ds in (-0.3, 0.0, 0.3):
             _x2, _y2, _t2, _k2, z2, b2 = road.frame((st2 + ds) % L if al.closed else min(L, max(0.0, st2 + ds)))
-            sl2, sr2 = _side_slopes(b2, cfg["crown"])
+            sl2, sr2 = road.slopes((st2 + ds) % L if al.closed else min(L, max(0.0, st2 + ds)))
             hi_z = max(hi_z, z2 + max(0.0, sl2 * road.hw, sr2 * road.hw))
         _xl, _yl, _zl, _tl = beside(st2, 1, 0.3)
         _xr, _yr, _zr, _tr = beside(st2, -1, 0.3)
@@ -2907,10 +4328,13 @@ def _open_ranges(sect, side, L):
     return _ranges_union(out)
 
 
-def _thin(rows, step):
+def _thin(rows, step, keep=()):
+    """Every step-th row, the last, and any row in keep (a join's mouth ends, which every LOD must cut at)."""
     out = rows[::step]
     if out[-1] != rows[-1]:
         out.append(rows[-1])
+    if keep:
+        out = sorted(set(out) | {r for r in rows if r in keep})
     return out
 
 
@@ -2987,6 +4411,10 @@ def _surface(road, rows, tile, drop_marks=False):
             raise MifOpError("rows %.2f and %.2f have different column counts - a defect in build_road." % (sa, sb))
         for c in range(len(a) - 1):
             role = roles_rows[ri][c]
+            c0, c1 = ca[c][0], ca[c + 1][0]
+            if (road.mouths and min(abs(c0), abs(c1)) >= 3 and c0 * c1 > 0
+                    and road.in_mouth(1 if c0 > 0 else -1, sa, sb)):
+                continue      # A MOUTH: the shoulder beyond the paved edge is the junction's (join)
             ids = (a[c], a[c + 1], b[c + 1], b[c])
             uv0 = [(buf.v[i][0] / tile, buf.v[i][1] / tile) for i in ids]
             uv1 = [((hw - ca[c][1]) / w, sa / tile), ((hw - ca[c + 1][1]) / w, sa / tile),
@@ -3029,14 +4457,19 @@ def _role_between(cols, roles, i, j):
 
 def _surface_hull_points(road, rows):
     pts = []
+    # IN A MOUTH the hull stops at the paved edge on that side, where the junction's hulls take over (join)
+    cut = {sd for sd in (1, -1) if road.mouths and road.in_mouth(sd, rows[0], rows[-1])}
     for i, s in enumerate(rows):
         x, y, th, k, z, _b = road.frame(s)
         cols, _r = road.columns(s, False)
         for code, n, h in cols:
             if abs(code) in (2, 6):
                 continue
+            sd = 1 if code > 0 else -1
+            if code and sd in cut and abs(code) >= 4:
+                continue
             pts.append(_pt(x, y, th, n, z + h))
-            if i in (0, len(rows) - 1) and abs(code) == 5:
+            if i in (0, len(rows) - 1) and abs(code) == (3 if code and sd in cut else 5):
                 pts.append(_pt(x, y, th, n, z + h - 0.6))
     return pts
 
@@ -3055,7 +4488,7 @@ def _hull_dev(road, s0, s1):
     for q in range(1, 8):
         s = s0 + (s1 - s0) * q / 8.0
         x, y, th, _k, z, bnk = road.frame(s)
-        sl, sr = _side_slopes(bnk, road.cfg["crown"])
+        sl, sr = road.slopes(s)
         for off in (0.0, road.hw - 0.5, -(road.hw - 0.5)):
             zt = z + (sl if off > 0 else sr) * abs(off)
             hit = tree.ray_cast(Vector(_pt(x, y, th, off, zt + 5.0)), down, 20.0)[0]
@@ -3099,7 +4532,7 @@ def _curbs(road, cs, a, b, lod, tile):
         grid, along, prev = [], 0.0, None
         for s in rows:
             x, y, th, k, z, bnk = road.frame(s)
-            sl, sr = _side_slopes(bnk, road.cfg["crown"])
+            sl, sr = road.slopes(s)
             slope = sl if side > 0 else sr
             taper = max(0.15, min(1.0, (s - c["s0"]) / 0.6, (c["s1"] - s) / 0.6))
             rib = 0.0 if lod else _RIB_AMP * 0.5 * (1.0 + math.cos(2.0 * math.pi * (s - c["s0"]) / _RIB_PERIOD))
@@ -3140,7 +4573,7 @@ def _curb_hull_points(road, c, lo, hi):
     rows = [lo] + [s for s in _curb_rows(c, lo, hi, 0.6) if lo < s < hi] + [hi]
     for s in rows:
         x, y, th, k, z, bnk = road.frame(s)
-        sl, sr = _side_slopes(bnk, road.cfg["crown"])
+        sl, sr = road.slopes(s)
         slope = sl if side > 0 else sr
         taper = max(0.0, min(1.0, (s - c["s0"]) / 0.6, (c["s1"] - s) / 0.6))
         for u, hh in ((0.0, 0.004), (0.25, ht), (cw - 0.2, ht), (cw, 0.004)):
@@ -3187,7 +4620,7 @@ def _group(comps, maxlen):
 def _barrier_base(road, side, s):
     """(x, y, th, n at the barrier's road face, z of the ground there, shoulder slope sign) for one side."""
     x, y, th, k, z, bnk = road.frame(s)
-    sl, sr = _side_slopes(bnk, road.cfg["crown"])
+    sl, sr = road.slopes(s)
     cols = road.side_cols(s, side, sl if side > 0 else sr)
     n = cols[-1][1]
     return x, y, th, side * n, z + cols[-1][2] + _jump_profile_y(road.jump_profiles, s)
@@ -3898,7 +5331,10 @@ def op_road_report(params):
     # ---------------------------------------------------------------- cross-section, barriers, collision, UVs, jumps
     if mode == "road":
         # bank_rows and S come from the same rows, index for index
-        straight = [b for i, b in enumerate(bank_rows) if abs(K[i]) < 1.0 / thr["straightRadius"] and abs(b[1]) < 0.2]
+        # A JOIN'S EASE is the join's (judged below): the crown there blends into the host's cross slope
+        ease_from = (design.get("join") or {}).get("easeFrom")
+        straight = [b for i, b in enumerate(bank_rows) if abs(K[i]) < 1.0 / thr["straightRadius"] and abs(b[1]) < 0.2
+                    and (ease_from is None or b[0] < ease_from)]
         hw = design["width"] / 2.0
         crowns = [b[3] / hw for b in straight]
         widths = [b[2] for b in bank_rows]
@@ -3915,6 +5351,11 @@ def op_road_report(params):
         out["collision"] = _collision_check(road_name, design, rows, surfaces, thr, judge)
         out["uvStretch"] = _uv_check(road_name, design, thr, judge)
         out["jumps"] = _jump_check(road_name, design, rows, S, K, G, thr, judge, surfaces)
+        if design.get("join"):
+            out["join"] = _join_check(road_name, design, thr, judge)
+        if design.get("mouths"):
+            out["mouths"] = [{"by": m.get("by"), "side": "left" if m["side"] > 0 else "right",
+                              "from": round(m["a"], 3), "to": round(m["b"], 3)} for m in design["mouths"]]
     warns = [c for c in checks if c["status"] == "warn"]
     out["checks"] = checks
     out["summary"] = {"clean": not warns, "checks": len(checks), "warnings": len(warns),
@@ -4209,9 +5650,10 @@ def _barrier_check(road_name, design, rows, thr, judge):
         hulls = _hulls_of(road_name, {o.name for o in parts})
         open_r = design["open"].get(str(side), [])
         tree = _bvh(hulls)
-        gaps, cur, misses, probes = [], None, 0, 0
+        gaps, cur, misses, probes, skipped = [], None, 0, 0, 0
         for s in _probe_stations(rows):
             if any(a - 0.01 <= s <= b + 0.01 for a, b in open_r):
+                skipped += 1
                 if cur:
                     gaps.append(cur)
                     cur = None
@@ -4238,8 +5680,9 @@ def _barrier_check(road_name, design, rows, thr, judge):
             gaps.append(cur)
         gap_rows = [{"from": round(a, 3), "to": round(b, 3), "length": round(b - a, 3)} for a, b in gaps]
         longest = max((g["length"] for g in gap_rows), default=0.0)
-        # a miss at a single probe is a gap at least as long as the probe spacing around it
-        ok = probes > 0 and not gap_rows
+        # a miss at a single probe is a gap at least as long as the probe spacing around it. A SIDE OPEN END TO END
+        # (barriers none) has nothing to probe and is not a gap (FOUND 2026-11-29: it warned, as an empty measurement)
+        ok = (probes > 0 or skipped > 0) and not gap_rows
         judge("barrier%s" % ("Left" if side > 0 else "Right"), ok, round(longest, 3), thr["maxBarrierGap"],
               "maxBarrierGap", probes=probes, misses=misses, gaps=gap_rows[:20], hulls=len(hulls),
               openSections=open_r)

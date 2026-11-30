@@ -1,3 +1,4 @@
+# Copyright 2026 Mifsopo. All Rights Reserved.
 """Assets already on the person's account, read in Studio: the imported MeshPart's pivot and the file's axis mapping.
 
     rbx_asset_probe   an EXISTING asset loaded into Workspace.MifScratch (InsertService:LoadAsset, a read of an asset the

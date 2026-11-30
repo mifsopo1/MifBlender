@@ -1,3 +1,4 @@
+# Copyright 2026 Mifsopo. All Rights Reserved.
 """Modeled kits over grey-box parts: the manifest, its placement rules, the palette atlas and the part-kit check, as plain
 arithmetic shared by every tool that uses them (standard library only, no Studio and no Blender).
 

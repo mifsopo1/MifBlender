@@ -307,6 +307,88 @@ def _builtin_op_table():
     table.update(ops_gamebake.OPS)
     from . import ops_detailbake
     table.update(ops_detailbake.OPS)
+    from . import ops_print
+    table.update(ops_print.OPS)
+    from . import ops_curve4
+    table.update(ops_curve4.OPS)
+    from . import ops_meshops
+    table.update(ops_meshops.OPS)
+    from . import ops_select
+    table.update(ops_select.OPS)
+    from . import ops_sceneaudit
+    table.update(ops_sceneaudit.OPS)
+    from . import ops_uvplus
+    table.update(ops_uvplus.OPS)
+    from . import ops_bakeplus
+    table.update(ops_bakeplus.OPS)
+    from . import ops_mat4
+    table.update(ops_mat4.OPS)
+    from . import ops_matconvert
+    table.update(ops_matconvert.OPS)
+    from . import ops_retopo
+    table.update(ops_retopo.OPS)
+    from . import ops_sculpt2
+    table.update(ops_sculpt2.OPS)
+    from . import ops_curveplus
+    table.update(ops_curveplus.OPS)
+    from . import ops_model3
+    table.update(ops_model3.OPS)
+    from . import ops_scene4
+    table.update(ops_scene4.OPS)
+    from . import ops_vseplus
+    table.update(ops_vseplus.OPS)
+    from . import ops_gpplus2
+    table.update(ops_gpplus2.OPS)
+    from . import ops_settle
+    table.update(ops_settle.OPS)
+    from . import ops_physplus
+    table.update(ops_physplus.OPS)
+    from . import ops_simbuild
+    table.update(ops_simbuild.OPS)
+    from . import ops_rig4
+    table.update(ops_rig4.OPS)
+    from . import ops_renderplus
+    table.update(ops_renderplus.OPS)
+    from . import ops_weights
+    table.update(ops_weights.OPS)
+    from . import ops_drivers
+    table.update(ops_drivers.OPS)
+    from . import ops_anim2
+    table.update(ops_anim2.OPS)
+    from . import ops_anim3
+    table.update(ops_anim3.OPS)
+    from . import ops_anim4
+    table.update(ops_anim4.OPS)
+    from . import ops_particlesplus
+    table.update(ops_particlesplus.OPS)
+    from . import ops_matcheck
+    table.update(ops_matcheck.OPS)
+    from . import ops_camlight
+    table.update(ops_camlight.OPS)
+    from . import ops_meshops2
+    table.update(ops_meshops2.OPS)
+    from . import ops_modstack
+    table.update(ops_modstack.OPS)
+    from . import ops_nodes2
+    table.update(ops_nodes2.OPS)
+    from . import ops_gnzones
+    table.update(ops_gnzones.OPS)
+    from . import ops_lightplus
+    table.update(ops_lightplus.OPS)
+    from . import ops_handoff2
+    table.update(ops_handoff2.OPS)
+    from . import ops_fileplus
+    table.update(ops_fileplus.OPS)
+    from . import ops_miscplus
+    table.update(ops_miscplus.OPS)
+    from . import ops_io3
+    table.update(ops_io3.OPS)
+    from . import ops_file4
+    table.update(ops_file4.OPS)
+    from . import ops_media4
+    table.update(ops_media4.OPS)
+    from . import ops_mesh4
+    table.update(ops_mesh4.OPS)
     return table
 
 
@@ -552,31 +634,52 @@ def _run_batch(params, table, started, committing=False):
 # refusals all fire before the first write).
 # 2026-10-06: assign_node_group - "exposedInputs" is the attached group's inputs read back off the modifier after the
 # write; a refusal after a library append takes the append back first.
+# 2026-11-29: bevel_vertices, slide_vertices, randomize_vertices, mesh_intersect and island_ids_attribute (ops_meshops2) -
+# "after" is mesh_counts read after the write; every refusal fires before the mesh is written.
 # 2026-10-08: draw_grease_pencil_strokes (ops_gpencil) - "layerFrames" is the layer's frames read after the write; every
 # refusal fires before the first stroke is drawn.
 # 2026-10-07: attach_hood, attach_sleeve and displace_by_rule (ops_garment) - "counts" is mesh_counts read after the
 # write; every refusal fires before the bmesh is written.
+# 2026-11-29: arrange_nodes (ops_nodes2) - "linksUnchanged" is the tree's live link list compared before and after the
+# moves; every refusal fires before the first node moves.
+# cloth_sewing (ops_physplus) - "looseEdges" is the mesh's loose edges counted after the sewing edges are written (or
+# removed); set_force_field - "field" is the field's state read back after the writes. Every refusal of either fires
+# before the first write, and set_force_field's write errors put the snapshot back before re-raising.
+# 2026-11-29: edit_lattice, set_boids, set_text_format, separate_curve and edit_curve_profile (ops_curve4) - each key is
+# the state read back after the write, and every refusal fires before it (set_boids validates on a scratch copy first).
+# separate_curve's `new` (the split-off object's name) and the curve ops' evaluatedChanged (the before/after verdict no
+# read can return later) are the generator's KEEP, so edit_curve_mapping has no row.
 READBACK_SUPPRESSES = {
     "add_group_interface":     ("interface",),
     "add_inner_layer":         ("after",),
     "add_quads_on_surface":    ("after",),
     "add_rigid_body_constraint": ("joints",),
     "add_strip":               ("soundStrip",),
+    "arrange_nodes":           ("linksUnchanged",),
     "assign_action":           ("info", "previousActionNow"),
     "assign_node_group":       ("exposedInputs",),
     "attach_hood":             ("counts",),
     "attach_sleeve":           ("counts",),
+    "beautify_faces":          ("after",),
     "bevel_edges":             ("objectAfter", "offSeamVerts"),
+    "bevel_vertices":         ("after",),
     "build_rib":               ("after",),
     "cell_pattern":            ("counts",),
+    "cloth_sewing":            ("looseEdges",),
     "conform_sheet":           ("counts",),
     "create_action":           ("info",),
     "create_node_group":       ("interface",),
     "create_primitive":        ("object",),
+    "curve_extend":            ("lengthAfterM",),
+    "curve_make_segment":      ("pointsAfter", "spline"),
     "cut_eyelets":             ("after",),
     "displace_by_rule":        ("counts",),
     "dissolve_mesh_elements": ("after",),
+    "driver_edit":             ("after", "variables"),
     "duplicate_collection":    ("inScene",),
+    "edit_curve_profile":      ("profile",),
+    "edit_lattice":            ("after", "deforms"),
+    "edit_mask":               ("layers",),
     "edit_strip":              ("right", "strip"),
     "export_mesh":             ("exported",),
     "extrude_mesh":           ("after",),
@@ -585,6 +688,7 @@ READBACK_SUPPRESSES = {
     "gather_loop":             ("after",),
     "import_mesh":             ("imported",),
     "inset_faces":            ("after",),
+    "island_ids_attribute":   ("after",),
     "join_boundary_loops":    ("after",),
     "join_objects":            ("verts",),
     "knife_cut":              ("after",),
@@ -594,31 +698,49 @@ READBACK_SUPPRESSES = {
     "list_libraries":         ("libraries",),
     "load_clip":              ("clip",),
     "loop_cut":               ("after",),
+    "make_faces_planar":      ("after",),
     "merge_vertices":         ("after",),
+    "mesh_intersect":         ("after",),
+    "node_tree_cleanup":       ("stillReachingOutput",),
     "offset_edges":           ("after",),
+    "palette_edit":            ("palettes",),
+    "poke_faces":             ("after",),
     "quilt_surface":           ("after",),
+    "randomize_vertices":     ("after",),
     "remove_modifier":         ("meshUnchanged",),
     "sculpt_stroke":           ("after",),
     "rip_edges":               ("after",),
+    "rotate_edges":           ("after",),
+    "separate_curve":          ("source", "splines"),
     "separate_mesh":           ("verts",),
+    "set_boids":               ("after",),
     "set_clip":               ("stabilizationResidual",),
     "set_collection_exporter": ("exporter",),
     "set_custom_property":     ("libraryOverridable", "properties"),
+    "set_force_field":         ("field",),
     "set_freestyle":           ("lineSets",),
     "set_keying_set":          ("keyingSet", "keyingSets"),
     "set_library":            ("after",),
     "set_light_linking":       ("blockerMembers", "receiverMembers"),
+    "set_linestyle_modifiers": ("modifiers",),
     "set_mesh_attribute":      ("attribute",),
+    "set_metaball":            ("elements", "evaluatedBounds"),
     "set_modifier":            ("readBack",),
     "set_nla_strip":           ("after",),
     "set_render_settings":     ("after", "eeveeRaytracing", "video"),
+    "set_text_format":         ("dimensionsAfter",),
     "set_vertex_color":        ("activeColor",),
-    "set_world":               ("after", "sun"),
+    "set_world":               ("after", "rayVisibility", "sun"),
+    "slide_vertices":         ("after",),
+    "set_viewport_shading":    ("overlay",),
     "subdivide_mesh":          ("after",),
     "transfer_by_uv":          ("counts",),
     "transform_object":        ("object",),
     "trim_to_outline":         ("after",),
     "uv_unwrap":               ("layout",),
+    "world_fog_volume":        ("fog",),
+    "world_gradient":          ("below", "colorAt", "elevation30", "horizon", "nadir", "zenith"),
+    "world_hdri_adjust":       ("averageLuminanceAfter", "grade"),
     "wrap_to_target":          ("counts",),
     "draw_grease_pencil_strokes": ("layerFrames",),
 }
@@ -639,9 +761,12 @@ READBACK_REFUSED = (
 READBACK_READ_ACTIONS = {
     "set_keying_set": ("LIST",),
     "set_mesh_attribute": ("READ",),
+    "edit_mask": ("LIST",),
+    "palette_edit": ("LIST",),
 }
 READBACK_READ_WHEN_ONLY = {
     "set_freestyle": ("viewLayer",),
+    "set_metaball": ("object",),
 }
 
 
@@ -813,6 +938,8 @@ def _dispatch(request, started):
             return jsonable(dict(getattr(exc, "payload", None) or {}, ok=False, endpoint=endpoint, error=str(exc),
                                  nothingWritten=True, elapsedMs=round((time.perf_counter() - started) * 1000.0, 2)))
 
+    # A STATUS POLL pushes no step unless it wrote (ops_undo.STATUS_POLLS)
+    polling = ops_undo.begin_poll(endpoint, params)
     ops_undo.before_write(endpoint)
     try:
         if bulk == "commit":
@@ -830,7 +957,8 @@ def _dispatch(request, started):
             cap.gate(endpoint, params)
         result = fn(params)
     except MifOpError as exc:
-        ops_undo.after_write(endpoint, refused=True)
+        if not polling or ops_undo.end_poll()[1]:
+            ops_undo.after_write(endpoint, refused=True)
         # A deliberate, actionable refusal from an op. Not a bug -- do not
         # print a traceback for these, the message IS the diagnosis. A capped call's preview rides in its payload.
         # OK AND ERROR LEAD THE REPLY (found 2026-11-18): after a 170-name targets list, a log line cut at 1,500
@@ -841,13 +969,15 @@ def _dispatch(request, started):
                    elapsedMs=round((time.perf_counter() - started) * 1000.0, 2))
         return jsonable(out)
     except Exception as exc:  # noqa: BLE001
-        ops_undo.after_write(endpoint)
+        if not polling or ops_undo.end_poll()[1]:
+            ops_undo.after_write(endpoint)
         traceback.print_exc()
         return {"ok": False, "endpoint": endpoint,
                 "error": "%s: %s" % (type(exc).__name__, exc),
                 "traceback": traceback.format_exc(),
                 "elapsedMs": round((time.perf_counter() - started) * 1000.0, 2)}
-    ops_undo.after_write(endpoint, result=result if isinstance(result, dict) else {})
+    if not polling or ops_undo.end_poll()[1]:
+        ops_undo.after_write(endpoint, result=result if isinstance(result, dict) else {})
 
     out = {"ok": True, "endpoint": endpoint}
     if isinstance(result, dict):

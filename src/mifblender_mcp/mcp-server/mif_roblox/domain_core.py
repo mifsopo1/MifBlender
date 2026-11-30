@@ -1,3 +1,4 @@
+# Copyright 2026 Mifsopo. All Rights Reserved.
 """Core tier 0 left-overs (lane R2): attributes, tags, script create and patch - composites over the generic rbx_* tools.
 
     rbx_attributes     Instance:GetAttributes, SetAttribute (each read back through GetAttribute), and removal (SetAttribute

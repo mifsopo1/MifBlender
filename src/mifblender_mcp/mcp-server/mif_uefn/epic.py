@@ -1,3 +1,4 @@
+# Copyright 2026 Mifsopo. All Rights Reserved.
 """Epic's UEFN MCP, as a client: Streamable HTTP on 127.0.0.1:<port>/mcp, standard library only.
 
 Used for two things only - installing MifBridge's listener (execute_python) and the status checks that need no

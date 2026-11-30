@@ -1,3 +1,4 @@
+# Copyright 2026 Mifsopo. All Rights Reserved.
 """A static check of a game's save layer: does it fall back to memory when DataStore fails?
 
 Found on two games' save layers: the first DataStore call at server start was wrapped in a pcall and, when it failed,
@@ -67,10 +68,11 @@ FIX = ("retry the call with a wait; if it still fails, refuse: kick a join that 
 
 
 class Tok:
-    __slots__ = ("kind", "text", "line", "q")
+    __slots__ = ("kind", "text", "line", "q", "pos", "end")
 
-    def __init__(self, kind, text, line, q=None):
+    def __init__(self, kind, text, line, q=None, pos=None, end=None):
         self.kind, self.text, self.line, self.q = kind, text, line, q   # q: a string's quote character
+        self.pos, self.end = pos, end   # the token's span in the source, src[pos:end] (a string's with its quotes)
 
     def __repr__(self):
         return "%s:%r@%d" % (self.kind, self.text, self.line)
@@ -112,7 +114,7 @@ def tokenize(src):
             close = "]" + "=" * lv + "]"
             e = s.find(close, i + 2 + lv)
             e2 = n if e < 0 else e + len(close)
-            out.append(Tok("str", s[i + 2 + lv:e if e >= 0 else n], line))
+            out.append(Tok("str", s[i + 2 + lv:e if e >= 0 else n], line, None, i, e2))
             line += s.count("\n", i, e2)
             i = e2
         elif c in "\"'`":
@@ -130,29 +132,29 @@ def tokenize(src):
                     line += 1
                 buf.append(s[j])
                 j += 1
-            out.append(Tok("str", "".join(buf), line, c))
+            out.append(Tok("str", "".join(buf), line, c, i, min(j + 1, n)))
             i = j + 1
         elif c.isalpha() or c == "_":
             j = i + 1
             while j < n and (s[j].isalnum() or s[j] == "_"):
                 j += 1
             w = s[i:j]
-            out.append(Tok("kw" if w in KEYWORDS else "name", w, line))
+            out.append(Tok("kw" if w in KEYWORDS else "name", w, line, None, i, j))
             i = j
         elif c.isdigit() or (c == "." and i + 1 < n and s[i + 1].isdigit()):
             j = i + 1
             while j < n and (s[j].isalnum() or s[j] in "._" or (s[j] in "+-" and s[j - 1] in "eEpP")):
                 j += 1
-            out.append(Tok("num", s[i:j], line))
+            out.append(Tok("num", s[i:j], line, None, i, j))
             i = j
         else:
             for op in OPS:
                 if s.startswith(op, i):
-                    out.append(Tok("op", op, line))
+                    out.append(Tok("op", op, line, None, i, i + len(op)))
                     i += len(op)
                     break
             else:
-                out.append(Tok("op", c, line))
+                out.append(Tok("op", c, line, None, i, i + 1))
                 i += 1
     return out
 

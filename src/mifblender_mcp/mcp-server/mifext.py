@@ -1,3 +1,4 @@
+# Copyright 2026 Mifsopo. All Rights Reserved.
 """MifBridge extensions - third parties add tools, tool packs and native endpoints without forking. the internal notes.
 
 An extension is a LOCAL FOLDER: nothing here downloads, asks a registry or touches the network. It holds a manifest

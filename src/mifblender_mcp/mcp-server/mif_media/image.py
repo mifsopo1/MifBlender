@@ -1,3 +1,4 @@
+# Copyright 2026 Mifsopo. All Rights Reserved.
 """One picture fitted for a client's MCP image block: a long edge and a byte limit, standard library only (gif.py's reader).
 
 WHY: a model sees a picture only through an image content block. Base64 inside a text block is read as text, and a client
