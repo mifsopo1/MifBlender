@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "mifblender": {
+      "command": "uvx",
+      "args": ["mifblender-mcp==1.5.1"]
+    }
+  }
+}

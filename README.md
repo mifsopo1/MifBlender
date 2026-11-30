@@ -136,6 +136,25 @@ llms.txt). Get it from [its releases](https://github.com/mifsopo1/MifBridge-Fiel
 [mifshowcase.store/docs](https://mifshowcase.store/docs#books). The Field Manual's update 2, for MifBlender 1.5.1, lands
 with this release.
 
+## Install as a Claude Code plugin
+
+The plugin connects Claude Code to MifBlender and adds a short skill on checking the connection and working with the
+tools. It runs the same server, `uvx mifblender-mcp`, pinned to this release, so it needs [uv](https://docs.astral.sh/uv/).
+Inside Claude Code:
+
+```
+/plugin marketplace add mifsopo1/MifBlender
+/plugin install mifblender@mifblender
+```
+
+Or from a terminal: `claude plugin marketplace add mifsopo1/MifBlender`, then `claude plugin install mifblender@mifblender`.
+
+The plugin does not install the Blender add-on. With Blender closed, run `uvx mifblender-mcp setup --no-clients` to install
+it (or add it by hand, as above), then quit Claude Code fully and start it again.
+
+If you already connected Claude Code with `setup` or `claude mcp add`, remove that entry so the tools are not listed twice:
+`claude mcp remove --scope user mifblender`.
+
 <p align="center"><img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/main/assets/readme/divider_connect.png" alt="02 Connect your AI app" width="100%"></p>
 
 ## Connect your AI app

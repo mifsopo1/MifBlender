@@ -1,0 +1,15 @@
+{
+  "name": "mifblender",
+  "description": "MifBlender: an AI assistant working inside a running Blender.",
+  "owner": {
+    "name": "Mifsopo",
+    "url": "https://mifshowcase.store/mifblender"
+  },
+  "plugins": [
+    {
+      "name": "mifblender",
+      "source": "./plugins/mifblender",
+      "description": "Typed Blender tools that check their parameters and read the result back. Blender 3.6 to 5.3, Windows and macOS. Free to use."
+    }
+  ]
+}
