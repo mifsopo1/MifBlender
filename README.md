@@ -31,10 +31,14 @@
 </p>
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.1/assets/robot_one_prompt.gif" alt="A boxy robot on tank treads, shown as wireframe, then clay, then the final Cycles render" width="75%">
+  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/main/assets/kyouki_vs_ai3d.gif" alt="Kyouki built with MifBlender on the left, an AI image-to-3D model from the same reference on the right, both turning" width="100%">
 </p>
-<p align="center"><sub>One prompt, "Model a cute boxy robot with antenna, round eyes and tank treads, lit for a nice render.":
-39 tool calls in under five minutes, ending in a Cycles render. Shown here as wireframe, clay and final.</sub></p>
+<p align="center">
+  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/main/assets/kyouki_vs_ai3d_wire.gif" alt="The same comparison with each model's wireframe drawn over it" width="100%">
+</p>
+<p align="center"><sub>Left: built in Blender by an AI driving MifBlender, in staged passes from a turnaround sheet, with every garment its
+own piece and real strand hair (the head and hands start from a licensed base mesh). Right: a one-shot AI image-to-3D model
+from the same views. <a href="#an-anime-character-from-a-turnaround-sheet">How it was built</a></sub></p>
 
 Free for any use, including commercial work. No account. Everything runs on your computer.
 
@@ -396,7 +400,46 @@ subscription plan, the same work uses the plan's allowance instead of extra mone
 - **A dense mesh needs another way to weight.** Blender's heat weighting failed on a mesh this size, so the weights were computed
   from capsules around each bone instead.
 
+### An anime character from a turnaround sheet
+
+Kyouki was built from a four-view turnaround sheet in staged passes, each checked in gray clay against the sheet before
+any color: a Blender Human Base Mesh body fitted to the sheet's measurements, a licensed base mesh for the head and hands
+refitted to it (the eye sockets reshaped and filled), an outfit measured from the body with every garment and trim as its
+own piece, 78,460 hair strands, and a simple rig for a looping wave with the coat and hair swaying.
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/main/assets/kyouki_wave.gif" alt="Kyouki waving as she turns, over a landscape" width="60%">
+</p>
+
+| Reference and model | The face |
+|:---:|:---:|
+| <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/main/assets/kyouki_pair.jpg" alt="Kyouki from four sides, under the reference sheet's four views"> | <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/main/assets/kyouki_face.jpg" alt="Kyouki's face beside the reference portrait"> |
+
+**Beside an AI image-to-3D service.** The same four reference views went to an image-to-3D service, and both models were
+turned in the same studio, with the same camera and light. From a distance the service reads the outfit well. Up close its
+face and hair are painted into one texture on a single fused mesh, so nothing can be moved, rigged or recolored on its own;
+the MifBlender build is separate parts with a modeled face and real strands, and it is the one that can wave. Both spins,
+shaded and wireframe, are at the top of this page.
+
+**What the build taught:**
+
+- **Clay first.** Color hid form problems for two days; four-view clay sheets with the reference overlaid caught them.
+- **Change the method, not the numbers, when a review says wrong twice for the same reason.** The face (three methods)
+  and the hair (solid locks, then mesh ribbons, then strands) each needed a new approach, not more tuning.
+- **Smoothed normals hide shading, not shape.** A dent round the eyes survived a normal fix and only went when the skin
+  itself was filled forward, with the lashes carried along.
+- **Strands need resolution.** Hair made of 22-point strands read as facets; resampled to 3.5 mm steps and smoothed, it
+  read as hair.
+- **Count triangles per part.** The wireframe comparison showed the boots were 43% of the character's triangles; reduced
+  to about a ninth, within 0.2 mm of the old surface, nothing changed on screen.
+
 ### One prompt, one model
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.1/assets/robot_one_prompt.gif" alt="A boxy robot on tank treads, shown as wireframe, then clay, then the final Cycles render" width="75%">
+</p>
+<p align="center"><sub>One prompt, "Model a cute boxy robot with antenna, round eyes and tank treads, lit for a nice render.":
+39 tool calls in under five minutes, ending in a Cycles render. Shown here as wireframe, clay and final.</sub></p>
 
 Each of these was built from the one prompt under it:
 
