@@ -1,7 +1,7 @@
 {
  "package": "mifblender-mcp",
  "version": "1.5.1",
- "sourceCommit": "dc4cc13c769029b11084c9bee82c96142fc573af",
+ "sourceCommit": "1c6962d9f1fd37c5c4e85329e3629fcc00ae298f",
  "sourceDirty": false,
  "tools": 724,
  "files": {
@@ -12,8 +12,8 @@
   ".github/workflows/publish.yml": "29ef4ce1c4f75af16eace47aa33e3d7f1dac5936337d91f88c7a01fe1c470232",
   "CONTRIBUTING.md": "11f337ae7d48628c99ad069834706b2557e805902aacc763866a70bb4d5d738e",
   "LICENSE.txt": "ceafc97a9a51fb3bcbc703939395912bc578d7f46c652ac8ef7253c07146b9cd",
-  "README.md": "7a7b7edc74d99be96efa7557871feb1ebc4fe1684858854586174ad4c61e4319",
-  "RELEASE_NOTES.md": "6d0594ef9045fb4f9451f59917cc6d1cb379b8a3fe872114c402e8cb46c2d3e9",
+  "README.md": "db3c4d29b4e85606073451984dbca39a819387853240accc8a3a38f7df11cdb1",
+  "RELEASE_NOTES.md": "f67a5b226da084f2493f6a0226a3e251d04ec0311e8038a56adb2a69a7077ea7",
   "assets/LICENSE": "5b0ecb06eec83c11ee6d1063cb5c3a484defe7aac05bc7ee874df502e75d9c1a",
   "assets/crab_clay.jpg": "381d35b4af119a8545fad896fe8576c34ff86b0cc267bbfe7bdb38fe6cb95e25",
   "assets/crab_hero.jpg": "a31cd06a691191be6f9e7b98c198648844cfdef6bc14b63bd19c76c143cdecd3",
@@ -47,7 +47,7 @@
   "assets/props_wire.jpg": "a577b709017c9b383bca35c057b067e078943161850d863b525b5b44e5ac88f4",
   "assets/readme/banner.jpg": "c39dcba453834c2eb7b07efd3ce5de49a1a5f22a111ffa8dca75e51f9988f990",
   "assets/readme/cards_checks.png": "8796beba13847faf71e94cbbae55d81371ada876ef3c8632310d580ac297c035",
-  "assets/readme/cards_stats.png": "e4d0039837364f789d8d36be81fa9e2aafb457dafefa3c713246e5c11c0a8703",
+  "assets/readme/cards_stats.png": "acb67a4f5679d53bcc8b3c605c671d3490872dc945cacf9c4940848948eea33b",
   "assets/readme/divider_connect.png": "3d3e17d3596002ef877212dc5799fd48ea6e2b1b387405fc4a3cdcf8d751e243",
   "assets/readme/divider_gallery.png": "66c1c7541744c400befbcb2e33c24aaf1c4c25158954caa2a0368e13de6bae62",
   "assets/readme/divider_install.png": "54e2d983e9d81edcf9a9f83546c74d74db297f359cc138ac64298c0ebce79261",
@@ -291,7 +291,7 @@
   "src/mifblender_mcp/mcp-server/tool_access.json": "b1b6f3c39878068bcb4446571ccee81b275b56728a1e738d554410fcb83e625d",
   "src/mifblender_mcp/mcp-server/tool_help.json": "e1a1fbeac2db6d3624545e1870b061963353fb64416813e4207efc3379d3fe0b",
   "src/mifblender_mcp/mcp-server/unity_backend.py": "9716e581b78039713a45b60db2fd7f856bd20cc75ab47e72ae95430674a5fe36",
-  "src/mifblender_mcp/setup_cli.py": "e4dd334a9ff4ea6b6cc77d608b5594bcbed9648e8664213ea5aa7e37fb65def1"
+  "src/mifblender_mcp/setup_cli.py": "4fb2213063c88cfb5df12d748828515068681264a73c9f1340670cdee8ca66e8"
  },
  "gates": {
   "clean source": "passed",

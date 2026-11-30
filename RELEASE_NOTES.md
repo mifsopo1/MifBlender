@@ -35,6 +35,10 @@ Fixed:
 - **No more false "server out of date" warning** from bl_status, and a call that timed out can be looked up with
   `bl_request_status`.
 
+The book: Building Games With AI Agents: The MifBridge Field Manual is free (CC BY-NC-ND 4.0) and covers MifBlender.
+Its update 2, for MifBlender 1.5.1, lands with this release:
+https://github.com/mifsopo1/MifBridge-Field-Manual/releases/latest
+
 Known issue on Blender 5.3.0: in our test runs, one long Blender session running every MifBlender operation in turn
 crashed Blender inside its own rigid-body code when the frame changed. Each operation passed on its own, MifBlender's
 suites pass on 5.3.0, and 1.5.0 does the same. It is being looked into.

@@ -127,6 +127,15 @@ add-on and the apps to this version together, and `--uninstall` removes them. `-
 **Already have another AI add-on in Blender?** Keep it. MifBlender listens on its own port (8792 by default, changeable),
 so both can be enabled in the same Blender.
 
+### The book
+
+**Building Games With AI Agents: The MifBridge Field Manual** teaches driving Blender, and the game engines, with AI
+agents, and it covers MifBlender. It is free under CC BY-NC-ND 4.0: free to read and to share unchanged with credit, not
+for sale, and no edited versions. It comes as a screen PDF, a print PDF, an EPUB and an AI edition (Markdown with
+llms.txt). Get it from [its releases](https://github.com/mifsopo1/MifBridge-Field-Manual/releases/latest), or from
+[mifshowcase.store/docs](https://mifshowcase.store/docs#books). The Field Manual's update 2, for MifBlender 1.5.1, lands
+with this release.
+
 <p align="center"><img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/main/assets/readme/divider_connect.png" alt="02 Connect your AI app" width="100%"></p>
 
 ## Connect your AI app
@@ -182,7 +191,7 @@ uvx mifblender-mcp
 
 ## What it does
 
-<p align="center"><img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/main/assets/readme/cards_stats.png" alt="469 tools, counted from the 1.5.0 package. 5 Blender versions tested, 3.6 to 5.2. 1 undo step for each call that changes the scene. 127.0.0.1, the only address the add-on listens on." width="100%"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/main/assets/readme/cards_stats.png" alt="724 tools, counted from the 1.5.1 package. 6 Blender versions tested, 3.6 to 5.3. 1 undo step for each call that changes the scene. 127.0.0.1, the only address the add-on listens on." width="100%"></p>
 
 <p align="center"><img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/main/assets/readme/cards_checks.png" alt="How it checks its work: 1, checked before it runs. 2, read back after it runs. 3, one call, one undo step. 4, looks at the result." width="100%"></p>
 

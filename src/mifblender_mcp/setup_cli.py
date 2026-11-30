@@ -618,6 +618,8 @@ def main(argv=None):
         rc = rc or (0 if ok else 1)
     if not rc:
         print("Done. Restart your AI app, open Blender, and ask it to call bl_status.")
+        print("New to it? The free book, the MifBridge Field Manual, covers MifBlender: "
+              "https://github.com/mifsopo1/MifBridge-Field-Manual/releases/latest")
         if token:
             print("A private token links them; it is stored in the add-on's preferences, in %s and in each app's config "
                   "file (never on a command line), and not shown." % token_file_path())
