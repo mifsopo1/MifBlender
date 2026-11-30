@@ -109,15 +109,35 @@ def _sha256(path):
     return h.hexdigest()
 
 
+def _device(path):
+    """The st_dev of `path`, or of its nearest folder that exists (an archive root not made yet), or None."""
+    p = os.path.abspath(path)
+    while True:
+        try:
+            return os.stat(p).st_dev
+        except OSError:
+            parent = os.path.dirname(p)
+            if parent == p:
+                return None
+            p = parent
+
+
 def _archive_plan(rows, archive_root):
     plan, total, cross_drive = [], 0, 0
     drive = os.path.splitdrive(archive_root)[0].lower()
+    # SAME DISK BY DEVICE where there are no drive letters: on macOS and Linux every path's drive is "", so comparing
+    # drives called a move to /Volumes/External the same disk and reported nothing freed
+    root_dev = None if drive else _device(archive_root)
     for row in rows:
         if row["class"] != "candidate":
             continue
         d, rest = os.path.splitdrive(row["path"])
         dest = os.path.join(archive_root, d.replace(":", "") or "root", rest.lstrip("\\/"))
-        same = d.lower() == drive
+        if drive or d:
+            same = d.lower() == drive
+        else:
+            src_dev = _device(row["path"])
+            same = src_dev is None or root_dev is None or src_dev == root_dev
         total += row["bytes"]
         cross_drive += 0 if same else row["bytes"]
         plan.append({"source": row["path"], "proposedDestination": dest, "bytes": row["bytes"],

@@ -66,6 +66,23 @@ tray icon too, or in Task Manager) and open it again. A window you only closed k
 **Check it's MifBlender you're talking to.** Every MifBlender tool starts with `bl_`, and the first call is `bl_status`. If
 your AI shows other Blender tools, such as `execute_blender_code`, that's a different Blender connector, not MifBlender.
 
+### On macOS
+
+The server needs Python 3.10 or newer, and the `python3` that comes with macOS is 3.9, so let uv bring its own. With
+[Homebrew](https://brew.sh) and Blender closed:
+
+```
+brew install uv
+uvx mifblender-mcp setup
+```
+
+`setup` looks for Blender in `/Applications`, `~/Applications` and Steam. Steam puts it in
+`~/Library/Application Support/Steam/steamapps/common/Blender/Blender.app`, or the same `steamapps/common/Blender` folder
+in another Steam library. If yours is somewhere else, point at it: `uvx mifblender-mcp setup --blender /path/to/Blender.app`.
+
+A full quit on a Mac is **Cmd+Q** (closing the window leaves the app running). Apps opened from the Dock don't see
+Homebrew's folders on `PATH`, so `setup` writes uvx's full path for them; for GIF and WebP previews, `brew install ffmpeg`.
+
 ### Or: let your AI install it
 
 In Claude Code (or any agent app that can run commands), close Blender and paste this:
@@ -127,8 +144,8 @@ The entry holds no token: the server reads it from `~/.mifbridge/blender_token`,
 
 ### Claude Desktop
 
-Add this to `claude_desktop_config.json` (on Windows, `%APPDATA%\Claude\`), then quit Claude Desktop fully and start it
-again:
+Add this to `claude_desktop_config.json` (on Windows, `%APPDATA%\Claude\`; on macOS,
+`~/Library/Application Support/Claude/`), then quit Claude Desktop fully and start it again:
 
 ```json
 {
@@ -394,8 +411,10 @@ Set these in the client's `env` block when you need them:
 - The `bl_gen_*` tools are generative: they send a prompt to a ComfyUI you run yourself, and do nothing without one. Every other
   tool builds from explicit parameters. Set `MIF_GENERATIVE=off`, or untick **Allow generative tools**, to switch them off.
 
-**Tested on** Blender 3.6.23, 4.2.17, 4.4.0, 5.0.1 and 5.2.1, on Windows. macOS and Linux have not been tested yet; reports
-are welcome.
+**Tested on** Blender 3.6.23, 4.2.17, 4.4.0, 5.0.1 and 5.2.1, on Windows. On macOS (Apple silicon, Blender 5.3) two things
+have been checked so far: the add-on answers an authenticated ping with its install check passing, and the memory
+watchdog stops a job that goes past its limit. The full test suites have not been run on macOS, and Linux has not been
+tested yet; reports are welcome.
 
 <p align="center"><img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/main/assets/readme/divider_license.png" alt="06 License" width="100%"></p>
 

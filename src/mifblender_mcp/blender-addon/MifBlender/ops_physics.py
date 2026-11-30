@@ -23,6 +23,7 @@ import math
 import os
 import re
 import shutil
+import sys
 import time
 
 import bpy
@@ -4097,8 +4098,16 @@ _STEP_KEYS = {"object", "name", "start", "end", "maxSpeed", "maxMemoryGB", "maxS
 
 
 def _private_memory_bytes():
-    """(bytes, source) for this Blender process: Windows private bytes (what the 61.7 GB sim grew), Linux VmRSS, or the
-    peak resident size elsewhere - the source says which, because they are different numbers."""
+    """(bytes, source) for this Blender process: Windows private bytes (what the 61.7 GB sim grew), the macOS physical
+    footprint (resident plus compressed - a growing sim macOS is compressing still counts), Linux VmRSS, or the peak
+    resident size elsewhere - the source says which, because they are different numbers."""
+    if sys.platform == "darwin":
+        # before this a Mac fell to the last source: ru_maxrss, a PEAK that never comes down, so a cap tripped on memory
+        # the sim had already given back
+        from . import childproc   # noqa: PLC0415
+        mac = childproc.memory_bytes(os.getpid())
+        if mac is not None:
+            return mac, "physFootprint"
     try:
         import ctypes
         from ctypes import wintypes

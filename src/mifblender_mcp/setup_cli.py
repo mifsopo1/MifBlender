@@ -272,6 +272,34 @@ def disconnect_client(client):
 # ---------------------------------------------------------------------------------------------------- Blender
 
 
+def steam_libraries():
+    """macOS and Linux: Steam's own folder and every library its libraryfolders.vdf names (a second disk, an external
+    drive), each the folder that holds steamapps. Folders that do not exist are left in; the caller checks for files."""
+    if sys.platform == "darwin":
+        bases = [os.path.join(_home(), "Library", "Application Support", "Steam")]
+    else:
+        # ~/.steam/steam is a link to ~/.local/share/Steam on most installs; find_blenders drops the duplicate. The
+        # Flatpak Steam is not searched: its Blender keeps its preferences inside the sandbox, not where setup writes.
+        bases = [os.path.join(_home(), ".local", "share", "Steam"), os.path.join(_home(), ".steam", "steam")]
+    libraries = list(bases)
+    for base in bases:
+        try:
+            with open(os.path.join(base, "steamapps", "libraryfolders.vdf"), encoding="utf-8", errors="replace") as fh:
+                text = fh.read()
+        except OSError:
+            continue
+        libraries += [p.replace("\\\\", "\\") for p in re.findall(r'"path"\s+"([^"]+)"', text)]
+    return libraries
+
+
+def mac_bundle_binary(path):
+    """On macOS, a Blender.app bundle names the program inside it (Contents/MacOS/Blender); any other path is returned
+    as it was given."""
+    if sys.platform == "darwin" and path and path.rstrip("/").lower().endswith(".app") and os.path.isdir(path):
+        return os.path.join(path.rstrip("/"), "Contents", "MacOS", "Blender")
+    return path
+
+
 def find_blenders():
     """Every Blender executable found, newest name first."""
     found = []
@@ -284,9 +312,13 @@ def find_blenders():
     elif sys.platform == "darwin":
         found += glob.glob("/Applications/Blender*.app/Contents/MacOS/Blender")
         found += glob.glob(os.path.join(_home(), "Applications", "Blender*.app", "Contents", "MacOS", "Blender"))
+        for lib in steam_libraries():
+            found.append(os.path.join(lib, "steamapps", "common", "Blender", "Blender.app", "Contents", "MacOS", "Blender"))
     else:
         found += glob.glob("/opt/blender*/blender") + glob.glob(os.path.join(_home(), "blender*", "blender"))
         found += glob.glob("/snap/bin/blender")
+        for lib in steam_libraries():
+            found.append(os.path.join(lib, "steamapps", "common", "Blender", "blender"))
     on_path = shutil.which("blender")
     if on_path:
         found.append(on_path)
@@ -447,6 +479,7 @@ def _choose_blenders(found, wanted, yes):
     """Never assumes which Blender is meant. Returns (exes, questions)."""
     chosen = []
     for w in wanted or []:
+        w = mac_bundle_binary(w)
         if os.path.isfile(w):
             chosen.append(w)
             continue

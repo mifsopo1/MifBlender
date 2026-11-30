@@ -1994,13 +1994,17 @@ def op_open_for_review(params):
     if not os.path.isfile(path) or not path.lower().endswith(".blend"):
         raise MifOpError("filepath: no .blend at %s. %s" % (path, tail))
     exe = take(params, "blender", default=None, kind=str) or bpy.app.binary_path
+    # A MAC BUNDLE NAMES ITS BINARY: /Applications/Blender.app is a folder, and what runs is Contents/MacOS/Blender
+    if exe and exe.rstrip("/").lower().endswith(".app") and os.path.isdir(exe):
+        exe = os.path.join(exe.rstrip("/"), "Contents", "MacOS", "Blender")
     if not exe or not os.path.isfile(exe):
         raise MifOpError("blender: no executable at %r. %s" % (exe, tail))
     # ONLY A BLENDER, AND ANOTHER ONE ONLY BEHIND THE GATE (FOUND 2026-11-22): any existing file named here was started,
     # with the user's privileges, while Allow run_python was off - a route to running a program that the switch did not
     # close. The name must be Blender's, and a binary other than this Blender's own needs run_python allowed.
     if os.path.basename(exe).lower() not in ("blender", "blender.exe", "blender-launcher.exe"):
-        raise MifOpError("blender: %r is not a Blender executable (blender or blender.exe). %s" % (exe, tail))
+        raise MifOpError("blender: %r is not a Blender executable (blender or blender.exe, or on macOS Blender.app or "
+                         "its Contents/MacOS/Blender). %s" % (exe, tail))
     if os.path.normcase(os.path.abspath(exe)) != os.path.normcase(os.path.abspath(bpy.app.binary_path or "")):
         from .ops_scene import _require_run_python_gate   # noqa: PLC0415
         _require_run_python_gate("open_for_review with another Blender (blender: %s)" % exe)

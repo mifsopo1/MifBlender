@@ -2929,7 +2929,13 @@ def _ffmpeg_exe():
     env = os.environ.get("MIF_FFMPEG")
     if env and os.path.isfile(env):
         return env
-    return shutil.which("ffmpeg")
+    found = shutil.which("ffmpeg")
+    # A MAC APP STARTED FROM THE DOCK OR FINDER GETS PATH /usr/bin:/bin:/usr/sbin:/sbin, without Homebrew's folders, so
+    # a Claude Desktop on macOS never found the ffmpeg `brew install ffmpeg` put in /opt/homebrew/bin (Apple silicon)
+    # or /usr/local/bin (Intel). Those two are looked in after PATH, on macOS only.
+    if not found and sys.platform == "darwin":
+        found = next((p for p in ("/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg") if os.access(p, os.X_OK)), None)
+    return found
 
 
 class _MifToolError(Exception):
