@@ -1,14 +1,14 @@
 # MifBlender for Claude Code
 
-Your AI assistant, working inside a running Blender. MifBlender gives Claude 724 typed tools for modeling, materials and
+Your AI assistant, working inside a running Blender. MifBlender gives Claude typed tools for modeling, materials and
 UVs, rigging and animation, simulation, lighting and rendering. Every typed tool checks its parameters before it runs,
 answers with what it reads back from the scene, and makes each change one Blender undo step. Blender 3.6 to 5.3, on
 Windows and macOS. Free to use.
 
 ## What this plugin adds
 
-- The `mifblender` MCP server, started as `uvx mifblender-mcp==1.5.1` (the package on the Python Package Index). It needs
-  [uv](https://docs.astral.sh/uv/).
+- The `mifblender` MCP server: `mifblender-mcp` 1.5.1 from the Python Package Index, started with
+  `uv run --locked` from this folder's `pyproject.toml` and `uv.lock`. It needs [uv](https://docs.astral.sh/uv/).
 - The `use-mifblender` skill: how to check the connection and work with the tools.
 
 ## Set up
@@ -20,7 +20,7 @@ Windows and macOS. Free to use.
    /plugin install mifblender@mifblender
    ```
 
-2. With Blender closed, install the Blender add-on: `uvx mifblender-mcp setup --no-clients`
+2. With Blender closed, install the Blender add-on of the same version: `uvx mifblender-mcp==1.5.1 setup --no-clients`
 3. Quit Claude Code fully and start it again, open Blender, and ask Claude to call `bl_status`.
 
 The full guide is the [repository README](https://github.com/mifsopo1/MifBlender#readme).
@@ -30,7 +30,10 @@ The full guide is the [repository README](https://github.com/mifsopo1/MifBlender
 The server runs on your computer. It talks to the MifBlender add-on in your Blender on `127.0.0.1` (port 8792 by
 default), using a private token kept in `~/.mifbridge/blender_token`. The add-on listens on `127.0.0.1` only.
 
-- **Download:** `uvx` fetches the `mifblender-mcp` package from the Python Package Index the first time the server starts.
+- **Download, hash-pinned:** the first time the server starts, uv downloads `mifblender-mcp` 1.5.1 and its
+  dependencies from the Python Package Index (`pypi.org`, `files.pythonhosted.org`) into the plugin's data folder.
+  `uv.lock` records the exact version and SHA-256 hash of every file, and `--locked` makes uv refuse any file whose
+  hash differs. If uv finds no Python 3.10 or newer, it downloads one.
 - **Python in Blender:** the `run_python` tool runs Python inside Blender. It can be switched off in the add-on's
   preferences (untick **Allow run_python**).
 - **Generative tools:** the `bl_gen_*` tools send a prompt only to a ComfyUI that you run yourself, and do nothing without

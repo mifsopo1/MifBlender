@@ -139,7 +139,8 @@ with this release.
 ## Install as a Claude Code plugin
 
 The plugin connects Claude Code to MifBlender and adds a short skill on checking the connection and working with the
-tools. It runs the same server, `uvx mifblender-mcp`, pinned to this release, so it needs [uv](https://docs.astral.sh/uv/).
+tools. It runs the same server, `mifblender-mcp`, locked to this release: `uv run --locked` installs it from a lock file that
+holds the SHA-256 hash of every package, so it needs [uv](https://docs.astral.sh/uv/).
 Inside Claude Code:
 
 ```
@@ -149,7 +150,7 @@ Inside Claude Code:
 
 Or from a terminal: `claude plugin marketplace add mifsopo1/MifBlender`, then `claude plugin install mifblender@mifblender`.
 
-The plugin does not install the Blender add-on. With Blender closed, run `uvx mifblender-mcp setup --no-clients` to install
+The plugin does not install the Blender add-on. With Blender closed, run `uvx mifblender-mcp==1.5.1 setup --no-clients` to install
 it (or add it by hand, as above), then quit Claude Code fully and start it again.
 
 If you already connected Claude Code with `setup` or `claude mcp add`, remove that entry so the tools are not listed twice:

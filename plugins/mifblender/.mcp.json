@@ -1,8 +1,11 @@
 {
   "mcpServers": {
     "mifblender": {
-      "command": "uvx",
-      "args": ["mifblender-mcp==1.5.1"]
+      "command": "uv",
+      "args": ["run", "--locked", "--project", "${CLAUDE_PLUGIN_ROOT}", "mifblender-mcp"],
+      "env": {
+        "UV_PROJECT_ENVIRONMENT": "${CLAUDE_PLUGIN_DATA}/venv"
+      }
     }
   }
 }
