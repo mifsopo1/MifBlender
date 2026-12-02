@@ -11,6 +11,7 @@
   <img alt="724 tools" src="https://img.shields.io/badge/tools-724-7C4DEB?style=flat-square&labelColor=1a1038">
   <img alt="Tested on Windows" src="https://img.shields.io/badge/tested%20on-Windows-7C4DEB?style=flat-square&labelColor=1a1038">
   <img alt="macOS: contributor-tested" src="https://img.shields.io/badge/macOS-contributor%20tested-7C4DEB?style=flat-square&labelColor=1a1038">
+  <a href="https://ccgather.com/leaderboard?u=mifsopo1"><img alt="CCgather: #9 worldwide, December 2026" src="https://img.shields.io/badge/CCgather-%239%20worldwide%20%C2%B7%20Dec%202026-7C4DEB?style=flat-square&labelColor=1a1038"></a>
   <br>
   <a href="https://pypi.org/project/mifblender-mcp/"><img alt="PyPI downloads a month" src="https://img.shields.io/pypi/dm/mifblender-mcp?style=flat-square&label=downloads&labelColor=1a1038&color=7C4DEB"></a>
   <a href="https://pypi.org/project/mifblender-mcp/"><img alt="Python versions" src="https://img.shields.io/pypi/pyversions/mifblender-mcp?style=flat-square&labelColor=1a1038&color=7C4DEB"></a>
