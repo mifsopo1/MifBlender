@@ -156,7 +156,7 @@ Inside Claude Code:
 
 Or from a terminal: `claude plugin marketplace add mifsopo1/MifBlender`, then `claude plugin install mifblender@mifblender`.
 
-The plugin does not install the Blender add-on. With Blender closed, run `uvx mifblender-mcp==1.5.1 setup --no-clients` to install
+The plugin does not install the Blender add-on. With Blender closed, run `uvx mifblender-mcp==1.5.2 setup --no-clients` to install
 it (or add it by hand, as above), then quit Claude Code fully and start it again.
 
 If you already connected Claude Code with `setup` or `claude mcp add`, remove that entry so the tools are not listed twice:

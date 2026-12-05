@@ -1,9 +1,9 @@
 [project]
 name = "mifblender-plugin"
-version = "1.5.1"
+version = "1.5.2"
 description = "Runs the MifBlender MCP server at an exact, hash-locked version for the Claude Code plugin."
 requires-python = ">=3.10"
-dependencies = ["mifblender-mcp==1.5.1"]
+dependencies = ["mifblender-mcp==1.5.2"]
 
 [tool.uv]
 package = false
