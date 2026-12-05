@@ -117,6 +117,8 @@ def op_list_view_layers(params):
     dark = [r["name"] for r in rows if not r["renders"]]
     total = len(rows)
     rows, extra = limit_rows(rows, params, "view layer(s)", excludes=False)
+    from .ops_common import empty_listing        # noqa: PLC0415 - the list ops' empty-result rule
+    extra.update(empty_listing("view layers", total, total))
     return dict({
         "ok": True,
         "scene": sc.name,
@@ -454,12 +456,28 @@ def op_create_view_layer(params):
         raise MifOpError("%s NOTHING was created." % str(exc).rstrip("."))
 
     vl = sc.view_layers.new(name)
+    # EVERY COPIED PASS READ BACK, AND EVERY ONE THAT DID NOT TAKE NAMED (2026-12-04 op audit). The copy used to be
+    # `setattr` inside `except (AttributeError, TypeError): continue`, so a pass the build refused - or one whose write
+    # was accepted and did not move, the read-only-under-this-engine shape set_view_layer reads back for - vanished
+    # from the reply, and the new layer looked like a copy of its source. The layer is still made (a partial copy is
+    # useful and the caller asked for a layer), and the reply says which passes differ and why.
+    not_copied = []
+    copied = 0
     if src_passes is not None:
         for p, v in src_passes.items():
+            why = None
             try:
                 setattr(vl, _PREFIX + p, v)
-            except (AttributeError, TypeError):     # noqa: PERF203
-                continue                            # read-only under this engine; not fatal
+            except (AttributeError, TypeError, ValueError) as exc:     # noqa: PERF203 - named in the reply below
+                why = "Blender refused the write: %s" % str(exc).strip()[:160]
+            got = _pass_names(vl).get(p)
+            if why is None and got != v:
+                why = "the write was accepted and the pass reads back %s - read-only under the %s engine" % (
+                    got, sc.render.engine)
+            if why is not None:
+                not_copied.append({"pass": p, "source": v, "readBack": got, "why": why})
+            elif v:
+                copied += 1
     if want_use is not None:
         vl.use = want_use
 
@@ -467,8 +485,20 @@ def op_create_view_layer(params):
     if made is None:
         raise MifOpError("created view layer '%s' and it is not in scene.view_layers afterwards."
                          % name)
-    return {"ok": True, "scene": sc.name, "copiedFrom": src.name if src else None,
-            **_layer_row(made, sc, False)}
+    if want_use is not None and bool(made.use) != want_use:
+        raise MifOpError("created view layer '%s' with use %s and it reads back %s. The layer WAS created."
+                         % (name, want_use, bool(made.use)))
+    out = {"ok": True, "scene": sc.name, "copiedFrom": src.name if src else None, **_layer_row(made, sc, False)}
+    if src is not None:
+        # readBack: the new layer's passes against the source's, compared after every write
+        out["passesCopied"] = copied
+        out["passesNotCopied"] = not_copied
+        out["passesMatchSource"] = not not_copied
+        if not_copied:
+            out["warning"] = ("%d pass(es) of '%s' did not copy: %s. The layer WAS created; set them with "
+                              "set_view_layer once the engine offers them."
+                              % (len(not_copied), src.name, ", ".join(r["pass"] for r in not_copied[:8])))
+    return out
 
 
 def op_delete_view_layer(params):

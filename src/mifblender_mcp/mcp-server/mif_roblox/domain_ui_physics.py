@@ -1884,7 +1884,7 @@ def rbx_physical_properties(target: Any, density: float = None, friction: float 
 
 @_tool
 def rbx_physics_step(parts: list, steps: int = 60, dt: float = 1 / 60, restore: bool = True) -> dict:
-    "Roblox Studio: step physics in edit mode on a set of parts (WorldRoot:StepPhysics, the plugin's route; WorldRoot:Simulate is RobloxSecurity) and say where each went: pivot before and after, displacement and AssemblyLinearVelocity. steps 1-600 of dt seconds (at most 0.1). The steps run in one undo recording; with restore that recording is cancelled and every pivot read again, and if the cancel did not put a part back it is moved back to its whole pivot from before, position and rotation (PVInstance:PivotTo), with its linear and angular velocity zeroed. Restored means both position and rotation match. The answer says which restore worked, measured. Refused, with nothing stepped, when no undo group can be opened. With plugin 0.15.0 the steps are one step_physics op that waits a frame after each step (StepPhysics called many times in one frame does not advance by every step, RB600), allowed in scratch mode when every part is under Workspace.MifScratch; route says which ran."
+    "Roblox Studio: step physics in edit mode on a set of parts (WorldRoot:StepPhysics, the plugin's route; WorldRoot:Simulate is RobloxSecurity) and say where each went: pivot before and after, displacement and AssemblyLinearVelocity. steps 1-600 of dt seconds (at most 0.1). The steps run in one undo recording; with restore that recording is cancelled and every pivot read again, and if the cancel did not put a part back it is moved back to its whole pivot from before, position and rotation (PVInstance:PivotTo), with its linear and angular velocity zeroed. Restored means both position and rotation match. A cancel puts the CFrame back but not the velocity (measured): any part whose AssemblyLinearVelocity or AssemblyAngularVelocity then differs from before the steps is set back to it (velocityRestore), and restored means pivot and both velocities match. The answer says which restore worked, measured. Refused, with nothing stepped, when no undo group can be opened. With plugin 0.15.0 the steps are one step_physics op that waits a frame after each step (StepPhysics called many times in one frame does not advance by every step, RB600), allowed in scratch mode when every part is under Workspace.MifScratch; route says which ran."
     if not isinstance(parts, list) or not 1 <= len(parts) <= 100:
         return _no("parts is a list of 1-100 part paths")
     if not isinstance(steps, int) or isinstance(steps, bool) or not 1 <= steps <= 600:
@@ -1919,9 +1919,24 @@ def rbx_physics_step(parts: list, steps: int = 60, dt: float = 1 / 60, restore: 
     def pos(p):
         return p["position"] if p else None
 
+    def velocities():
+        """Each part's [AssemblyLinearVelocity, AssemblyAngularVelocity], either None when unreadable."""
+        out = []
+        for pp in pl:
+            v, _e = _read(pp, ["AssemblyLinearVelocity", "AssemblyAngularVelocity"])
+            out.append([_xyz((v or {}).get("AssemblyLinearVelocity")), _xyz((v or {}).get("AssemblyAngularVelocity"))])
+        return out
+
+    def same_velocity(n, b):
+        """Both velocities within 1e-3 of before; one unreadable both times (an older plugin) is not a change."""
+        return all((x is None and y is None) or (x is not None and y is not None
+                                                 and all(abs(p - q) <= 1e-3 for p, q in zip(x, y)))
+                   for x, y in zip(n, b))
+
     before = pivots()
     if any(b is None for b in before):
         return _no("could not read the pivot of %s" % ", ".join(_show(p) for p, b in zip(pl, before) if b is None))
+    vel_before = velocities() if restore else None
     joined = [_join(p) for p in pl]
     ran, err_step = 0, None
     route = "step_physics"
@@ -1977,9 +1992,28 @@ def rbx_physics_step(parts: list, steps: int = 60, dt: float = 1 / 60, restore: 
             now = pivots()
             back = all(same_pivot(n, b) for n, b in zip(now, before))
             out.update(restoreMethod="pivot" if back else None, pivotRestore=fixed)
+        if restore and back and vel_before is not None:
+            # found live 2026-11-29 (RB3131): the cancel puts a part's CFrame back, not its velocity, so the next step
+            # began from the stepped speed. A velocity that changed is set back to what it was before the steps.
+            vnow = velocities()
+            put = []
+            for pp, vb, vn in zip(pl, vel_before, vnow):
+                if same_velocity(vn, vb):
+                    continue
+                if vb[0] is None and vb[1] is None:
+                    put.append({"part": _join(pp), "verified": False, "error": "its velocity before could not be read"})
+                    continue
+                r = _T().rbx_set_props(pp, {k: list(v) for k, v in (("AssemblyLinearVelocity", vb[0]),
+                                                                     ("AssemblyAngularVelocity", vb[1])) if v is not None})
+                put.append({"part": _join(pp), "verified": bool(r.get("verified")), "was": vn[0], "setTo": vb[0]})
+            vlast = velocities() if put else vnow
+            vback = all(same_velocity(n, b) for n, b in zip(vlast, vel_before))
+            out["velocityRestore"] = {"changedByCancel": len(put), "set": put, "back": vback}
+            back = vback
         out["restored"] = back
         if not back:
-            out.update(ok=False, error=(out.get("error") or "") + "; the parts are NOT back where they were")
+            out.update(ok=False, error=(out.get("error") or "") + "; the parts are NOT back where they were (pivot and "
+                                                                   "velocity)")
     return out
 
 

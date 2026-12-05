@@ -49,7 +49,7 @@ READ_ONLY_OPS = frozenset({
     "light_power_budget", "world_ambient_probe", "material_pbr_check",
     "material_texture_audit", "mesh_quality", "mesh_stats", "object_info", "objects_overlap", "physics_info",
     "ping", "print_overhangs", "print_wall_thickness", "ray_cast", "render_info", "render_status", "scene_info", "uv_info", "vertex_info", "world_info",
-    "uv_overlap_report",
+    "uv_overlap_report", "hem_fold_report",
     "select_boundary_loop", "select_by_attribute", "select_by_vertex_group", "select_grow_shrink", "select_linked", "select_mirror",
     "select_random", "select_shortest_path", "select_similar",
     "mesh_diff", "modifier_cost", "node_graph_cost", "diff_node_graphs",
@@ -68,6 +68,7 @@ READ_ONLY_OPS = frozenset({
     "list_exr_layers",
     "scene_keyframe_summary",
     "modifier_order_audit", "lod_chain_report", "collision_hull_check",
+    "mesh_crossing_report",
     # a timed-out call's record, read (2026-11-29): answered on the socket thread, and through describe_op or a batch here
     "request_status",
 })
@@ -86,7 +87,15 @@ UNDO_OPS = frozenset({"undo", "redo", "undo_history", "undo_settings"})
 # to count nor a step to push. render_farm_job counted one, so the session read as unsaved right after it and the next
 # render offload (which reads render_farm_job's unsavedChanges) refused a file saved a moment before. Not READ_ONLY_OPS:
 # those also mark the MCP tool read-only (gen_tool_access), and a file written is not read-only.
-FILE_ONLY_OPS = frozenset({"render_farm_job"})
+# 2026-12-02: vse_export_edl, vse_export_subtitles and uefn_marker_manifest read the scene (strips, markers) and write
+# a file the same way - read through, nothing in them sets a property or makes a datablock - and were not in the set.
+FILE_ONLY_OPS = frozenset({"render_farm_job", "vse_export_edl", "vse_export_subtitles", "uefn_marker_manifest"})
+# FILE-ONLY BY ACTION (2026-12-02): pose_json, action_json and layout_json EXPORT a file and IMPORT into the scene (a
+# pose written onto bones, a new action, placed objects), so the op's name cannot say which. A call whose action - the
+# value named here when it is left out - is EXPORT is file-only; an IMPORT is a write like any other. begin_poll reads it
+# off the call's params, as it reads a status poll.
+FILE_ONLY_ACTIONS = {"pose_json": "EXPORT", "action_json": "EXPORT", "layout_json": "EXPORT"}
+_CALL = {"endpoint": None, "fileOnly": False}
 # A FILE LOAD REPLACES THE STACK. After it the next write pushes a fresh base.
 RESETS_STACK = frozenset({"open_file"})
 # WHAT UNDO CANNOT TAKE BACK: files written to disk and renders. Named in the response when one is in the range undone.
@@ -97,7 +106,10 @@ EXTERNAL_EFFECTS = frozenset({"export_mesh", "export_scene", "save_file", "rende
                               "pose_json", "action_json", "layout_json",
                               "vse_export_subtitles"})
 
-_STATE = {"based": False, "journal": [], "cursor": 0, "skipped": None, "writes": 0, "dropped": 0, "unrecorded": 0}
+_STATE = {"based": False, "journal": [], "cursor": 0, "skipped": None, "writes": 0, "dropped": 0, "unrecorded": 0,
+          # Beside "journal", index for index: the journal.py seq of the call each step holds (None for the base step).
+          # What undo {toCall} and the panel's Changes view read to find a call's step.
+          "owners": []}
 # "unrecorded" counts the calls that changed the scene with no undo step holding them (recording off, a push skipped
 # outside OBJECT mode, a push that raised) since the add-on loaded. reset() leaves it alone on purpose: a caller compares
 # it before and after one call (mif_workflow), and a count that a file load zeroed would read as fewer, not as none.
@@ -182,7 +194,7 @@ def _run(op, **kw):
     return op(**kw)
 
 
-def _push(message):
+def _push(message, owner=None):
     mode = getattr(bpy.context, "mode", "OBJECT")
     if mode != "OBJECT":
         # AN EDIT-MODE STEP IS A DIFFERENT STACK. A global step pushed from edit mode is an edit-mode step, which a later
@@ -191,7 +203,9 @@ def _push(message):
         return False
     _run(bpy.ops.ed.undo_push, message=message)
     del _STATE["journal"][_STATE["cursor"]:]            # a new step ends the redo history, as it does in Blender
+    del _STATE["owners"][_STATE["cursor"]:]
     _STATE["journal"].append(message)
+    _STATE["owners"].append(owner)
     # BLENDER KEEPS preferences.edit.undo_steps STEPS BACK AND DROPS THE OLDEST, so this journal does too. Measured
     # 2026-09-21 in plain bpy on 3.6.23 and 5.0.1: after a base step and 40 pushes with undo_steps 32, exactly 32
     # ed.undo calls succeed and the 33rd fails its poll; after 25 with undo_steps 10, exactly 10. Unbounded, the journal
@@ -201,6 +215,7 @@ def _push(message):
     extra = len(_STATE["journal"]) - (limit + 1)
     if limit > 0 and extra > 0:
         del _STATE["journal"][:extra]
+        del _STATE["owners"][:extra]
         _STATE["dropped"] += extra
     _STATE["cursor"] = len(_STATE["journal"])
     return True
@@ -227,9 +242,25 @@ def status_poll(endpoint, params):
     return key is not None and isinstance(params, dict) and set(params) == {key}
 
 
+def file_only(endpoint, params=None):
+    """True for a call whose only effect is a file: an op in FILE_ONLY_OPS, or an EXPORT of FILE_ONLY_ACTIONS (read off
+    params, or off the call begin_poll armed when params are not given)."""
+    if endpoint in FILE_ONLY_OPS:
+        return True
+    default = FILE_ONLY_ACTIONS.get(endpoint)
+    if default is None:
+        return False
+    if params is None:
+        return _CALL["endpoint"] == endpoint and _CALL["fileOnly"]
+    action = params.get("action", default) if isinstance(params, dict) else default
+    return isinstance(action, str) and action.upper() == "EXPORT"
+
+
 def begin_poll(endpoint, params):
-    """server.py, before the call: arm the poll flag. True when this call is a status poll."""
+    """server.py, before the call: arm the poll flag, and note whether this call only writes a file (file_only). True
+    when this call is a status poll."""
     _POLL.update(active=status_poll(endpoint, params), wrote=False)
+    _CALL.update(endpoint=endpoint, fileOnly=file_only(endpoint, params))
     return _POLL["active"]
 
 
@@ -252,7 +283,7 @@ def before_write(endpoint):
     """Called by server.py before a call that can change the scene: the base step, once per stack."""
     if _POLL["active"] and not _POLL["wrote"]:
         return                                  # a status poll: poll_writes() bases the stack if it comes to write
-    if (endpoint in READ_ONLY_OPS or endpoint in UNDO_OPS or endpoint in FILE_ONLY_OPS or _STATE["based"]
+    if (endpoint in READ_ONLY_OPS or endpoint in UNDO_OPS or file_only(endpoint) or _STATE["based"]
             or _extension_read(endpoint)):
         return
     if not recording()[0]:
@@ -273,7 +304,7 @@ def after_write(endpoint, label=None, result=None, refused=False):
     atomicNote says, since whether undo can take a batch back depends on it."""
     if endpoint in UNDO_OPS or endpoint in READ_ONLY_OPS or _extension_read(endpoint):
         return False, "%s changes nothing an undo step would hold" % endpoint
-    if endpoint in FILE_ONLY_OPS:
+    if file_only(endpoint):
         return False, "%s writes a file and changes nothing in the scene" % endpoint
     if endpoint in RESETS_STACK:
         if result is not None:
@@ -294,12 +325,15 @@ def after_write(endpoint, label=None, result=None, refused=False):
     if refused and endpoint in EXTERNAL_EFFECTS:
         return False, "%s refused and changed nothing" % endpoint
     _STATE["writes"] += 1
+    from . import journal
+    owner = journal.active_call()
+    journal.mark(owner, write=True)
     on, why = recording()
     if not on:
         _STATE["unrecorded"] += 1
         return False, why
     try:
-        if _push("MifBlender: %s" % (label or endpoint)):
+        if _push("MifBlender: %s" % (label or endpoint), owner):
             return True, None
         _STATE["unrecorded"] += 1
         return False, _STATE["skipped"]
@@ -311,7 +345,7 @@ def after_write(endpoint, label=None, result=None, refused=False):
 
 def reset(*_args):
     """A new file: Blender's stack starts again, so ours does, and nothing in memory is unsaved. Also load_post."""
-    _STATE.update(based=False, journal=[], cursor=0, skipped=None, writes=0, dropped=0)
+    _STATE.update(based=False, journal=[], owners=[], cursor=0, skipped=None, writes=0, dropped=0)
 
 
 def _snapshot():
@@ -391,17 +425,48 @@ def _move(params, backward, op):
     return out
 
 
+def plan_to_call(seq):
+    """What undo {toCall: seq} would take back now: {possible, steps, steps names newest first, why}.
+
+    BLENDER DOES NOT LET AN ADD-ON READ ITS UNDO LIST, so only the bridge's own steps can be named. In an interactive
+    Blender an edit made in the UI is a step too, and ed.undo takes it back first - the plan says so rather than pretending
+    to list it (the Unreal panel lists such edits by name because UE's stack can be read)."""
+    owners, cur = _STATE["owners"], _STATE["cursor"]
+    idx = next((i for i in range(len(owners) - 1, -1, -1) if owners[i] == seq), None) if seq is not None else None
+    if idx is None:
+        return {"possible": False, "why": "no undo step holds this call - it changed nothing undo can hold, Blender "
+                                          "dropped its step (undo_steps), or a file load started the stack again"}
+    if idx >= cur:
+        return {"possible": False, "why": "already undone - redo brings it back"}
+    names = [m.replace("MifBlender: ", "", 1) for m in reversed(_STATE["journal"][idx:cur])]
+    return {"possible": True, "steps": cur - idx, "bridgeSteps": names,
+            "laterBridgeSteps": max(0, cur - idx - 1),
+            "uiEditsUnlisted": bool(getattr(bpy.context, "window_manager", None) and bpy.context.window_manager.windows
+                                    and not bpy.app.background)}
+
+
 def op_undo(params):
     """Undo the bridge's last call(s) that changed the scene.
 
     params:
       steps (int)   how many, default 1, at most 64. Blender keeps preferences.edit.undo_steps (32 by default).
+      toCall (int)  instead of steps: undo back to just before that call (call_log's seq) - its step and every newer one.
 
     Stops at the first step this bridge recorded, and says why whenever it stops short. Reports the steps undone by
     name, what the scene gained and lost (objectsAdded / objectsRemoved / datablockCountsChanged), and how many steps
     are left each way.
     """
-    reject_unknown(params, {"steps"}, "undo")
+    reject_unknown(params, {"steps", "toCall"}, "undo")
+    if "toCall" in params:
+        if "steps" in params:
+            raise MifOpError("pass steps or toCall, not both. NOTHING was changed.")
+        seq = take_int(params, "toCall", required=True)
+        plan = plan_to_call(seq)
+        if not plan["possible"]:
+            raise MifOpError("cannot undo to call %d: %s. NOTHING was changed." % (seq, plan["why"]))
+        out = _move({"steps": plan["steps"]}, True, "undo")
+        out["toCall"] = seq
+        return out
     return _move(params, True, "undo")
 
 
@@ -423,7 +488,8 @@ def op_undo_history(params):
     j, cur = _STATE["journal"], _STATE["cursor"]
     return {"recording": on, "whyNotRecording": why,
             "undoStepsLimit": int(getattr(edit, "undo_steps", 0)) if edit is not None else None,
-            "steps": [{"index": i, "step": m.replace("MifBlender: ", "", 1), "applied": i < cur}
+            "steps": [{"index": i, "step": m.replace("MifBlender: ", "", 1), "applied": i < cur,
+                       "call": _STATE["owners"][i] if i < len(_STATE["owners"]) else None}
                       for i, m in enumerate(j)],
             "undoAvailable": max(0, cur - 1), "redoAvailable": len(j) - cur,
             # How many of the bridge's older steps Blender has let go of - it keeps undo_steps back.

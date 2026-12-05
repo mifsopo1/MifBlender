@@ -1612,10 +1612,173 @@ def _overlap_audit(cat, rparts, parts, classes, tolerance, rule):
             "unchecked": unread[:200], "route": hroute}, None
 
 
+# The streaming audit (spec: "Extend rbx_place_lint: a streaming audit"). Recommendations read 2026-12-02 from Roblox's
+# streaming page, STREAMING_PAGE#streaming-properties; nothing here is a number of the bridge's own.
+STREAMING_PAGE = "https://create.roblox.com/docs/workspace/streaming"
+STREAMING_ADVICE = [
+    ("StreamingTargetRadius", 1024, "the page: use the default of 1024 (visibility against memory)"),
+    ("StreamingMinRadius", 64, "the page: use the default of 64, so the engine can scale down on low-end devices"),
+    ("StreamingIntegrityMode", "PauseOutsideLoadedArea", "the page marks PauseOutsideLoadedArea RECOMMENDED"),
+    ("StreamOutBehavior", "Opportunistic", "the page: Opportunistic cuts memory and helps prevent out-of-memory crashes "
+                                           "(LowMemory is the default)"),
+]
+# workspace.A.B / game.Workspace.A / game:GetService("Workspace").A - a chain of dotted names after the root
+_WS_CHAIN = re.compile(r"""\b(?:workspace|game\s*\.\s*Workspace|game\s*:\s*GetService\s*\(\s*["']Workspace["']\s*\))"""
+                       r"""((?:\s*\.\s*[A-Za-z_]\w*)+)""")
+
+
+def _enum_name(v):
+    return str(v).rsplit(".", 1)[-1] if v is not None else None
+
+
+def _client_scripts(cat):
+    """[(path list, source)] of the place's client scripts: every LocalScript, and a Script whose RunContext is Client.
+    (None, refusal) when the scan fails."""
+    r = T._rbx("script_scan", root=[])
+    if not r.get("ok"):
+        return None, r
+    srcs = [x for x in r.get("sources") or [] if isinstance(x, dict) and isinstance(x.get("source"), str)]
+    scripts = [x for x in srcs if x.get("className") == "Script"]
+    client = set()
+    if scripts:
+        rows, route = _many([{"target": V.split_path(x["path"]) if isinstance(x["path"], str) else x["path"]}
+                             for x in scripts], props=["RunContext"])
+        if rows is None:
+            return None, route
+        for x, row in zip(scripts, rows):
+            if _enum_name(V.decode((row.get("values") or {}).get("RunContext"))) == "Client":
+                client.add(id(x))
+    out = [x for x in srcs if x.get("className") == "LocalScript" or id(x) in client]
+    return (out, bool(r.get("truncated"))), None
+
+
+def _streaming_audit(cat, wv, classes, models, extent, rparts=()):
+    """(section, findings) for rbx_place_lint(streaming=True). classes: {path tuple: className} of the scanned tree."""
+    on = wv.get("StreamingEnabled") is True
+    nparts = sum(1 for k, c in classes.items() if c and c != "Terrain" and _is_a(cat, c, "BasePart"))
+    sec = {"enabled": on, "page": STREAMING_PAGE}
+    if not on:
+        sec["off"] = ("StreamingEnabled is false: every client loads all %d part(s) under this root at join, and none is "
+                      "streamed out" % nparts)
+        return sec, []
+    findings, settings = [], []
+    for prop, want, why in STREAMING_ADVICE:
+        have = wv.get(prop)
+        have_n = _enum_name(have) if isinstance(want, str) else have
+        row = {"property": prop, "value": have_n, "recommended": want, "why": why,
+               "page": STREAMING_PAGE + "#streaming-properties", "ok": have_n == want}
+        settings.append(row)
+        if have is None:
+            row["ok"] = None
+            row["unread"] = True
+        elif not row["ok"]:
+            findings.append({"kind": "streaming-setting", "path": "Workspace.%s" % prop, "value": have_n,
+                             "recommended": want, "why": why})
+    settings.append({"property": "ModelStreamingBehavior", "value": None, "recommended": "Improved", "ok": None,
+                     "unread": True, "why": "NotScriptable: a plugin cannot read it; the page recommends Improved. "
+                                            "Check it in Studio's Workspace properties", "page": STREAMING_PAGE + "#nonatomic"})
+    sec["settings"] = settings
+    # models: their streaming mode and, for the wide check, their extents
+    if models:
+        mrows, route = _many([{"target": m} for m in models], props=["ModelStreamingMode"],
+                             calls=[{"method": "GetExtentsSize", "args": []}])
+        if mrows is None:
+            return None, route
+    else:
+        mrows = []
+    mode = {}
+    unread = []
+    sizes = {}
+    for m, row in zip(models, mrows):
+        if row.get("error"):
+            unread.append({"path": V.join_path(m), "error": row["error"]})
+            continue
+        mode[tuple(m)] = _enum_name(V.decode((row.get("values") or {}).get("ModelStreamingMode"))) or "Default"
+        rets = row.get("returns") or []
+        sz = _v3((rets[0] or [None])[0]) if rets and rets[0] else None
+        if sz:
+            sizes[tuple(m)] = sz
+
+    def parts_under(m):
+        n = len(m)
+        return sum(1 for k, c in classes.items() if len(k) > n and k[:n] == m and c and _is_a(cat, c, "BasePart"))
+
+    persistent, total = [], 0
+    for m, md in sorted(mode.items()):
+        if md in ("Persistent", "PersistentPerPlayer"):
+            # a Persistent model nested in another counts once, under the outermost
+            if any(mode.get(m[:i]) in ("Persistent", "PersistentPerPlayer") for i in range(1, len(m))):
+                continue
+            n = parts_under(m)
+            total += n
+            persistent.append({"path": V.join_path(list(m)), "mode": md, "parts": n})
+            findings.append({"kind": "persistent-model", "path": V.join_path(list(m)), "mode": md, "parts": n,
+                             "why": "the page: Persistent models and their descendants are never streamed out; a client "
+                                    "waits for PersistentLoaded (%s#persistent)" % STREAMING_PAGE})
+        if md in ("Persistent", "PersistentPerPlayer"):
+            outer = next((m[:i] for i in range(len(m) - 1, 0, -1) if mode.get(m[:i]) == "Atomic"), None)
+            if outer:
+                findings.append({"kind": "persistent-in-atomic", "path": V.join_path(list(m)),
+                                 "atomic": V.join_path(list(outer)),
+                                 "effect": "unmeasured: Roblox's streaming page does not say what a Persistent model "
+                                           "inside an Atomic one does to either (read 2026-12-02); a play test measures it"})
+    sec.update(persistent=persistent, persistentParts=total)
+    limit = extent if extent is not None else wv.get("StreamingMinRadius")
+    if _num(limit):
+        for m, md in sorted(mode.items()):
+            sz = sizes.get(m)
+            if md == "Default" and sz and max(sz) > limit:
+                findings.append({"kind": "wide-default-model", "path": V.join_path(list(m)), "size": [_r(x) for x in sz],
+                                 "extent": limit, "why": "wider than %s studs with no streaming mode chosen: a client may "
+                                                         "hold part of it (the page: models are Nonatomic by default)"
+                                                         % limit})
+        sec["wideExtent"] = {"studs": limit, "from": "streaming_extent" if extent is not None else "StreamingMinRadius"}
+    got, bad = _client_scripts(cat)
+    if bad:
+        return None, bad
+    scripts, cut = got
+
+    def streamed(path):
+        # a BasePart under Workspace, or anything under one or under a Model there, streams; Persistent ones are kept
+        for i in range(2, len(path) + 1):
+            c = classes.get(tuple(path[:i]))
+            if c is None:
+                if i <= len(rparts) and list(path[:i]) == list(rparts[:i]):
+                    continue                  # the root and its ancestors are not in the scanned tree
+                return None
+            if c == "Model" and mode.get(tuple(path[:i])) in ("Persistent", "PersistentPerPlayer"):
+                return False
+            if _is_a(cat, c, "BasePart") or (c == "Model" and i < len(path)):
+                return True
+        return False
+
+    ws_members = set((cat.doc.get("classes", {}).get("Workspace", {}).get("m") or {}).keys()) | {
+        "Parent", "Name", "ClassName"}
+    for sc in scripts:
+        spath = sc["path"] if isinstance(sc["path"], str) else V.join_path(sc["path"])
+        for ln, text in enumerate(sc["source"].split("\n"), 1):
+            code = text.split("--", 1)[0]
+            for mt in _WS_CHAIN.finditer(code):
+                names = [x.strip() for x in mt.group(1).split(".") if x.strip()]
+                if not names or names[0] in ws_members:
+                    continue
+                if streamed(["Workspace"] + names) is True:
+                    findings.append({"kind": "client-index-no-wait", "path": spath, "line": ln,
+                                     "indexes": "Workspace." + ".".join(names), "text": text.strip()[:200],
+                                     "why": "a client script indexes a streamed instance by a dotted path: it may not be "
+                                            "there yet (the page: WaitForChild on the model, %s#atomic)" % STREAMING_PAGE})
+    sec["clientScripts"] = len(scripts)
+    if cut:
+        sec["scriptsTruncated"] = True
+    if unread:
+        sec["unread"] = unread
+    return sec, findings
+
+
 @_tool
 def rbx_place_lint(root: Any = "Workspace", limit: int = MAX_LINT, overlaps: bool = False, tolerance: float = OVERLAP_TOL,
-                   exclude: dict = None) -> dict:
-    "Roblox Studio: a place audit under root (default Workspace), up to limit parts. Finds unanchored parts with no joints (`BasePart.Anchored` false and `BasePart:GetJoints` empty: they fall or drift when the game runs), parts whose position is below `Workspace.FallenPartsDestroyHeight` (destroyed at run time), and models with no `Model.PrimaryPart`; counts instances by class and reads the streaming settings (`Workspace.StreamingEnabled`, `Workspace.StreamingTargetRadius`, `Workspace.StreamingMinRadius`, `Workspace.StreamingIntegrityMode`). Each defect is reported once, with its kind and path; clean is true when there is none, every row read (unread empty) and limit cut nothing (truncated false); when no part row reads, ok is false. A root with no parts fails: nothing scanned is not clean. overlaps true (at most 5,000 parts) also lists each pair of parts under root that interpenetrates deeper than tolerance studs (default 0.05): `WorkspaceRoot:GetPartsInPart` per part, held to root by an Include filter, the depth the least overlap of the two parts' extents boxes over the separating axes (exact for two blocks, an upper bound otherwise); exclude {tags, names (globs on name or path), pairs [[globA, globB]], same_model} drops parts or pairs, each one counted; a part with CanQuery and CanCollide both false, which GetPartsInPart does not return, is listed unchecked; two parts that only touch faces are not returned (RB1604). Every overlap is a finding of kind part-overlap. Read only."
+                   exclude: dict = None, streaming: bool = False, streaming_extent: float = None) -> dict:
+    "Roblox Studio: a place audit under root (default Workspace), up to limit parts. Finds unanchored parts with no joints (`BasePart.Anchored` false and `BasePart:GetJoints` empty: they fall or drift when the game runs), parts whose position is below `Workspace.FallenPartsDestroyHeight` (destroyed at run time), and models with no `Model.PrimaryPart`; counts instances by class and reads the streaming settings (`Workspace.StreamingEnabled`, `Workspace.StreamingTargetRadius`, `Workspace.StreamingMinRadius`, `Workspace.StreamingIntegrityMode`). Each defect is reported once, with its kind and path; clean is true when there is none, every row read (unread empty) and limit cut nothing (truncated false); when no part row reads, ok is false. A root with no parts fails: nothing scanned is not clean. overlaps true (at most 5,000 parts) also lists each pair of parts under root that interpenetrates deeper than tolerance studs (default 0.05): `WorkspaceRoot:GetPartsInPart` per part, held to root by an Include filter, the depth the least overlap of the two parts' extents boxes over the separating axes (exact for two blocks, an upper bound otherwise); exclude {tags, names (globs on name or path), pairs [[globA, globB]], same_model} drops parts or pairs, each one counted; a part with CanQuery and CanCollide both false, which GetPartsInPart does not return, is listed unchecked; two parts that only touch faces are not returned (RB1604). Every overlap is a finding of kind part-overlap. Read only. streaming true adds streamingAudit, Roblox's streaming page (https://create.roblox.com/docs/workspace/streaming, read 2026-12-02) applied: with StreamingEnabled false it only says how many parts every client loads; with it on, each of StreamingTargetRadius, StreamingMinRadius, StreamingIntegrityMode and StreamOutBehavior against the page's stated recommendation (a finding streaming-setting when it differs; ModelStreamingBehavior is NotScriptable and is named unread), every Persistent model with its part count and the total (persistent-model), a Persistent model inside an Atomic one (persistent-in-atomic: what that does is not on the page and is not measured, the answer says so), a model left on Default wider than streaming_extent studs (default the place's StreamingMinRadius; wide-default-model), and each line of a client script (a LocalScript, or a Script with RunContext Client) that indexes a streamed instance under Workspace by a dotted path (client-index-no-wait, script path and line; a Workspace member, a WaitForChild and a comment are not)."
     rparts = [] if root == "game" else V.split_path(root)
     if rparts is None:
         return _no("root is a path", refusedRule="type")
@@ -1627,12 +1790,17 @@ def rbx_place_lint(root: Any = "Workspace", limit: int = MAX_LINT, overlaps: boo
     rule, why = _check_exclude(exclude)
     if why:
         return _no(why, refusedRule="type")
+    if not isinstance(streaming, bool):
+        return _no("streaming is true or false", refusedRule="type")
+    if streaming_extent is not None and not (_num(streaming_extent) and 0 < streaming_extent <= 100000):
+        return _no("streaming_extent is studs, above 0", refusedRule="type")
     if overlaps and limit > MAX_OVERLAP_PARTS:
         limit = MAX_OVERLAP_PARTS
     cat, err = _cat()
     if err:
         return err
-    ws = T._rbx("get_props", target=["Workspace"], props=["FallenPartsDestroyHeight"] + STREAMING)
+    ws = T._rbx("get_props", target=["Workspace"], props=["FallenPartsDestroyHeight"] + STREAMING
+                + (["StreamOutBehavior"] if streaming else []))
     if not ws.get("ok"):
         return ws
     wv = {k: V.decode(v) for k, v in T._obj(ws.get("values")).items()}
@@ -1690,6 +1858,12 @@ def rbx_place_lint(root: Any = "Workspace", limit: int = MAX_LINT, overlaps: boo
                 unread.append({"path": V.join_path(m), "error": row["error"]})
             elif pp is None or (isinstance(pp, dict) and pp.get("$t") == "nil"):
                 findings.append({"kind": "model-no-primary-part", "path": V.join_path(m)})
+    stream = None
+    if streaming:
+        stream, sfind = _streaming_audit(cat, wv, classes, models, streaming_extent, rparts)
+        if stream is None:
+            return sfind
+        findings += sfind
     audit = None
     if overlaps:
         audit, bad = _overlap_audit(cat, rparts, parts, classes, float(tolerance), rule)
@@ -1713,6 +1887,8 @@ def rbx_place_lint(root: Any = "Workspace", limit: int = MAX_LINT, overlaps: boo
            "truncated": cut, "route": route, "findings": findings, "findingsByKind": by_kind,
            "countsByClass": dict(sorted(counts.items(), key=lambda kv: -kv[1])),
            "fallenPartsDestroyHeight": fall, "streaming": {k: wv.get(k) for k in STREAMING}, "unread": unread}
+    if stream is not None:
+        out["streamingAudit"] = stream
     if not out["ok"]:
         out["error"] = "none of the %d parts under %s could be read: nothing was audited" % (
             len(parts), V.path_text(rparts))

@@ -1626,3 +1626,6 @@ def _attach_audit(cat, root, pairs, k, tol):
     if hard:
         out["error"] = "%d attachment fault(s): %s" % (len(hard), ", ".join(sorted({x["kind"] for x in hard})))
     return out
+
+
+T._join_late(__all__, globals())

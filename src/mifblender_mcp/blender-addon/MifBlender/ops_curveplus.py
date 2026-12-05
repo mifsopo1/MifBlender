@@ -435,6 +435,30 @@ def _rewrite(obj, snaps):
     bpy.context.view_layer.update()
 
 
+def _snaps_read_back(obj, snaps, idx):
+    """The settled read-back: each chosen spline's points re-read off the curve after _rewrite and compared
+    with the plan - position (object space), radius and tilt. Handles are not compared: a non-FREE handle type is put
+    back after the positions, and Blender recomputes an AUTO or VECTOR handle from its neighbours."""
+    worst = {"co": 0.0, "radius": 0.0, "tilt": 0.0}
+    size = 1.0                          # float32 storage: the tolerance grows with the largest value written
+    n = 0
+    for i in idx:
+        sp = obj.data.splines[i]
+        live = _points_of(sp)
+        plan = snaps[i]["points"]
+        if len(live) != len(plan):
+            return {"points": n, "matches": False, "countMismatch": {"spline": i, "planned": len(plan),
+                                                                     "read": len(live)}}
+        for q, p in zip(live, plan):
+            worst["co"] = max(worst["co"], (Vector(q.co[:3]) - p["co"]).length)
+            worst["radius"] = max(worst["radius"], abs(q.radius - p["radius"]))
+            worst["tilt"] = max(worst["tilt"], abs(q.tilt - p["tilt"]))
+            size = max(size, max(abs(c) for c in p["co"]), abs(p["radius"]), abs(p["tilt"]))
+            n += 1
+    return {"points": n, "maxError": round(worst["co"], 9), "maxRadiusError": round(worst["radius"], 9),
+            "maxTiltError": round(worst["tilt"], 9), "matches": max(worst.values()) <= 1e-5 * size}
+
+
 def _lengths(obj, idx):
     """World metres of the chosen splines at _MEASURE_RES, or None for a NURBS one under a non-uniform scale."""
     mw = obj.matrix_world
@@ -894,6 +918,10 @@ def op_curve_smooth(params):
             worst = max([abs(p[key] - s) for p, s in zip(pts, start)] or [0.0])
         moves.append(round(worst, 6))
     _rewrite(obj, snaps)
+    back = _snaps_read_back(obj, snaps, idx)
+    if not back["matches"]:
+        raise MifOpError("curve_smooth rewrote '%s' and the curve read back differs from the smoothed plan: %s. The "
+                         "curve WAS changed." % (obj.name, back))
     len_after = _lengths(obj, idx) if channel == "POSITION" else None
     rows = []
     for k, i in enumerate(idx):
@@ -907,7 +935,7 @@ def op_curve_smooth(params):
         rows.append(row)
     return {"object": obj.name, "channel": channel, "iterations": iters, "factor": factor, "splines": rows,
             "lengthResolution": _MEASURE_RES if channel == "POSITION" else None,
-            "tiltUnit": "radians" if channel == "TILT" else None}
+            "tiltUnit": "radians" if channel == "TILT" else None, "readBack": back}
 
 
 # ------------------------------------------------------------------------------------------------- curve_resample

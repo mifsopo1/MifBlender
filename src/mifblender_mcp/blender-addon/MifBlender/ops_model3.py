@@ -49,8 +49,46 @@ from .ops_common import remove_objects
 RETOPO_QUAD_FROM_STROKES_PARAMS = ("strokes", "curves", "segments", "edgeLength", "target", "offset", "object", "name",
                                    "newName", "weldDistance", "cornerTolerance", "resolution")
 CURVE_OFFSET_2D_PARAMS = ("object", "name", "distance", "splines", "join", "miterLimit", "arcSteps", "resolution",
-                          "newName")
-CURVE_BOOLEAN_2D_PARAMS = ("object", "name", "other", "operation", "splines", "otherSplines", "resolution", "newName")
+                          "newName", "splineType", "fitTolerance", "cornerAngle")
+CURVE_BOOLEAN_2D_PARAMS = ("object", "name", "other", "operation", "splines", "otherSplines", "resolution", "newName",
+                           "splineType", "fitTolerance", "cornerAngle")
+
+
+# 2026-12-02: BEZIER OUTPUT. Both ops sample a Bezier source and wrote POLY splines only, so a smooth source came back
+# as a polyline at its resolution. splineType BEZIER runs curve_fit_bezier's fit (Schneider's least-squares cubics,
+# corners kept FREE) over the new curve's polylines within fitTolerance, and the deviation of every polyline point
+# from the fitted curve is measured back (maxDeviationM per spline). The rows and areas stay the polyline's - the
+# exact result - and the Bezier is reported beside them.
+def _plan_bezier(params, tail):
+    stype = str(take(params, "splineType", default="POLY", kind=str)).upper()
+    if stype not in ("POLY", "BEZIER"):
+        raise MifOpError("splineType is POLY (default) or BEZIER, got %r. %s" % (params.get("splineType"), tail))
+    if stype == "POLY":
+        bad = [k for k in ("fitTolerance", "cornerAngle") if params.get(k) is not None]
+        if bad:
+            raise MifOpError("%s shape the BEZIER fit; splineType is POLY. %s" % (" and ".join(bad), tail))
+        return None
+    tol = take_float(params, "fitTolerance", default=0.001)
+    if not 1e-6 <= tol <= 1e3:
+        raise MifOpError("fitTolerance is 1e-6 to 1000 metres, got %r. %s" % (tol, tail))
+    corner = take_float(params, "cornerAngle", default=45.0)
+    if not 1.0 <= corner <= 180.0:
+        raise MifOpError("cornerAngle is 1-180 degrees, got %r. %s" % (corner, tail))
+    return {"tolerance": tol, "cornerAngle": corner}
+
+
+def _fit_output(new, plan):
+    """Fit Bezier splines to the new curve's POLY splines; the fit's per-spline rows."""
+    from .ops_curveplus import op_curve_fit_bezier   # noqa: PLC0415
+    r = op_curve_fit_bezier({"object": new.name, "tolerance": plan["tolerance"], "cornerAngle": plan["cornerAngle"]})
+    rows = [{"spline": x["spline"], "polylinePoints": x["pointsBefore"], "bezierPoints": x["pointsAfter"],
+             "corners": x["corners"], "maxDeviationM": x["maxDeviationM"], "withinTolerance": x["withinTolerance"]}
+            for x in r.get("splines") or []]
+    return {"splineType": "BEZIER", "fitToleranceM": plan["tolerance"], "cornerAngle": plan["cornerAngle"],
+            "bezierFit": rows, "maxDeviationM": max((x["maxDeviationM"] for x in rows), default=0.0),
+            "fitNote": ("curve_fit_bezier's fit over the polyline result; maxDeviationM is each polyline point's "
+                        "distance to the fitted curve (sampled 64 steps a segment). splines, length and area are the "
+                        "polyline's.")}
 POINT_CLOUD_POINTS_PARAMS = ("object", "name", "mode", "points", "radius", "radii", "fromMesh", "sample", "readLimit")
 SAMPLE_KEYS = ("object", "count", "seed")
 
@@ -558,6 +596,8 @@ def op_curve_offset_2d(params):
                           round join's points a quarter turn
       resolution (int)    Bezier steps a segment sampled (default the curve's resolution_u)
       newName (str)       the new curve (default <object>_offset)
+      splineType          POLY (default) | BEZIER: Bezier splines fitted to the result within fitTolerance (metres,
+                          default 0.001), corners sharper than cornerAngle (default 45 deg) kept; the deviation measured
     The raw offset is trimmed wherever it comes nearer the source than the distance, so an inward offset that pinches a
     shape in two gives two splines and one past its inradius gives none. Reply: the new object, per source spline the
     splines it made (collapsed when none), every new spline's points, length and (closed) area, and the measured
@@ -587,6 +627,7 @@ def op_curve_offset_2d(params):
     if params.get("arcSteps") is not None and join != "ROUND":
         raise MifOpError("arcSteps is the ROUND join's; join is %s. %s" % (join, tail))
     res = _resolution(params, obj, tail)
+    bez = _plan_bezier(params, tail)
     scale = _uniform_scale(obj.matrix_world)
     if scale is None:
         raise MifOpError("'%s' has a non-uniform scale, so one world distance is no one distance in its plane - apply "
@@ -640,6 +681,8 @@ def op_curve_offset_2d(params):
     out.update({"source": obj.name, "distance": dist, "join": join, "resolution": res, "sourceSplines": per_spline,
                 "splines": _spline_rows_out(new, scale), "splineCount": len(new.data.splines),
                 "nearestToSource": round(dmin * scale, 6), "farthestFromSource": round(dmax * scale, 6)})
+    if bez is not None:
+        out.update(_fit_output(new, bez))
     if join == "MITER":
         out["miterLimit"] = miter
     if join == "ROUND":
@@ -722,6 +765,7 @@ def op_curve_boolean_2d(params):
       splines, otherSplines [int]   which closed splines of each (default every closed one)
       resolution (int)      Bezier steps a segment sampled (default A's resolution_u; B is sampled at its own)
       newName (str)         the new curve (default <object>_<operation>)
+      splineType            POLY (default) | BEZIER, with fitTolerance and cornerAngle, as curve_offset_2d
     Regions are EVEN-ODD - a spline inside another is a hole, as Blender fills a 2D curve. Every boundary is cut where
     another crosses or runs along it, and a piece is kept when the result's inside is on one side of it only, turned so
     the inside is on its left: outer splines counter-clockwise, holes clockwise. Reply: the new object, areaA, areaB
@@ -739,6 +783,7 @@ def op_curve_boolean_2d(params):
     if op not in _BOOL_OPS:
         raise MifOpError("operation is UNION, DIFFERENCE or INTERSECTION, got %r. %s" % (params.get("operation"), tail))
     res = _resolution(params, obj, tail)
+    bez = _plan_bezier(params, tail)
     want = _new_name(params, "%s_%s" % (obj.name, op.lower()))
     scale = _uniform_scale(obj.matrix_world)
     if scale is None:
@@ -797,6 +842,8 @@ def op_curve_boolean_2d(params):
                 "areaB": round(area_b, 6), "area": round(sum(_area(lp) for lp in result) * s2, 6),
                 "splines": rows, "splineCount": len(rows), "holes": sum(1 for r in rows if r["hole"]),
                 "fillRule": "EVEN_ODD", "resolution": res})
+    if bez is not None:
+        out.update(_fit_output(new, bez))
     return out
 
 

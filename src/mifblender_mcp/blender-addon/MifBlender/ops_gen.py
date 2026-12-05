@@ -657,13 +657,13 @@ def op_gen_status(params):
     try:
         ckpts = ((info.get("CheckpointLoaderSimple", {}).get("input", {})
                   .get("required", {}).get("ckpt_name") or [[]])[0])
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001 - probe: a server whose node list lacks it lists no models
         pass
     shapes = []
     try:
         shapes = ((info.get("Hy3DModelLoader", {}).get("input", {})
                    .get("required", {}).get("model") or [[]])[0])
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001 - probe: a server whose node list lacks it lists no models
         pass
 
     return {

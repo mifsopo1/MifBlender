@@ -35,7 +35,7 @@ import os
 
 import bpy
 
-from .ops_common import MifOpError, get_object, reject_unknown, rnd, take, take_bool, take_float, take_int
+from .ops_common import colorspace_interop, MifOpError, get_object, reject_unknown, rnd, take, take_bool, take_float, take_int
 from .ops_material import _resolve_input
 
 # ------------------------------------------------------------------------------------------------- shared helpers
@@ -385,11 +385,35 @@ _ROLE_INPUTS = {
 _SEPARATE = {"SEPARATE_COLOR", "SEPRGB", "SEPHSV", "SEPXYZ", "RGBTOBW"}
 
 
-def _roles(out_sock, path, depth=0):
+def _tree_paths(mat, cap=64):
+    """[(tree, outer)] - the material's tree with outer (), and each group tree once per chain of group nodes that
+    reaches it from the material's tree (outer = those group nodes, outermost first), at most `cap` chains."""
+    if not mat.use_nodes or mat.node_tree is None:
+        return []
+    out, stack = [], [(mat.node_tree, ())]
+    while stack and len(out) < cap:
+        t, outer = stack.pop()
+        out.append((t, outer))
+        if len(outer) >= _DEPTH:
+            continue
+        for n in t.nodes:
+            nt = getattr(n, "node_tree", None) if n.type == "GROUP" else None
+            if nt is not None and all(g.node_tree is not nt for g in outer) and nt is not mat.node_tree:
+                stack.append((nt, outer + (n,)))
+    return out
+
+
+def _roles(out_sock, path, depth=0, outer=()):
     """Every role the output socket's links end in: (role, where) pairs. A role is decided by the first socket that
     can decide it: a Normal Map node's Color is 'normal'; a Bump or Displacement height is 'data'; a separate-channel
     node or any VALUE input (a Fac, a Math input) is 'data'; a shader's color input is 'color', its value input
-    'data', a vector input named like Normal is 'normal-direct'. A color input of any other node passes on."""
+    'data', a vector input named like Normal is 'normal-direct'. A color input of any other node passes on.
+
+    THROUGH NODE GROUPS (EXTENDED 2026-12-02): a link into a group node's input carries on from the matching Group
+    Input socket inside the group (matched by socket identifier, every Group Input node), and a link into a Group
+    Output inside a group carries on from the matching output of the group node it was entered through (`outer`, the
+    chain of group nodes, outermost first). It was 'unknown (a group socket)', so an albedo read through a group
+    never met the colour-space check. A group input nothing inside reads is 'unused'."""
     found = []
     if depth > _DEPTH:
         return [("unknown", path + " (too deep)")]
@@ -399,7 +423,23 @@ def _roles(out_sock, path, depth=0):
         node, sock = link.to_node, link.to_socket
         where = "%s.%s" % (node.name, sock.name)
         if node.type in _PASS_THROUGH:
-            found += _roles(node.outputs[0], path, depth + 1)
+            found += _roles(node.outputs[0], path, depth + 1, outer)
+            continue
+        if node.type == "GROUP" and getattr(node, "node_tree", None) is not None:
+            inner = [o for gi in node.node_tree.nodes if gi.type == "GROUP_INPUT"
+                     for o in gi.outputs if o.identifier == sock.identifier]
+            got = []
+            for o in inner:
+                got += _roles(o, "%s>%s" % (where, node.node_tree.name), depth + 1, outer + (node,))
+            found += got or [("unused", where + " (the group does not read it)")]
+            continue
+        if node.type == "GROUP_OUTPUT" and outer:
+            g = outer[-1]
+            outs = [o for o in g.outputs if o.identifier == sock.identifier]
+            got = []
+            for o in outs:
+                got += _roles(o, "%s<%s" % (where, g.name), depth + 1, outer[:-1])
+            found += got or [("unused", where + " (the group's output feeds nothing)")]
             continue
         decided = _ROLE_INPUTS.get(node.type, {}).get(sock.name)
         if decided:
@@ -472,12 +512,20 @@ def op_material_texture_audit(params):
 
     for mat in mats:
         mrows = []
-        for tree in _trees(mat):
+        paths = {}
+        for tree, outer in _tree_paths(mat):
+            paths.setdefault(tree.as_pointer(), (tree, []))[1].append(outer)
+        for tree, outers in paths.values():
             for n in tree.nodes:
                 if n.type != "TEX_IMAGE":
                     continue
                 img = n.image
-                roles = _roles(n.outputs["Color"], n.name) if "Color" in n.outputs else []
+                roles = []
+                if "Color" in n.outputs:     # an image inside a group: traced out through each chain reaching it
+                    for outer in outers:
+                        for rw in _roles(n.outputs["Color"], n.name, 0, outer):
+                            if rw not in roles:
+                                roles.append(rw)
                 kinds = sorted({r for r, _w in roles if r not in ("unused", "unknown")})
                 alpha_used = "Alpha" in n.outputs and n.outputs["Alpha"].is_linked
                 row = {"material": mat.name, "node": n.name, "tree": tree.name if tree is not mat.node_tree else None,
@@ -492,7 +540,7 @@ def op_material_texture_audit(params):
                 size = [int(img.size[0]), int(img.size[1])]
                 cs = img.colorspace_settings
                 src = bpy.path.abspath(img.filepath) if img.filepath else ""
-                row.update({"colorSpace": cs.name, "isData": bool(cs.is_data), "sizePx": size, "source": img.source,
+                row.update({"colorSpace": cs.name, "colorSpaceInteropId": colorspace_interop(cs), "isData": bool(cs.is_data), "sizePx": size, "source": img.source,
                             "file": src or None, "packed": img.packed_file is not None,
                             "fileExists": bool(src) and os.path.isfile(src)})
                 if not roles and not alpha_used:
@@ -887,7 +935,10 @@ def op_material_preview_render(params):
       size (int)         pixels per side, default 256 (16-1024)
       samples (int)      Cycles samples, default 16 (1-4096); denoising off, so a value is the render's own
       world [r, g, b]    the uniform world's linear colour, strength 1 - default [0.5, 0.5, 0.5], a design choice
-      filepath (str)     the PNG written, default the temp folder; the write-root rule applies
+      filepath (str)     the PNG written, default mif_preview_<process id>_<material>.png in the temp folder (one
+                         per process since 2026-12-02: a shared default path raced between parallel Blenders and
+                         answered a raw IndexError); the write-root rule applies. A file read back as 0 x 0 is
+                         refused by name.
     The view transform is Standard (no look, exposure 0), so a pixel is the linear result through the sRGB curve: an
     emission of 0.5 reads 187.5 of 255, and a matte diffuse of albedo a under the world w is the linear
     a x w through that curve. Reply: file,
@@ -919,8 +970,13 @@ def op_material_preview_render(params):
         raise MifOpError("world is [r, g, b], linear, got %r. %s" % (world, tail))
     wcol = finite_floats_local(world, tail)
     raw = take(params, "filepath", kind=str)
-    path = abs_output_path(raw) if raw else os.path.join(tempfile.gettempdir(), "mif_preview_%s.png"
-                                                         % "".join(c if c.isalnum() else "_" for c in mat.name))
+    # THE DEFAULT FILE IS THIS PROCESS'S OWN (FIXED 2026-12-02). It was mif_preview_<material>.png in the temp folder,
+    # one path for every Blender on the machine: two sessions previewing a material of the same name at once - parallel
+    # suite sweeps, MX3104's "first render of a session" - read a file the other was rewriting, Blender loaded it as
+    # 0 x 0 and the reply was a raw numpy IndexError. Reproduced: four processes x 15 previews on one path, 6 of 60 died
+    # that way on 3.6.23, 5.0.1 and 5.3.0; with the process id in the name, 0 of 60.
+    path = abs_output_path(raw) if raw else os.path.join(tempfile.gettempdir(), "mif_preview_%d_%s.png" % (
+        os.getpid(), "".join(c if c.isalnum() else "_" for c in mat.name)))
     if not path.lower().endswith(".png"):
         raise MifOpError("filepath is a .png, got %r. %s" % (raw, tail))
     check_output_path(raw or path, path, "rendered")
@@ -988,7 +1044,10 @@ def op_material_preview_render(params):
         sc.view_settings.exposure = 0.0
         sc.view_settings.gamma = 1.0
         sc.render.filepath = path
-        bpy.ops.render.render(write_still=True, scene=sc.name)
+        try:
+            bpy.ops.render.render(write_still=True, scene=sc.name)
+        except RuntimeError as exc:     # "cannot save" - the folder, or another process holding the same file
+            raise MifOpError("the preview render could not write '%s': %s. %s" % (path, str(exc).strip(), tail))
         seconds = round(time.time() - t0, 3)
         if not os.path.isfile(path):
             raise MifOpError("the render ran and wrote no file at '%s'. %s" % (path, tail))
@@ -999,6 +1058,11 @@ def op_material_preview_render(params):
             img.pixels.foreach_get(px)
         finally:
             bpy.data.images.remove(img)
+        if iw <= 0 or ih <= 0 or px.size != iw * ih * ch:
+            # a file another process truncated or is still writing (a caller's own filepath can still be shared)
+            raise MifOpError("the render wrote '%s' but Blender read it back as %d x %d pixels - another process "
+                             "writing the same file at the same moment does this; give each caller its own "
+                             "filepath. %s" % (path, iw, ih, tail))
         px = px.reshape(ih, iw, ch)
     finally:
         for key in ("scene", "object", "cameraObject", "mesh", "camera", "world"):

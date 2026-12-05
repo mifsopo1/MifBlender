@@ -261,6 +261,15 @@ def op_light_gobo(params):
         out = _gobo_state(obj)
         out.update({"cleared": True, "nodesRemoved": removed})
         return out
+    if ld.type == "AREA":
+        # MEASURED 2026-12-02 (3.6.23, 4.2.17, 5.0.1, 5.3.0; Cycles, a 0.5 m and a 0.05 m area light 3 m over a white
+        # floor, a left-black right-white image): through this chain the floor's two halves read the same (0.261 /
+        # 0.261) - an area light's Texture Coordinate Normal does not vary with the direction the light leaves in, so
+        # nothing is projected. Its UV patterns the panel itself on 4.2 and later (0.561 / 0.630 at 3 m, blurred by
+        # distance) and is ignored on 3.6 - a patterned emitter, not a gobo.
+        raise MifOpError("'%s' is an AREA light: its Texture Coordinate Normal does not vary with direction, so an "
+                         "image cannot be projected through it (measured: a half-black image lit both halves of the "
+                         "floor equally, 3.6-5.3). A gobo needs a SPOT - set_light type SPOT. %s" % (obj.name, tail))
     if ld.type != "SPOT":
         raise MifOpError("'%s' is a %s light. A gobo is projected through a SPOT's cone (the chain was measured on "
                          "spots) - set_light type SPOT, or use a spot. %s" % (obj.name, ld.type, tail))
@@ -358,7 +367,10 @@ def op_light_gobo(params):
 LIGHT_EMISSIVE_MESH_PARAMS = ("light", "object", "name", "keepLight", "oneSided")
 
 
-def _emit_material(name, color, strength, one_sided):
+def _emit_material(name, color, strength, one_sided, cone=None):
+    """cone (cos of the half angle, cos where the blend ends, the spot's world axis): the emission is masked to a spot's
+    cone - the direction it leaves in (Geometry Incoming, world space) against the axis, smoothstep across the blend,
+    as Cycles weights a spot (light_exposure_meter's spot factor)."""
     m = bpy.data.materials.new(name)
     m.use_nodes = True
     nt = m.node_tree
@@ -369,6 +381,29 @@ def _emit_material(name, color, strength, one_sided):
     em.location = (-100, 60)
     em.inputs["Color"].default_value = tuple(color[:3]) + (1.0,)
     em.inputs["Strength"].default_value = strength
+    if cone is not None:
+        # THE AXIS IS WRITTEN IN WORLD SPACE (measured 2026-12-02): Incoming through a Vector Transform World -> Object
+        # rendered the sphere black in Cycles 5.3.0 - a mesh light's emission sampled from a lit surface gets no
+        # object transform there - so the spot's -Z at the time of the call is the constant; re-run after turning it.
+        geo = nt.nodes.new("ShaderNodeNewGeometry")
+        geo.location = (-540, 200)
+        dot = nt.nodes.new("ShaderNodeVectorMath")
+        dot.location = (-380, 200)
+        dot.operation = "DOT_PRODUCT"
+        dot.inputs[1].default_value = tuple(cone[2])
+        nt.links.new(geo.outputs["Incoming"], dot.inputs[0])
+        mr = nt.nodes.new("ShaderNodeMapRange")
+        mr.location = (-220, 200)
+        mr.interpolation_type = "SMOOTHSTEP"
+        mr.inputs["From Min"].default_value = cone[0]
+        mr.inputs["From Max"].default_value = max(cone[1], cone[0] + 1e-6)
+        mul = nt.nodes.new("ShaderNodeMath")
+        mul.location = (-220, 0)
+        mul.operation = "MULTIPLY"
+        mul.inputs[1].default_value = strength
+        nt.links.new(dot.outputs["Value"], mr.inputs["Value"])
+        nt.links.new(mr.outputs[0], mul.inputs[0])
+        nt.links.new(mul.outputs[0], em.inputs["Strength"])
     if one_sided:
         geo = nt.nodes.new("ShaderNodeNewGeometry")
         geo.location = (-300, 200)
@@ -396,11 +431,18 @@ def _world_area(obj):
 
 
 def op_light_emissive_mesh(params):
-    """Replace an area or point light with a mesh that emits the same power - a plane or disk of the area's size, a
-    sphere of the point's radius - and hide the light from the render.
+    """Replace an area, point or spot light with a mesh that emits the same power - a plane or disk of the area's size,
+    a sphere of the point's or spot's radius - and hide the light from the render.
+
+    SPOTS (EXTENDED 2026-12-02): a spot's sphere is the point's, its emission masked to the cone - Geometry Incoming
+    (the direction the light leaves in) against the spot's world axis at the time of the call, smoothstep from cos(half
+    angle) to the blend's end, as Cycles weights a spot (a Vector Transform to object space rendered black in 5.3.0).
+    Measured on a white floor 3 m below a 200 W spot of 60 degrees, blend 0.3, radius 0.05, at 512 samples: 0.540 /
+    0.503 / 0.424 / 0.059 in 0.5 m rings against the spot's 0.551 / 0.507 / 0.428 / 0.059, 3.6.23, 4.2.17, 5.0.1 and
+    5.3.0 alike. It was refused ("a cone has no mesh equivalent").
 
     params:
-      light (str)        required, an AREA light or a POINT light with a radius
+      light (str)        required, an AREA light, or a POINT or SPOT light with a radius
       name (str)         the mesh object's name, default '<light>_Emitter'
       keepLight (bool)   leave the light rendering too (it is hidden from the render by default, which undoes)
       oneSided (bool)    an area's panel emits from its front only - its back is transparent - default true
@@ -412,14 +454,13 @@ def op_light_emissive_mesh(params):
     tail = "NOTHING was changed."
     lo = _light_obj(take(params, "light", "object", kind=str), tail)
     ld = lo.data
-    if ld.type in ("SUN", "SPOT"):
-        raise MifOpError("'%s' is a %s light: %s has no emitting surface a mesh can copy - this takes an AREA light "
-                         "or a POINT light with a radius. %s"
-                         % (lo.name, ld.type, "a sun is a direction" if ld.type == "SUN" else "a spot's cone", tail))
+    if ld.type == "SUN":
+        raise MifOpError("'%s' is a SUN light: a sun is a direction, with no emitting surface a mesh can copy - this "
+                         "takes an AREA light, or a POINT or SPOT light with a radius. %s" % (lo.name, tail))
     radius = float(getattr(ld, "shadow_soft_size", 0.0))
-    if ld.type == "POINT" and radius <= 1e-6:
-        raise MifOpError("'%s' is a point light of radius 0 - it has no surface for a mesh to copy. Give it a radius "
-                         "(set_light radius). %s" % (lo.name, tail))
+    if ld.type in ("POINT", "SPOT") and radius <= 1e-6:
+        raise MifOpError("'%s' is a %s light of radius 0 - it has no surface for a mesh to copy. Give it a radius "
+                         "(set_light radius). %s" % (lo.name, ld.type.lower(), tail))
     name = take(params, "name", kind=str) or "%s_Emitter" % lo.name
     if bpy.data.objects.get(name) is not None:
         raise MifOpError("an object named '%s' already exists - pass another name. %s" % (name, tail))
@@ -458,18 +499,27 @@ def op_light_emissive_mesh(params):
     coll.objects.link(em_obj)
     if ld.type == "AREA":
         em_obj.matrix_world = lo.matrix_world.copy()
+    elif ld.type == "SPOT":     # the sphere takes the spot's rotation; the cone mask holds the spot's world axis
+        loc, rot_q, _sc = lo.matrix_world.decompose()
+        em_obj.matrix_world = Matrix.Translation(loc) @ rot_q.to_matrix().to_4x4()
     else:
         em_obj.matrix_world = Matrix.Translation(lo.matrix_world.to_translation())
     bpy.context.view_layer.update()
     area = _world_area(em_obj)
     factor = CL._AREA_FACTOR if ld.type == "AREA" else 1.0
     strength = power * factor / (math.pi * area)
-    mat, em = _emit_material("%s_Emit" % name, list(ld.color), strength, one_sided and ld.type == "AREA")
+    cone = None
+    if ld.type == "SPOT":
+        ch = math.cos(ld.spot_size / 2.0)
+        axis = (lo.matrix_world.to_3x3() @ Vector((0.0, 0.0, -1.0))).normalized()
+        cone = (ch, ch + (1.0 - ch) * float(ld.spot_blend), list(axis))
+    mat, em = _emit_material("%s_Emit" % name, list(ld.color), strength, one_sided and ld.type == "AREA", cone)
     me.materials.append(mat)
     hidden_before = bool(lo.hide_render)
     if not keep:
         lo.hide_render = True
-    s_back = float(em.inputs["Strength"].default_value)
+    s_back = (float(next(n for n in mat.node_tree.nodes if n.type == "MATH").inputs[1].default_value)
+              if cone is not None else float(em.inputs["Strength"].default_value))
     out = {"light": lo.name, "type": ld.type, "object": em_obj.name, "mesh": kind, "material": mat.name,
            "collection": coll.name, "faces": len(me.polygons), "areaM2": round(area, 6),
            "location": _r(em_obj.matrix_world.to_translation()),
@@ -480,7 +530,15 @@ def op_light_emissive_mesh(params):
            "rule": "strength = power / (pi x area)" + (" x pi/4 (Blender 3.6's area lights, measured)"
                                                          if factor != 1.0 else ""),
            "matched": ("measured in Cycles: the plane matched an area light of the same power and size on a white card "
-                       "(2.34 against 2.34), the sphere a point light to 2%")}
+                       "(2.34 against 2.34), the sphere a point light to 2%, a cone-masked sphere a spot to 2% across "
+                       "its beam (0.540 / 0.503 / 0.424 / 0.059 against 0.551 / 0.507 / 0.428 / 0.059 in 0.5 m rings, "
+                       "3.6.23 to 5.3.0)")}
+    if cone is not None:
+        out["cone"] = {"spotSizeDeg": round(math.degrees(ld.spot_size), 4), "blend": round(float(ld.spot_blend), 4),
+                       "cosHalf": round(cone[0], 6), "cosBlendEnd": round(cone[1], 6), "axisWorld": [round(c, 6) for c in cone[2]],
+                       "rule": "strength x smoothstep(cosHalf, cosBlendEnd, the leaving direction . axisWorld)",
+                       "axisNote": "the spot's world -Z when this ran - turning the mesh does not turn the beam; "
+                                   "run it again on the turned light"}
     if linked_tree:
         out["treeNote"] = "the light's node tree (an IES profile or gobo) shapes its light and is not carried over"
     if "CYCLES" not in bpy.context.scene.render.engine:

@@ -643,12 +643,18 @@ SELECT_SHORTEST_PATH_PARAMS = ("object", "name", "domain", "start", "end", "metr
 
 
 def op_select_shortest_path(params):
-    """The shortest path between two vertices along edges, or between two faces across shared edges, by world length
-    or by steps.
+    """The shortest path between two vertices along edges, between two edges through their shared vertices, or
+    between two faces across shared edges, by world length or by steps.
+
+    EDGE TO EDGE (2026-12-02): Blender's Shortest Path picks edges too, and an edge path was asked for through its
+    vertices, which answers the edges walked but not a path that starts and ends on the two given edges. domain EDGE
+    walks from edge to edge through a shared vertex - Blender's edge-mode cost, the distance between the two edges'
+    midpoints (LENGTH) or 1 a step (STEPS) - and replies the edges in order with both ends in it, the vertices passed
+    through (vertices), and edgeLengthWorld, the summed world length of the edges on the path.
 
     params:
       object (str)    required, a mesh
-      domain (str)    VERT (default) or FACE
+      domain (str)    VERT (default), EDGE or FACE
       start, end (int)  the two indices, required
       metric (str)    LENGTH (default: world edge lengths, or the distance between face centres) or STEPS (each edge
                       or face crossed counts 1)
@@ -660,7 +666,7 @@ def op_select_shortest_path(params):
     reject_unknown(params, SELECT_SHORTEST_PATH_PARAMS, "select_shortest_path")
     tail = _READ_TAIL
     obj = _read_object(params, "select_shortest_path")
-    domain = _domain(params, tail, allowed=("VERT", "FACE"))
+    domain = _domain(params, tail, allowed=("VERT", "EDGE", "FACE"))
     metric = take(params, "metric", default="LENGTH", kind=str).strip().upper()
     if metric not in ("LENGTH", "STEPS"):
         raise MifOpError("metric is LENGTH or STEPS, not %r. %s" % (metric, tail))
@@ -679,6 +685,15 @@ def op_select_shortest_path(params):
                 for e in v.link_edges:
                     o = e.other_vert(v).index
                     yield o, e.index, (pos[o] - pos[i]).length
+        elif domain == "EDGE":
+            pos = [(mw @ e.verts[0].co + mw @ e.verts[1].co) * 0.5 for e in bm.edges]
+
+            def links(i):
+                e = bm.edges[i]
+                for v in e.verts:
+                    for g in v.link_edges:
+                        if g is not e:
+                            yield g.index, v.index, (pos[g.index] - pos[i]).length
         else:
             pos = [mw @ f.calc_center_median() for f in bm.faces]
 
@@ -717,15 +732,26 @@ def op_select_shortest_path(params):
             path.append(a)
             path.reverse()
             edges.reverse()
+        edge_len = None
+        if domain == "EDGE" and found:
+            edge_len = sum((mw @ bm.edges[i].verts[0].co - mw @ bm.edges[i].verts[1].co).length for i in path)
     finally:
         bm.free()
-    out = _answer(obj, domain, path, limit, start=a, end=b, metric=metric, found=found,
-                  steps=len(edges) if found else None, lengthWorld=round(length, 6) if found else None,
-                  edges=(edges[:limit] if limit else edges) if found else [], ordered=True)
+    if domain == "EDGE":
+        # on an edge path the links are the vertices passed through; the path itself is the edges
+        out = _answer(obj, domain, path, limit, start=a, end=b, metric=metric, found=found,
+                      steps=len(edges) if found else None, lengthWorld=round(length, 6) if found else None,
+                      edgeLengthWorld=round(edge_len, 6) if found else None,
+                      vertices=(edges[:limit] if limit else edges) if found else [], ordered=True,
+                      lengthIs="the distance between consecutive edges' midpoints, summed - Blender's edge-mode cost")
+    else:
+        out = _answer(obj, domain, path, limit, start=a, end=b, metric=metric, found=found,
+                      steps=len(edges) if found else None, lengthWorld=round(length, 6) if found else None,
+                      edges=(edges[:limit] if limit else edges) if found else [], ordered=True)
     if not found:
         out["note"] = ("%s %d and %d are on separate islands - no %s joins them" %
-                       ("vertices" if domain == "VERT" else "faces", a, b,
-                        "edge path" if domain == "VERT" else "run of faces sharing edges"))
+                       ({"VERT": "vertices", "EDGE": "edges", "FACE": "faces"}[domain], a, b,
+                        "run of faces sharing edges" if domain == "FACE" else "edge path"))
     return out
 
 

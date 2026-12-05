@@ -1,6 +1,6 @@
 <!-- mcp-name: io.github.mifsopo1/mifblender -->
 <p align="center">
-  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/main/assets/readme/banner.jpg" alt="MifBlender: your AI assistant, working inside a running Blender. Every call checked and read back; every change one undo step. Beside it, a floating island rendered in Blender." width="100%">
+  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.2/assets/readme/banner.jpg" alt="MifBlender: your AI assistant, working inside a running Blender. Every call checked and read back; every change one undo step. Beside it, a floating island rendered in Blender." width="100%">
 </p>
 
 <p align="center">
@@ -8,7 +8,7 @@
   <img alt="Blender 3.6 to 5.3" src="https://img.shields.io/badge/Blender-3.6%20to%205.3-7C4DEB?style=flat-square&labelColor=1a1038">
   <a href="https://registry.modelcontextprotocol.io/v0/servers?search=io.github.mifsopo1/mifblender"><img alt="Listed on the MCP Registry" src="https://img.shields.io/badge/MCP%20Registry-listed-7C4DEB?style=flat-square&labelColor=1a1038"></a>
   <img alt="Free" src="https://img.shields.io/badge/price-free-7C4DEB?style=flat-square&labelColor=1a1038">
-  <img alt="724 tools" src="https://img.shields.io/badge/tools-724-7C4DEB?style=flat-square&labelColor=1a1038">
+  <img alt="735 tools" src="https://img.shields.io/badge/tools-735-7C4DEB?style=flat-square&labelColor=1a1038">
   <img alt="Tested on Windows" src="https://img.shields.io/badge/tested%20on-Windows-7C4DEB?style=flat-square&labelColor=1a1038">
   <img alt="macOS: contributor-tested" src="https://img.shields.io/badge/macOS-contributor%20tested-7C4DEB?style=flat-square&labelColor=1a1038">
   <a href="https://ccgather.com/leaderboard?u=mifsopo1"><img alt="CCgather: #9 worldwide, December 2026" src="https://img.shields.io/badge/CCgather-%239%20worldwide%20%C2%B7%20Dec%202026-7C4DEB?style=flat-square&labelColor=1a1038"></a>
@@ -33,10 +33,10 @@
 </p>
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/main/assets/kyouki_vs_ai3d.gif" alt="Kyouki built with MifBlender on the left, an AI image-to-3D model from the same reference on the right, both turning" width="100%">
+  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.2/assets/kyouki_vs_ai3d.gif" alt="Kyouki built with MifBlender on the left, an AI image-to-3D model from the same reference on the right, both turning" width="100%">
 </p>
 <p align="center">
-  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/main/assets/kyouki_vs_ai3d_wire.gif" alt="The same comparison with each model's wireframe drawn over it" width="100%">
+  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.2/assets/kyouki_vs_ai3d_wire.gif" alt="The same comparison with each model's wireframe drawn over it" width="100%">
 </p>
 <p align="center"><sub>Left: built in Blender by an AI driving MifBlender, in staged passes from a turnaround sheet, with every garment its
 own piece and real strand hair (the head and hands start from a licensed base mesh). Right: a one-shot AI image-to-3D model
@@ -44,7 +44,7 @@ from the same views. <a href="#an-anime-character-from-a-turnaround-sheet">How i
 
 Free for any use, including commercial work. No account. Everything runs on your computer.
 
-<p align="center"><img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/main/assets/readme/divider_install.png" alt="01 Install" width="100%"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.2/assets/readme/divider_install.png" alt="01 Install" width="100%"></p>
 
 ## Install
 
@@ -61,7 +61,7 @@ Or with pip: `pip install mifblender-mcp`, then `mifblender-mcp setup`.
 It finds your Blender installs and AI apps, shows what it will do and asks first. Then it installs and enables the add-on,
 and adds MifBlender to the apps you pick:
 
-<p align="center"><img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/main/assets/readme/step_setup.png" alt="A Windows command prompt running uvx mifblender-mcp setup: it lists the Blender install it found, asks which to use, shows the plan (four AI apps and Blender 5.2), asks to continue, then reports the add-on 1.5.0 enabled and verified and each app connected" width="100%"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.2/assets/readme/step_setup.png" alt="A Windows command prompt running uvx mifblender-mcp setup: it lists the Blender install it found, asks which to use, shows the plan (four AI apps and Blender 5.2), asks to continue, then reports the add-on 1.5.0 enabled and verified and each app connected" width="100%"></p>
 
 Restart your AI app, open Blender, and ask:
 
@@ -113,20 +113,20 @@ add-on and the apps to this version together, and `--uninstall` removes them. `-
 
 ### Or: add the add-on by hand
 
-1. Download `MifBlender-1.5.1.zip` from the [latest release](https://github.com/mifsopo1/MifBlender/releases/latest).
+1. Download `MifBlender-1.5.2.zip` from the [latest release](https://github.com/mifsopo1/MifBlender/releases/latest).
    Leave it zipped.
 2. In Blender: **Edit > Preferences > Add-ons**, open the **⌄** menu at the top right, and pick **Install from Disk...**.
    Choose the zip.
 
-   <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/main/assets/readme/step_install_from_disk.png" alt="Blender 5.2 Preferences on the Add-ons page, with the Add-ons Settings menu open and its Install from Disk item" width="640">
+   <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.2/assets/readme/step_install_from_disk.png" alt="Blender 5.2 Preferences on the Add-ons page, with the Add-ons Settings menu open and its Install from Disk item" width="640">
 
 3. Tick **MifBlender** if it is not ticked already. Its preferences show the version and the port it listens on.
 
-   <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/main/assets/readme/step_addon_enabled.png" alt="The MifBlender add-on ticked in Blender's add-on list, version 1.5.0" width="640">
+   <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.2/assets/readme/step_addon_enabled.png" alt="The MifBlender add-on ticked in Blender's add-on list, version 1.5.0" width="640">
 
 4. In the 3D viewport, press **N** and open the **MifBridge** tab. It says **Listening** with the port.
 
-   <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/main/assets/readme/step_panel_listening.png" alt="The MifBlender panel in the 3D viewport's sidebar, saying Listening on :8792, with zero calls so far and its health checks all clear" width="480">
+   <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.2/assets/readme/step_panel_listening.png" alt="The MifBlender panel in the 3D viewport's sidebar, saying Listening on :8792, with zero calls so far and its health checks all clear" width="480">
 
 5. Connect your AI app: `uvx mifblender-mcp setup --no-addon`, or by hand as below.
 
@@ -139,8 +139,8 @@ so both can be enabled in the same Blender.
 agents, and it covers MifBlender. It is free under CC BY-NC-ND 4.0: free to read and to share unchanged with credit, not
 for sale, and no edited versions. It comes as a screen PDF, a print PDF, an EPUB and an AI edition (Markdown with
 llms.txt). Get it from [its releases](https://github.com/mifsopo1/MifBridge-Field-Manual/releases/latest), or from
-[mifshowcase.store/docs](https://mifshowcase.store/docs#books). The Field Manual's update 2, for MifBlender 1.5.1, lands
-with this release.
+[mifshowcase.store/docs](https://mifshowcase.store/docs#books). The Field Manual's update 2 covers
+MifBlender 1.5.1.
 
 ## Install as a Claude Code plugin
 
@@ -162,7 +162,7 @@ it (or add it by hand, as above), then quit Claude Code fully and start it again
 If you already connected Claude Code with `setup` or `claude mcp add`, remove that entry so the tools are not listed twice:
 `claude mcp remove --scope user mifblender`.
 
-<p align="center"><img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/main/assets/readme/divider_connect.png" alt="02 Connect your AI app" width="100%"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.2/assets/readme/divider_connect.png" alt="02 Connect your AI app" width="100%"></p>
 
 ## Connect your AI app
 
@@ -178,7 +178,7 @@ claude mcp add --scope user mifblender -- uvx mifblender-mcp
 The entry holds no token: the server reads it from `~/.mifbridge/blender_token`, which the add-on writes. Check it with
 `claude mcp list`, or `/mcp` inside Claude Code:
 
-<p align="center"><img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/main/assets/readme/step_claude_code.png" alt="A command prompt running claude mcp list, which shows mifblender as Connected" width="100%"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.2/assets/readme/step_claude_code.png" alt="A command prompt running claude mcp list, which shows mifblender as Connected" width="100%"></p>
 
 ### Claude Desktop
 
@@ -213,13 +213,13 @@ Add the same `mifblender` entry to `~/.cursor/mcp.json`. Cursor lists its MCP se
 uvx mifblender-mcp
 ```
 
-<p align="center"><img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/main/assets/readme/divider_what.png" alt="03 What it does" width="100%"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.2/assets/readme/divider_what.png" alt="03 What it does" width="100%"></p>
 
 ## What it does
 
-<p align="center"><img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/main/assets/readme/cards_stats.png" alt="724 tools, counted from the 1.5.1 package. 6 Blender versions tested, 3.6 to 5.3. 1 undo step for each call that changes the scene. 127.0.0.1, the only address the add-on listens on." width="100%"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.2/assets/readme/cards_stats.png" alt="735 tools, counted from the 1.5.2 package. 6 Blender versions tested, 3.6 to 5.3. 1 undo step for each call that changes the scene. 127.0.0.1, the only address the add-on listens on." width="100%"></p>
 
-<p align="center"><img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/main/assets/readme/cards_checks.png" alt="How it checks its work: 1, checked before it runs. 2, read back after it runs. 3, one call, one undo step. 4, looks at the result." width="100%"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.2/assets/readme/cards_checks.png" alt="How it checks its work: 1, checked before it runs. 2, read back after it runs. 3, one call, one undo step. 4, looks at the result." width="100%"></p>
 
 - **Checked before it runs.** Every typed tool checks its parameters first, and an unknown key or a bad value is refused
   with the reason.
@@ -242,9 +242,9 @@ uvx mifblender-mcp
 | **Checking** | mesh quality reports, comparing a render to a reference image, reading results back |
 
 A lean default sends only `find_tools`, `mif_call` and `run_python` up front and finds the rest on demand, so a long session
-stays small. Set `MIF_TOOL_PACKS=blender` to load all 724 tools, or name the packs you want; there are 33.
+stays small. Set `MIF_TOOL_PACKS=blender` to load all 735 tools, or name the packs you want; there are 33.
 
-<p align="center"><img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/main/assets/readme/divider_gallery.png" alt="04 Gallery" width="100%"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.2/assets/readme/divider_gallery.png" alt="04 Gallery" width="100%"></p>
 
 ## Gallery
 
@@ -261,13 +261,13 @@ Each strip below shows the final render, the wireframe and the clay view.
 
 | Pangoliath | Rust Bucket | Frost Titan |
 |:---:|:---:|:---:|
-| <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.1/assets/jam/jam_pangoliath_roar.gif" alt="Pangoliath going from idle to a roar, rendered in Cycles"> | <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.1/assets/jam/jam_rustbucket_roar.gif" alt="The Rust Bucket mech going from idle to a roar, rendered in Cycles"> | <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.1/assets/jam/jam_frosttitan_roar.gif" alt="The Frost Titan going from idle to a roar, rendered in Cycles"> |
+| <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.2/assets/jam/jam_pangoliath_roar.gif" alt="Pangoliath going from idle to a roar, rendered in Cycles"> | <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.2/assets/jam/jam_rustbucket_roar.gif" alt="The Rust Bucket mech going from idle to a roar, rendered in Cycles"> | <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.2/assets/jam/jam_frosttitan_roar.gif" alt="The Frost Titan going from idle to a roar, rendered in Cycles"> |
 
 The roars are one shared clip on one shared 35-bone skeleton, keyed pose by pose with `set_bone_pose` and `key_pose`,
 blended in from the idle on the NLA and rendered in Cycles with `render_animation`.
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.1/assets/jam/jam_pangoliath_strip.jpg" alt="Pangoliath in final, wireframe and clay views" width="100%">
+  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.2/assets/jam/jam_pangoliath_strip.jpg" alt="Pangoliath in final, wireframe and clay views" width="100%">
 </p>
 
 **Pangoliath:** 248,728 triangles, 35 bones, 7 materials on one 4K baked texture set. The body is a distance-field shape,
@@ -275,14 +275,14 @@ remeshed to quads with `remesh_mesh`. The plates, claws and their skin weights w
 `create_mesh`. The surfaces are node graphs baked to albedo, normal, ORM and emissive maps with `bake_texture_set`.
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.1/assets/jam/jam_rustbucket_strip.jpg" alt="The Rust Bucket mech in final, wireframe and clay views" width="100%">
+  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.2/assets/jam/jam_rustbucket_strip.jpg" alt="The Rust Bucket mech in final, wireframe and clay views" width="100%">
 </p>
 
 **Rust Bucket:** 268,356 triangles, 35 bones, 13 materials on one 4K baked texture set. A scrap mech of rigid plates,
 drums and rams, each part skinned whole to its bone. The chipped paint, rust and grime are node graphs baked to texture.
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.1/assets/jam/jam_frosttitan_strip.jpg" alt="The Frost Titan in final, wireframe and clay views" width="100%">
+  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.2/assets/jam/jam_frosttitan_strip.jpg" alt="The Frost Titan in final, wireframe and clay views" width="100%">
 </p>
 
 **Frost Titan:** 244,497 triangles, 35 bones, 7 materials on one 4K baked texture set. Built the same way as Pangoliath:
@@ -291,34 +291,34 @@ frozen fur clumps, icicles, ice armour and crystal horns placed on the body surf
 #### Vehicles, buildings and a tree
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.1/assets/jam/jam_tank_strip.jpg" alt="A fictional battle tank in final, wireframe and clay views" width="100%">
+  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.2/assets/jam/jam_tank_strip.jpg" alt="A fictional battle tank in final, wireframe and clay views" width="100%">
 </p>
 
 **A fictional tank:** 10,500 triangles, 4 materials, a turret and barrel on named sockets, a breakable version and a
 wreck. The camouflage, chipped edges, rain runs and mud are one 4K bake.
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.1/assets/jam/jam_taxi_strip.jpg" alt="A brand-free taxi in final, wireframe and clay views" width="100%">
+  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.2/assets/jam/jam_taxi_strip.jpg" alt="A brand-free taxi in final, wireframe and clay views" width="100%">
 </p>
 
 **A brand-free taxi:** 13,900 triangles, 6 materials. A body lofted through smooth profile curves with real wheel arches,
 three baked paint variants and a burnt-out wreck.
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.1/assets/jam/jam_donutshop_strip.jpg" alt="A donut shop with a giant donut on the roof, in final, wireframe and clay views" width="100%">
+  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.2/assets/jam/jam_donutshop_strip.jpg" alt="A donut shop with a giant donut on the roof, in final, wireframe and clay views" width="100%">
 </p>
 
 **A donut shop:** 18,024 triangles in 86 breakable pieces. The 8 m sprinkled donut on the roof is its own rolling prop.
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.1/assets/jam/jam_banktower_strip.jpg" alt="A 160 m art deco bank tower in final, wireframe and clay views" width="100%">
+  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.2/assets/jam/jam_banktower_strip.jpg" alt="A 160 m art deco bank tower in final, wireframe and clay views" width="100%">
 </p>
 
 **A bank tower:** 160 m tall, 119,044 triangles in 1,863 separate pieces so it can come down piece by piece: a stone
 podium with a colonnade, stone piers between glass bays, two setbacks and a stepped crown.
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.1/assets/jam/jam_streettree_strip.jpg" alt="A London plane street tree in final, wireframe and clay views" width="100%">
+  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.2/assets/jam/jam_streettree_strip.jpg" alt="A London plane street tree in final, wireframe and clay views" width="100%">
 </p>
 
 **A street tree:** a London plane grown with MifBlender's own `build_tree`, 30,199 triangles with three lower LODs down to
@@ -328,21 +328,21 @@ cards are drawn from each species' leaf outline.
 ### The crab walker
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.1/assets/crab_walk.gif" alt="The crab walker's walk cycle" width="100%">
+  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.2/assets/crab_walk.gif" alt="The crab walker's walk cycle" width="100%">
 </p>
 
 The crab walker: 515 pieces, an interior, a rig and a walk cycle, built with these tools in a long, guided session.
 
 | The form, in clay | The topology |
 |:---:|:---:|
-| <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.1/assets/crab_clay.jpg" alt="Clay render of the crab walker"> | <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.1/assets/crab_wire.jpg" alt="Wireframe close-up of a crab walker leg"> |
+| <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.2/assets/crab_clay.jpg" alt="Clay render of the crab walker"> | <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.2/assets/crab_wire.jpg" alt="Wireframe close-up of a crab walker leg"> |
 
 | The cabin | Every angle |
 |:---:|:---:|
-| <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.1/assets/crab_interior.jpg" alt="The crab walker's lit wooden cabin"> | <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.1/assets/crab_turntable.jpg" alt="Eight views around the crab walker"> |
+| <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.2/assets/crab_interior.jpg" alt="The crab walker's lit wooden cabin"> | <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.2/assets/crab_turntable.jpg" alt="Eight views around the crab walker"> |
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.1/assets/crab_rig.jpg" alt="The crab walker's game rig in wireframe through one walk cycle" width="100%">
+  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.2/assets/crab_rig.jpg" alt="The crab walker's game rig in wireframe through one walk cycle" width="100%">
 </p>
 
 **What it cost: $58.35** for one long session that built the model, rig, walk, bakes, video and packaging, run by Claude Opus
@@ -361,7 +361,7 @@ session started fresh, with only the saved file and a running journal to go on, 
 with `bl_compare_to_reference`.
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.1/assets/creature_walk.gif" alt="The creature's walk cycle from a three-quarter camera and from the side" width="100%">
+  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.2/assets/creature_walk.gif" alt="The creature's walk cycle from a three-quarter camera and from the side" width="100%">
 </p>
 
 The finished model: 910,104 vertices with a painted tone on each vertex, and a 77-bone rig with IK on the arms and legs. In the
@@ -370,10 +370,10 @@ claws stay within 0.008 mm of the fingers.
 
 | Reference and model | The face |
 |:---:|:---:|
-| <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.1/assets/creature_pair.jpg" alt="The creature from the front, beside its reference sheet"> | <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.1/assets/creature_head.jpg" alt="Close-up of the creature's head beside its reference"> |
+| <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.2/assets/creature_pair.jpg" alt="The creature from the front, beside its reference sheet"> | <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.2/assets/creature_head.jpg" alt="Close-up of the creature's head beside its reference"> |
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.1/assets/creature_views.jpg" alt="The finished creature from eight angles" width="100%">
+  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.2/assets/creature_views.jpg" alt="The finished creature from eight angles" width="100%">
 </p>
 
 **What it cost: $91.72** for eight staged sessions that built the model, paint, 77-bone rig and walk, run by Claude Opus 5.5
@@ -410,12 +410,12 @@ refitted to it (the eye sockets reshaped and filled), an outfit measured from th
 own piece, 78,460 hair strands, and a simple rig for a looping wave with the coat and hair swaying.
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/main/assets/kyouki_wave.gif" alt="Kyouki waving as she turns, over a landscape" width="60%">
+  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.2/assets/kyouki_wave.gif" alt="Kyouki waving as she turns, over a landscape" width="60%">
 </p>
 
 | Reference and model | The face |
 |:---:|:---:|
-| <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/main/assets/kyouki_pair.jpg" alt="Kyouki from four sides, under the reference sheet's four views"> | <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/main/assets/kyouki_face.jpg" alt="Kyouki's face beside the reference portrait"> |
+| <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.2/assets/kyouki_pair.jpg" alt="Kyouki from four sides, under the reference sheet's four views"> | <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.2/assets/kyouki_face.jpg" alt="Kyouki's face beside the reference portrait"> |
 
 **Beside an AI image-to-3D service.** The same four reference views went to an image-to-3D service, and both models were
 turned in the same studio, with the same camera and light. From a distance the service reads the outfit well. Up close its
@@ -438,7 +438,7 @@ shaded and wireframe, are at the top of this page.
 ### One prompt, one model
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.1/assets/robot_one_prompt.gif" alt="A boxy robot on tank treads, shown as wireframe, then clay, then the final Cycles render" width="75%">
+  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.2/assets/robot_one_prompt.gif" alt="A boxy robot on tank treads, shown as wireframe, then clay, then the final Cycles render" width="75%">
 </p>
 <p align="center"><sub>One prompt, "Model a cute boxy robot with antenna, round eyes and tank treads, lit for a nice render.":
 39 tool calls in under five minutes, ending in a Cycles render. Shown here as wireframe, clay and final.</sub></p>
@@ -447,9 +447,9 @@ Each of these was built from the one prompt under it:
 
 | | |
 |:---:|:---:|
-| <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.1/assets/prompt_robot.jpg" alt="A boxy robot on tank treads"><br><sub>"Model a cute boxy robot with antenna, round eyes and tank treads, lit for a nice render."</sub> | <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.1/assets/prompt_bonsai.jpg" alt="A bonsai tree in a shallow pot"><br><sub>"Model a bonsai tree in a shallow ceramic pot with a few small rocks, lit for a nice render."</sub> |
-| <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.1/assets/prompt_lowpoly_car.jpg" alt="A low-poly cartoon car"><br><sub>"Model a low-poly cartoon car with round wheels, headlights and a little spoiler, lit for a nice render."</sub> | <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.1/assets/prompt_teapot.jpg" alt="A teapot and cup on a wooden tray"><br><sub>"Model a cute ceramic teapot with a cup and saucer on a small wooden tray, lit for a nice render."</sub> |
-| <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.1/assets/prompt_castle_tower.jpg" alt="A stone castle tower with a flag"><br><sub>"Model a stone castle tower with battlements, arrow slits and a flag on top, lit for a nice render."</sub> | <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.1/assets/prompt_chest.jpg" alt="An open treasure chest spilling gold coins"><br><sub>"Model a wooden treasure chest with iron bands, its lid open, and gold coins spilling out, lit for a nice render."</sub> |
+| <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.2/assets/prompt_robot.jpg" alt="A boxy robot on tank treads"><br><sub>"Model a cute boxy robot with antenna, round eyes and tank treads, lit for a nice render."</sub> | <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.2/assets/prompt_bonsai.jpg" alt="A bonsai tree in a shallow pot"><br><sub>"Model a bonsai tree in a shallow ceramic pot with a few small rocks, lit for a nice render."</sub> |
+| <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.2/assets/prompt_lowpoly_car.jpg" alt="A low-poly cartoon car"><br><sub>"Model a low-poly cartoon car with round wheels, headlights and a little spoiler, lit for a nice render."</sub> | <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.2/assets/prompt_teapot.jpg" alt="A teapot and cup on a wooden tray"><br><sub>"Model a cute ceramic teapot with a cup and saucer on a small wooden tray, lit for a nice render."</sub> |
+| <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.2/assets/prompt_castle_tower.jpg" alt="A stone castle tower with a flag"><br><sub>"Model a stone castle tower with battlements, arrow slits and a flag on top, lit for a nice render."</sub> | <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.2/assets/prompt_chest.jpg" alt="An open treasure chest spilling gold coins"><br><sub>"Model a wooden treasure chest with iron bands, its lid open, and gold coins spilling out, lit for a nice render."</sub> |
 
 ### Simulation, shading and scale
 
@@ -457,18 +457,18 @@ Scripted scenes, each built entirely from typed calls:
 
 | | | |
 |:---:|:---:|:---:|
-| <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.1/assets/scene_newyork.jpg" alt="Manhattan as a scale model"><br><sub>Manhattan as a scale model</sub> | <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.1/assets/scene_liquid.jpg" alt="Liquid poured over a head"><br><sub>A baked liquid sim</sub> | <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.1/assets/scene_pile.jpg" alt="125 toys poured into a crate"><br><sub>125 rigid bodies</sub> |
-| <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.1/assets/scene_robotarm.jpg" alt="A robot arm carrying a block"><br><sub>IK with a baked carry</sub> | <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.1/assets/scene_facepaint.jpg" alt="27 cubies painted face by face"><br><sub>27 cubies, painted face by face</sub> | <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.1/assets/scene_staircase.jpg" alt="A spiral stair"><br><sub>A spiral stair from one tread</sub> |
-| <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.1/assets/scene_geodesic.jpg" alt="A geodesic lit from inside"><br><sub>A geodesic lit from inside</sub> | <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.1/assets/scene_fur.jpg" alt="A furred sphere"><br><sub>30,000 hairs from one call</sub> | <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.1/assets/scene_passes.jpg" alt="One render shown as beauty, normals and mist"><br><sub>Render passes</sub> |
+| <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.2/assets/scene_newyork.jpg" alt="Manhattan as a scale model"><br><sub>Manhattan as a scale model</sub> | <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.2/assets/scene_liquid.jpg" alt="Liquid poured over a head"><br><sub>A baked liquid sim</sub> | <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.2/assets/scene_pile.jpg" alt="125 toys poured into a crate"><br><sub>125 rigid bodies</sub> |
+| <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.2/assets/scene_robotarm.jpg" alt="A robot arm carrying a block"><br><sub>IK with a baked carry</sub> | <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.2/assets/scene_facepaint.jpg" alt="27 cubies painted face by face"><br><sub>27 cubies, painted face by face</sub> | <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.2/assets/scene_staircase.jpg" alt="A spiral stair"><br><sub>A spiral stair from one tread</sub> |
+| <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.2/assets/scene_geodesic.jpg" alt="A geodesic lit from inside"><br><sub>A geodesic lit from inside</sub> | <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.2/assets/scene_fur.jpg" alt="A furred sphere"><br><sub>30,000 hairs from one call</sub> | <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.2/assets/scene_passes.jpg" alt="One render shown as beauty, normals and mist"><br><sub>Render passes</sub> |
 
 ### Game props
 
 | Clean to worn, from one setting | Topology you can check |
 |:---:|:---:|
-| <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.1/assets/props_wear.jpg" alt="A table, crate, chair and barrel, clean and worn"> | <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.1/assets/props_wire.jpg" alt="Five game props in clay and wireframe"> |
+| <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.2/assets/props_wear.jpg" alt="A table, crate, chair and barrel, clean and worn"> | <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.2/assets/props_wire.jpg" alt="Five game props in clay and wireframe"> |
 
 
-<p align="center"><img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/main/assets/readme/divider_settings.png" alt="05 Settings and safety" width="100%"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.2/assets/readme/divider_settings.png" alt="05 Settings and safety" width="100%"></p>
 
 ## Settings and safety
 
@@ -480,6 +480,7 @@ Set these in the client's `env` block when you need them:
 | `MIF_BLENDER_TOKEN` | set by `setup` | must match the add-on's **Token** preference. Claude Code's entry has none: `claude mcp add` would put it on a command line, so the server reads it from `~/.mifbridge/blender_token` (`MIF_BLENDER_TOKEN_FILE` moves it), where `setup` keeps it too |
 | `MIF_TOOL_PACKS` | `lean` | `lean`, `blender`, or a list of packs |
 | `MIF_BLENDER_TIMEOUT` | `180` | seconds one call may take |
+| `MIF_HINTS` | on | `off` stops the one-line pointers to MifBridge described below |
 
 - Everything stays on your computer. The add-on listens on `127.0.0.1` only, and `setup` generates a private token that links
   it to your AI apps. Neither makes any network call of its own.
@@ -487,6 +488,25 @@ Set these in the client's `env` block when you need them:
   to limit the assistant to the typed tools.
 - The `bl_gen_*` tools are generative: they send a prompt to a ComfyUI you run yourself, and do nothing without one. Every other
   tool builds from explicit parameters. Set `MIF_GENERATIVE=off`, or untick **Allow generative tools**, to switch them off.
+- **Pointers to MifBridge.** When an export or check for Unreal, Unity or Roblox succeeds, the reply can carry one extra field,
+  `alsoInMifBridge`: a sentence on what MifBridge can do next, with its link. The link carries a fixed label such as
+  `?ref=mifblender-unreal-export`, so the store can count visits from these pointers; nothing about you or your
+  computer is in it. It appears at most once per kind in a session,
+  never beside an error, and nothing waits on it. Set `MIF_HINTS=off`, or untick **Mention MifBridge where it does the next
+  step** in the add-on's preferences, to switch it off.
+
+### Reporting a problem
+
+Ask your assistant to run `bl_error_report`. It writes one JSON file on your computer, beside the call journal (on Windows
+`%LOCALAPPDATA%\MifBridge\Blender\`), and names the file in its reply. **Nothing is sent anywhere.** The report holds:
+
+- your failed calls from the last 30 days, grouped by operation and by the shape of the error, with how often each happened;
+- how often each operation ran, the calls Blender was inside when it closed or crashed, and the Blender and add-on versions.
+
+Folder paths, your user and computer names, email addresses and anything that looks like a token or key are replaced before
+the file is written. Argument values, including object and material names, are left out unless you ask for them with
+`include_args=True`. It reads the journal file rather than Blender, so it works after a crash too. Read the file, then
+attach it to [an issue](https://github.com/mifsopo1/MifBlender/issues) if you want to share it.
 
 **Platforms:** Windows (tested here). macOS from 1.5.1: tested by a contributor on Apple Silicon with Blender 5.3; not
 tested by us.
@@ -500,7 +520,7 @@ tested yet; reports are welcome.
 crashed Blender inside its own rigid-body code when the frame changed. Each operation passed on its own, MifBlender's
 suites pass on 5.3.0, and 1.5.0 does the same. It is being looked into.
 
-<p align="center"><img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/main/assets/readme/divider_license.png" alt="06 License" width="100%"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.2/assets/readme/divider_license.png" alt="06 License" width="100%"></p>
 
 ## License
 

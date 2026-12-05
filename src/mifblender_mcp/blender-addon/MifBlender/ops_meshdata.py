@@ -16,7 +16,8 @@ import math
 import bpy
 
 from .ops_common import (MifOpError, file_before, finite_floats, finite_int, get_object, reject_unknown,
-                         replaced_fields, require_editable, shared_data_note, take, take_bool, take_float, take_int)
+                         remove_objects, replaced_fields, require_editable, shared_data_note, take, take_bool,
+                         take_float, take_int)
 
 
 def _vec3(params, key, tail, required=False, default=None):
@@ -65,7 +66,99 @@ def _vgroup_weights(obj, name, tail):
 
 # --------------------------------------------------------------------------------------------- set_custom_normals
 
-_CN_KEYS = ("object", "source", "proxy", "center", "direction", "vertexGroup", "mix")
+_CN_KEYS = ("object", "source", "proxy", "center", "direction", "vertexGroup", "mix", "live", "keepProxy")
+_CN_BUILD_KEYS = {"smoothIterations", "smoothFactor", "weightGroup", "flattenToward", "name"}
+
+
+def _cn_build_proxy(obj, spec, tail):
+    """A hidden smoothed copy of obj to read normals from: the weightGroup's well (vertices with weight above a quarter)
+    pulled up to the plane fitted to its fading ring (weight above 0 up to a quarter), then smoothIterations weighted
+    Laplacian passes. Returns (proxy object, reply)."""
+    from mathutils import Vector   # noqa: PLC0415
+    if not isinstance(spec, dict) or set(spec) - _CN_BUILD_KEYS:
+        raise MifOpError("proxy.build is {smoothIterations, smoothFactor, weightGroup, flattenToward, name}, got %r. %s"
+                         % (spec, tail))
+    iters = spec.get("smoothIterations", 30)
+    fac = spec.get("smoothFactor", 0.5)
+    flat = str(spec.get("flattenToward") or "NONE").upper()
+    if isinstance(iters, bool) or not isinstance(iters, int) or not 0 <= iters <= 500:
+        raise MifOpError("proxy.build.smoothIterations is 0-500. %s" % tail)
+    if isinstance(fac, bool) or not isinstance(fac, (int, float)) or not 0.0 < fac <= 1.0:
+        raise MifOpError("proxy.build.smoothFactor is above 0 up to 1. %s" % tail)
+    if flat not in ("NONE", "PLANE_FROM_RING"):
+        raise MifOpError("proxy.build.flattenToward is NONE or PLANE_FROM_RING. %s" % tail)
+    gname = spec.get("weightGroup")
+    w = _vgroup_weights(obj, gname, tail) if gname is not None else None
+    if flat != "NONE" and w is None:
+        raise MifOpError("flattenToward PLANE_FROM_RING needs weightGroup: its fading ring sets the plane. %s" % tail)
+    name = spec.get("name") or obj.name + "_normalsProxy"
+    if name in bpy.data.objects:
+        raise MifOpError("an object named '%s' exists - pass proxy.build.name. %s" % (name, tail))
+    me = obj.data
+    co = [v.co.copy() for v in me.vertices]
+    reply = {"name": name, "smoothIterations": iters, "smoothFactor": fac, "weightGroup": gname, "flattenToward": flat}
+    if flat == "PLANE_FROM_RING":
+        ring = [i for i, x in enumerate(w) if 0.0 < x <= 0.25]
+        well = [i for i, x in enumerate(w) if x > 0.25]
+        if len(ring) < 3 or not well:
+            raise MifOpError("weightGroup '%s' has %d vertices in its fading ring (weight above 0 up to 0.25) and %d "
+                             "above it - PLANE_FROM_RING needs both (a well weighted 1 fading out). %s"
+                             % (gname, len(ring), len(well), tail))
+        c = sum((co[i] for i in ring), Vector()) / len(ring)
+        nrm = sum((me.vertices[i].normal for i in ring), Vector())
+        # the plane's normal: the smallest-spread axis of the ring, turned to the ring's mean normal
+        xx = [[sum((co[i] - c)[a] * (co[i] - c)[b] for i in ring) for b in range(3)] for a in range(3)]
+        from mathutils import Matrix   # noqa: PLC0415
+        m3 = Matrix(xx)
+        n = Vector((0.0, 0.0, 1.0)) if nrm.length < 1e-12 else nrm.normalized()
+        try:
+            inv = m3.inverted()
+            v = n.copy()
+            for _k in range(30):
+                v = (inv @ v)
+                if v.length < 1e-15:
+                    break
+                v.normalize()
+            if v.length > 0.5:
+                n = v if v.dot(n) >= 0 else -v
+        except ValueError:
+            pass
+        moved = 0
+        for i in well:
+            d = (co[i] - c).dot(n)
+            if d < 0.0:
+                co[i] = co[i] - n * (d * w[i])
+                moved += 1
+        reply["plane"] = {"point": [round(x, 6) for x in c], "normal": [round(x, 6) for x in n]}
+        reply["flattenedVertices"] = moved
+    nbr = [[] for _ in co]
+    for e in me.edges:
+        a, b = e.vertices
+        nbr[a].append(b)
+        nbr[b].append(a)
+    for _it in range(iters):
+        new = list(co)
+        for i, ns in enumerate(nbr):
+            if not ns:
+                continue
+            f = fac * (w[i] if w is not None else 1.0)
+            if f <= 0.0:
+                continue
+            avg = sum((co[j] for j in ns), Vector()) / len(ns)
+            new[i] = co[i].lerp(avg, f)
+        co = new
+    pm = me.copy()
+    pm.name = name
+    for v, p in zip(pm.vertices, co):
+        v.co = p
+    pm.update()
+    prox = bpy.data.objects.new(name, pm)
+    for col in obj.users_collection:
+        col.objects.link(prox)
+    prox.matrix_world = obj.matrix_world.copy()
+    prox.hide_render = True
+    prox.hide_set(True)
+    return prox, reply
 _CN_SOURCES = ("PROXY", "SPHERE", "DIRECTION", "FROM_FACES", "SMOOTH", "CLEAR")
 
 
@@ -79,7 +172,15 @@ def op_set_custom_normals(params):
                             smooth proxy round a hard-surface part) | SPHERE (away from center) | DIRECTION (one vector)
                             | FROM_FACES (each corner its face's normal - flat) | SMOOTH (each corner its vertex's
                             normal, averaged across sharp edges) | CLEAR (remove custom normals)
-      proxy (str)           PROXY: the mesh read
+      proxy (str | dict)    PROXY: the mesh read, or {build: {smoothIterations (30), smoothFactor (0.5), weightGroup,
+                            flattenToward NONE | PLANE_FROM_RING, name}} to make one (2026-12-02): a hidden copy of
+                            the object, its weightGroup's well (weight above 0.25) pulled up to the plane fitted to the
+                            group's fading ring (weight above 0 up to 0.25), then weighted Laplacian passes - the recipe
+                            that softened an anime head's recessed eye wells; the group also masks the result. Removed
+                            after a bake unless keepProxy; kept with live
+      live (bool)           PROXY: add a Data Transfer modifier (custom normals, nearest face interpolated, masked by
+                            vertexGroup, mixed by mix) from the proxy instead of baking - it follows later edits
+      keepProxy (bool)      keep a built proxy after a bake
       center ([x,y,z])      SPHERE: world-space center (default the object's bounding-box center)
       direction ([x,y,z])   DIRECTION: world-space vector (e.g. [0, 0, 1])
       vertexGroup (str)     only these vertices, by weight (a weight of 0.5 moves half way)
@@ -87,7 +188,8 @@ def op_set_custom_normals(params):
     3.6 shows custom normals only with Auto Smooth on, so it is turned on there and the reply says so (4.1 and later
     have no such switch). FBX carries custom normals; Unreal's importer reads them with Normal Import Method Import
     Normals.
-    Reply: corners, corners changed, the angle moved (min / mean / max degrees).
+    Reply: corners, corners changed, the angle moved (min / mean / max degrees); proxyBuilt when one was made.
+    Normals change shading only: a dent seen at an angle or in silhouette needs geometry (bl_fill_eye_well).
     """
     reject_unknown(params, _CN_KEYS, "set_custom_normals")
     tail = "NOTHING was changed."
@@ -99,13 +201,42 @@ def op_set_custom_normals(params):
     src = str(take(params, "source", required=True, kind=str)).upper()
     if src not in _CN_SOURCES:
         raise MifOpError("source must be one of %s, got %r. %s" % (", ".join(_CN_SOURCES), params.get("source"), tail))
-    for key, owner in (("proxy", "PROXY"), ("center", "SPHERE"), ("direction", "DIRECTION")):
+    for key, owner in (("proxy", "PROXY"), ("center", "SPHERE"), ("direction", "DIRECTION"), ("live", "PROXY"),
+                       ("keepProxy", "PROXY")):
         if params.get(key) is not None and src != owner:
             raise MifOpError("%s is %s's; this is %s. %s" % (key, owner, src, tail))
+    built = None
+    raw_proxy = params.get("proxy")
+    live = take_bool(params, "live", default=False)
+    if isinstance(raw_proxy, dict):
+        if set(raw_proxy) != {"build"}:
+            raise MifOpError("proxy is a mesh name, or {build: {smoothIterations, smoothFactor, weightGroup, "
+                             "flattenToward, name}} to make one. %s" % tail)
+    elif live and src == "PROXY" and raw_proxy is None:
+        raise MifOpError("live reads normals from a proxy - pass proxy. %s" % tail)
     mix = take_float(params, "mix", default=1.0)
     if not 0.0 <= mix <= 1.0:
         raise MifOpError("mix is 0-1, got %g. %s" % (mix, tail))
     weights = _vgroup_weights(obj, take(params, "vertexGroup", default=None, kind=str), tail)
+    # every caller value is read and checked here, BEFORE a built proxy exists, so a refusal below cannot leave one
+    keep_proxy = take_bool(params, "keepProxy", default=False)
+    direction = center = prox = None
+    if src == "DIRECTION":
+        direction = _vec3(params, "direction", tail, required=True)
+    elif src == "SPHERE":
+        center = _vec3(params, "center", tail)
+    elif src == "PROXY" and not isinstance(raw_proxy, dict):
+        prox = get_object(take(params, "proxy", required=True, kind=str), want_mesh=True)
+        if prox is obj:
+            raise MifOpError("the proxy is the object itself - SMOOTH averages its own normals. %s" % tail)
+    if src == "PROXY" and isinstance(raw_proxy, dict):
+        prox, built = _cn_build_proxy(obj, raw_proxy["build"], tail)
+        params = dict(params, proxy=prox.name)
+        if weights is None and built.get("weightGroup"):
+            weights = _vgroup_weights(obj, built["weightGroup"], tail)
+            params["vertexGroup"] = built["weightGroup"]
+    if src == "PROXY" and live:
+        return _cn_live(obj, prox, params.get("vertexGroup"), built, mix)
     auto_smooth_set = False
     if "use_auto_smooth" in mesh.bl_rna.properties and src != "CLEAR" and not mesh.use_auto_smooth:
         mesh.use_auto_smooth = True
@@ -139,13 +270,13 @@ def op_set_custom_normals(params):
     elif src in ("SPHERE", "DIRECTION"):
         from mathutils import Vector                           # noqa: PLC0415
         if src == "DIRECTION":
-            d = _norm(_vec3(params, "direction", tail, required=True))
+            d = _norm(direction)
             if d is None:
                 raise MifOpError("direction has zero length. %s" % tail)
             dn = _norm(tuple(to_obj @ Vector(d)))
             target = [dn] * len(target)
         else:
-            c = _vec3(params, "center", tail)
+            c = center
             if c is None:
                 corners = [mw @ Vector(b) for b in obj.bound_box]
                 c = tuple(sum(p[i] for p in corners) / 8.0 for i in range(3))
@@ -158,9 +289,9 @@ def op_set_custom_normals(params):
     elif src == "PROXY":
         from mathutils import Vector                           # noqa: PLC0415
         from mathutils.bvhtree import BVHTree                  # noqa: PLC0415
-        prox = get_object(take(params, "proxy", required=True, kind=str), want_mesh=True)
-        if prox is obj:
-            raise MifOpError("the proxy is the object itself - SMOOTH averages its own normals. %s" % tail)
+        if built is not None and not keep_proxy:
+            # read below and removed after the bake, unless keepProxy
+            params["_dropProxy"] = prox.name
         dg = bpy.context.evaluated_depsgraph_get()
         pe = prox.evaluated_get(dg)
         pm = pe.to_mesh()
@@ -213,12 +344,21 @@ def op_set_custom_normals(params):
     after = _corner_normals(mesh)
     moved = [_angle_deg(a, b) for a, b in zip(before, after)]
     err = [_angle_deg(a, b) for a, b in zip(out_n, after)]
+    dropped = params.get("_dropProxy")
+    if dropped and dropped in bpy.data.objects:
+        pmesh = bpy.data.objects[dropped].data
+        remove_objects([bpy.data.objects[dropped]])
+        if pmesh.users == 0:
+            bpy.data.meshes.remove(pmesh)
     out = {"object": obj.name, "source": src, "mix": mix, "corners": len(after),
            "cornersChanged": sum(1 for m in moved if m > 0.01),
            "angleMovedDeg": {"min": round(min(moved), 4), "mean": round(sum(moved) / len(moved), 4),
                              "max": round(max(moved), 4)},
            "readBackErrorDeg": round(max(err), 4), "hasCustomNormals": bool(getattr(mesh, "has_custom_normals", True)),
            "autoSmoothSet": auto_smooth_set}
+    if built is not None:
+        built["kept"] = not dropped
+        out["proxyBuilt"] = built
     if auto_smooth_set:
         out["note"] = ("Blender %s shows custom normals only with Auto Smooth on, so it was turned on for '%s'"
                        % (bpy.app.version_string, mesh.name))
@@ -226,6 +366,32 @@ def op_set_custom_normals(params):
         out["warning"] = ("the normals read back differ from the ones written by up to %.2f degrees - Blender keeps "
                           "custom normals per smooth fan, so corners on one fan share one normal"
                           % out["readBackErrorDeg"])
+    return out
+
+
+def _cn_live(obj, prox, vg, built, mix):
+    """PROXY live: a Data Transfer modifier (custom normals, nearest face interpolated) from the proxy, masked by
+    vertexGroup, mixed by mix - the transfer stays live instead of being baked. Refuses nothing: the caller has
+    already checked the proxy (not the object itself) and the vertex group (_vgroup_weights), before any build."""
+    mesh = obj.data
+    m = obj.modifiers.new(name="MifNormalsTransfer", type="DATA_TRANSFER")
+    auto = False
+    if "use_auto_smooth" in mesh.bl_rna.properties and not mesh.use_auto_smooth:
+        mesh.use_auto_smooth = True
+        auto = True
+    m.object = prox
+    m.use_loop_data = True
+    m.data_types_loops = {"CUSTOM_NORMAL"}
+    m.loop_mapping = "POLYINTERP_NEAREST"
+    m.mix_factor = float(mix)
+    if vg is not None:
+        m.vertex_group = vg
+    out = {"object": obj.name, "source": "PROXY", "live": True, "modifier": m.name, "proxy": prox.name,
+           "vertexGroup": vg, "mix": mix, "autoSmoothSet": auto,
+           "note": "normals change shading only: a dent seen at an angle or in silhouette needs geometry"}
+    if built is not None:
+        built["kept"] = True
+        out["proxyBuilt"] = built
     return out
 
 
@@ -634,8 +800,15 @@ def _ma_file(path, n, width, dtype, tail):
         raise MifOpError("file is a path to a .npy or .npz of values. %s" % tail)
     path = bpy.path.abspath(path)
     ext = os.path.splitext(path)[1].lower()
-    if ext not in (".npy", ".npz") or not os.path.isfile(path):
-        raise MifOpError("file must be an existing .npy or .npz, got %r. %s" % (path, tail))
+    # TWO REFUSALS, NOT ONE (2026-12-04, from a user's error report): a .json or .csv of values is the likely mistake,
+    # and it was told the same thing as a typo in the path. numpy.save(path, array) writes the .npy this reads.
+    if ext not in (".npy", ".npz"):
+        raise MifOpError("file %r is a %s; file takes a numpy .npy (numpy.save(path, array): n values, or n rows of "
+                         "the type's width) or a .npz with 'values' and optional 'indices'. A JSON list goes in "
+                         "values instead. %s" % (path, ext or "file with no extension", tail))
+    if not os.path.isfile(path):
+        raise MifOpError("file %r does not exist (a relative path is read against the .blend's folder with //, else "
+                         "against Blender's working folder - give an absolute path). %s" % (path, tail))
     try:
         if ext == ".npy":
             vals, idx = np.load(path, allow_pickle=False), None
@@ -672,6 +845,8 @@ def _attr_types():
 
 
 def _domain_len(mesh, domain):
+    if isinstance(mesh, bpy.types.PointCloud):
+        return len(mesh.points)
     return {"POINT": len(mesh.vertices), "EDGE": len(mesh.edges), "FACE": len(mesh.polygons),
             "CORNER": len(mesh.loops)}[domain]
 
@@ -714,6 +889,15 @@ def _coerce(dtype, v, where, tail):
     return tuple(finite_floats(list(v), where))
 
 
+def _data_update(data):
+    """A mesh's update(), or a point cloud's update_tag() (a PointCloud has no update())."""
+    if hasattr(data, "update") and not isinstance(data, bpy.types.PointCloud):
+        data.update()
+    else:
+        data.update_tag()
+        bpy.context.view_layer.update()
+
+
 def op_set_mesh_attribute(params):
     """Create, write, rename, convert or read a GENERIC mesh attribute - the named data geometry nodes read (a scatter
     density, a wind mask, a per-piece id) and that FLOAT2 attributes carry as extra UV channels on export.
@@ -734,11 +918,28 @@ def op_set_mesh_attribute(params):
       fromVertexGroup (str)   CREATE / WRITE on a FLOAT POINT attribute: the group's weights (0 where unweighted)
       newName (str)           RENAME
       sample (int)            elements read back (default 8)
+
+    POINT CLOUDS (2026-12-02): object may be a POINTCLOUD - CREATE, WRITE, UPSERT, READ, RENAME and REMOVE on its
+    POINT domain (the only one it has), with value, values + indices or file. point_cloud_points APPEND carries every
+    POINT attribute of a cloud, and no op could write one. CONVERT (Blender's operator is a mesh's) and fromVertexGroup
+    (a cloud has no groups) are refused on a cloud, as are domains other than POINT.
     """
     reject_unknown(params, _MA_KEYS, "set_mesh_attribute")
     tail = "NOTHING was changed."
-    obj = get_object(take(params, "object", required=True, kind=str), want_mesh=True)
+    obj = get_object(take(params, "object", required=True, kind=str))
+    if obj.type not in ("MESH", "POINTCLOUD"):
+        raise MifOpError("'%s' is a %s; set_mesh_attribute writes a MESH's or a POINTCLOUD's attributes. %s"
+                         % (obj.name, obj.type, tail))
     mesh = obj.data
+    cloud = obj.type == "POINTCLOUD"
+    if cloud:
+        if str(params.get("action") or "").upper() == "CONVERT":
+            raise MifOpError("CONVERT runs Blender's mesh attribute operator, which a POINTCLOUD does not take - "
+                             "READ the values and CREATE them as the new type. %s" % tail)
+        if params.get("fromVertexGroup") is not None:
+            raise MifOpError("a POINTCLOUD has no vertex groups for fromVertexGroup. %s" % tail)
+        if params.get("domain") is not None and str(params["domain"]).upper() != "POINT":
+            raise MifOpError("a POINTCLOUD has one domain, POINT; got %r. %s" % (params["domain"], tail))
     action = str(take(params, "action", required=True, kind=str)).upper()
     if action not in _MA_ACTIONS:
         raise MifOpError("action must be one of %s, got %r. %s" % (", ".join(_MA_ACTIONS), params.get("action"), tail))
@@ -764,7 +965,7 @@ def op_set_mesh_attribute(params):
         require_editable(obj, "changed")
         was = {"name": at.name, "domain": at.domain, "dataType": at.data_type, "elements": len(at.data)}
         mesh.attributes.remove(at)
-        mesh.update()
+        _data_update(mesh)
         if mesh.attributes.get(name) is not None:
             raise MifOpError("Blender kept '%s' after attributes.remove - it is one this build will not drop." % name)
         return {"object": obj.name, "action": "REMOVE", "removed": was}
@@ -885,12 +1086,25 @@ def op_set_mesh_attribute(params):
         written = len(vals)
     for i, v in plan or []:
         setattr(at.data[i], field, v)
-    mesh.update()
+    if name == "material_index" and isinstance(mesh, bpy.types.Mesh):
+        _resync_material_index(mesh)
+    _data_update(mesh)
     at = mesh.attributes[name]
     out = {"object": obj.name, "action": action, "written": written, "attribute": _attr_read(at, sample)}
     if upsert:
         out.update(action="UPSERT", did="created" if action == "CREATE" else "wrote")
     return out
+
+
+def _resync_material_index(mesh):
+    """material_index written through mesh.attributes reaches polygons[i].material_index and the evaluated mesh, but
+    on 5.0 a render kept drawing every face with its OLD slot: mesh.update() and update_tag(DATA) did not change that,
+    and writing the same values back through polygons.foreach_set did (one-quad repro, Workbench MATERIAL, red slot 0
+    stayed red after the attribute write and turned green after this). Found splitting an imported model into
+    recolourable material regions: the op answered ok with the right min/max and every render showed one colour."""
+    vals = [0] * len(mesh.polygons)
+    mesh.polygons.foreach_get("material_index", vals)
+    mesh.polygons.foreach_set("material_index", vals)
 
 
 # --------------------------------------------------------------------------------------------- add_hook
@@ -1193,7 +1407,8 @@ def op_spin_mesh(params):
 # face order, "materialIndices" int32 (F,), and "meta" a JSON string holding the JSON form's scalar fields.
 
 MESH_FILE_FORMAT = "mifbridge.mesh/1"
-_RM_KEYS = ("object", "file", "space", "evaluated", "shapeKey", "uvs", "materialIndices", "looseEdges", "overwrite")
+_RM_KEYS = ("object", "file", "space", "evaluated", "shapeKey", "uvs", "materialIndices", "looseEdges", "overwrite",
+            "weights")
 _RM_SPACES = ("LOCAL", "WORLD")
 
 
@@ -1295,6 +1510,9 @@ def op_read_mesh_data(params):
       uvs (bool | [names])     write UV layers, one [u, v] per face corner (true: every layer). Default false
       materialIndices (bool)   write each face's material slot. Default false
       looseEdges (bool)        write the edges no face uses. Default true
+      weights (bool | [names]) write vertex-group weights per vertex (2026-12-02): each group as {indices, weights} of the
+                               vertices it holds above 0 (true: every group). list_vertex_groups gives only stats, and a
+                               capsule fix of a heat-weighted arm was done off positions with no typed weight read
       overwrite (bool)         default true; false refuses an existing file
 
     The reply's counts are READ BACK OFF THE WRITTEN FILE, not off the mesh: vertexCount, faceCount, cornerCount.
@@ -1321,6 +1539,18 @@ def op_read_mesh_data(params):
         raise MifOpError("uvs is true, false or a list of layer names, got %r. %s" % (want_uvs, tail))
     want_mi = take_bool(params, "materialIndices", default=False)
     want_loose = take_bool(params, "looseEdges", default=True)
+    want_w = params.get("weights", False)
+    if want_w is not None and not isinstance(want_w, (bool, list)):
+        raise MifOpError("weights is true, false or a list of vertex group names, got %r. %s" % (want_w, tail))
+    group_names = [g.name for g in obj.vertex_groups]
+    if isinstance(want_w, list):
+        missing = [n for n in want_w if n not in group_names]
+        if missing:
+            raise MifOpError("'%s' has no vertex group %s (it has %s). %s"
+                             % (obj.name, missing, ", ".join(group_names) or "none", tail))
+    if want_w and evaluated:
+        raise MifOpError("weights are read off the base mesh's vertex groups; evaluated reads the mesh after modifiers, "
+                         "whose vertices may not be the base mesh's. Pass one. %s" % tail)
     overwrite = take_bool(params, "overwrite", default=True)
     key_block = None
     if key_name is not None:
@@ -1391,6 +1621,17 @@ def op_read_mesh_data(params):
             mesh.uv_layers[name].data.foreach_get("uv", buf)
             buf = buf.reshape(nl, 2)
             uv_arrays[name] = buf[order] if order is not None else buf
+        weights = None
+        if want_w:
+            names = group_names if want_w is True else list(want_w)
+            index_of = {obj.vertex_groups[n].index: n for n in names}
+            weights = {n: ([], []) for n in names}
+            for v in mesh.vertices:
+                for g in v.groups:
+                    n = index_of.get(g.group)
+                    if n is not None and g.weight > 0.0:
+                        weights[n][0].append(v.index)
+                        weights[n][1].append(g.weight)
         mi = None
         if want_mi:
             mi = np.empty(nf, dtype=np.int32)
@@ -1414,6 +1655,8 @@ def op_read_mesh_data(params):
                            for n, a in uv_arrays.items()}
         if mi is not None:
             body["materialIndices"] = mi.tolist()
+        if weights is not None:
+            body["weights"] = {n: {"indices": ix, "weights": [round(w, 7) for w in ws]} for n, (ix, ws) in weights.items()}
         with open(path, "w", encoding="utf-8") as fh:
             json.dump(body, fh, separators=(",", ":"))
     else:
@@ -1424,6 +1667,9 @@ def op_read_mesh_data(params):
             arrays["uv:" + n] = a
         if mi is not None:
             arrays["materialIndices"] = mi
+        for n, (ix, ws) in (weights or {}).items():
+            arrays["weights:%s:indices" % n] = np.asarray(ix, dtype=np.int32)
+            arrays["weights:%s:weights" % n] = np.asarray(ws, dtype=np.float32)
         # np.savez appends .npz to a path without it; the path here always ends .npz, so it writes exactly `path`
         with open(path, "wb") as fh:
             np.savez(fh, **arrays)
@@ -1435,6 +1681,18 @@ def op_read_mesh_data(params):
            "uvLayers": sorted(back["uvs"]), "materialIndices": back["materialIndices"] is not None,
            "bytes": os.path.getsize(path), "countsFrom": "read back off the written file",
            "matchesMesh": len(back["vertices"]) == nv and len(back["faces"]) == nf and corners == nl}
+    if weights is not None:
+        # READ BACK OFF THE FILE, like every count here
+        if ext == ".json":
+            with open(path, encoding="utf-8") as fh:
+                wb = json.load(fh).get("weights") or {}
+            got = {n: len(v.get("indices") or []) for n, v in wb.items()}
+        else:
+            with np.load(path) as z:
+                got = {k[len("weights:"):-len(":indices")]: int(z[k].shape[0]) for k in z.files
+                       if k.startswith("weights:") and k.endswith(":indices")}
+        out["weightGroups"] = got
+        out["weightsMatch"] = got == {n: len(ix) for n, (ix, _ws) in weights.items()}
     if nv:
         out["bounds"] = {"min": [round(float(v), 6) for v in co.min(axis=0)],
                          "max": [round(float(v), 6) for v in co.max(axis=0)]}
@@ -1454,10 +1712,101 @@ def op_read_mesh_data(params):
 
 
 # --------------------------------------------------------------------------------------------- set_mesh_vertices
-_SV_KEYS = ("object", "vertices", "file", "space", "shapeKey", "tolerance", "dryRun")
+_SV_KEYS = ("object", "vertices", "file", "space", "shapeKey", "tolerance", "dryRun", "riders")
+
+
+def riders_parse(params, obj, tail):
+    """riders [{object, radius (0.003), offset (0), rule LARGEST | NEAREST}] checked before anything moves:
+    [(rider object, radius, offset, rule)]."""
+    raw = params.get("riders")
+    if raw is None:
+        return []
+    if not isinstance(raw, (list, tuple)) or not raw:
+        raise MifOpError("riders is [{object, radius, offset, rule}] - meshes lying on this one that move with it. %s"
+                         % tail)
+    if params.get("dryRun"):
+        raise MifOpError("riders follow a real move - drop dryRun or riders. %s" % tail)
+    out = []
+    for k, r in enumerate(raw):
+        if not isinstance(r, dict) or "object" not in r or set(r) - {"object", "radius", "offset", "rule"}:
+            raise MifOpError("riders[%d] is {object, radius, offset, rule}, got %r. %s" % (k, r, tail))
+        ro = get_object(r["object"], want_mesh=True)
+        if ro.name == obj.name or any(ro is o for o, *_x in out):
+            raise MifOpError("riders[%d] '%s' is the moved mesh itself or listed twice. %s" % (k, ro.name, tail))
+        require_editable(ro, "changed")
+        if ro.data.shape_keys is not None:
+            raise MifOpError("rider '%s' has shape keys - its base mesh would not draw the move. %s" % (ro.name, tail))
+        rad = r.get("radius", 0.003)
+        off = r.get("offset", 0.0)
+        rule = str(r.get("rule", "LARGEST")).upper()
+        if isinstance(rad, bool) or not isinstance(rad, (int, float)) or not rad > 0 or                 isinstance(off, bool) or not isinstance(off, (int, float)) or off < 0:
+            raise MifOpError("riders[%d]: radius above 0 and offset 0 or more (metres). %s" % (k, tail))
+        if rule not in ("LARGEST", "NEAREST"):
+            raise MifOpError("riders[%d].rule is LARGEST (the biggest move within radius) or NEAREST. %s" % (k, tail))
+        out.append((ro, float(rad), float(off), rule))
+    return out
+
+
+def world_positions(obj, key=None):
+    """World positions of obj's base vertices, or of shape key `key`'s."""
+    mw = obj.matrix_world
+    if key is not None and obj.data.shape_keys is not None and key in obj.data.shape_keys.key_blocks:
+        return [mw @ p.co for p in obj.data.shape_keys.key_blocks[key].data]
+    return [mw @ v.co for v in obj.data.vertices]
+
+
+def riders_apply(riders, before, after):
+    """Move each rider's vertices by the skin's move within its radius (LARGEST or NEAREST), less offset. Reply rows."""
+    from mathutils.kdtree import KDTree   # noqa: PLC0415
+    moved = [(b, a - b) for b, a in zip(before, after) if (a - b).length > 1e-9]
+    rows = []
+    if not moved:
+        return [{"object": ro.name, "movedVertices": 0, "maxMove": 0.0} for ro, *_x in riders]
+    kd = KDTree(len(moved))
+    for i, (b, _m) in enumerate(moved):
+        kd.insert(b, i)
+    kd.balance()
+    for ro, rad, off, rule in riders:
+        mw = ro.matrix_world
+        inv = mw.inverted_safe().to_3x3()
+        n, big = 0, 0.0
+        for v in ro.data.vertices:
+            p = mw @ v.co
+            near = kd.find_range(p, rad)
+            if not near:
+                continue
+            if rule == "NEAREST":
+                mv = moved[min(near, key=lambda h: h[2])[1]][1]
+            else:
+                mv = max((moved[h[1]][1] for h in near), key=lambda m: m.length)
+            ln = mv.length - off
+            if ln <= 0:
+                continue
+            step = mv * (ln / mv.length)
+            v.co = v.co + inv @ step
+            n += 1
+            big = max(big, ln)
+        ro.data.update()
+        rows.append({"object": ro.name, "radius": rad, "offset": off, "rule": rule, "movedVertices": n,
+                     "maxMove": round(big, 6)})
+    return rows
 
 
 def op_set_mesh_vertices(params):
+    """Write every vertex of a mesh by array, in place; riders carry the meshes lying on it along (see below)."""
+    reject_unknown(params, _SV_KEYS, "set_mesh_vertices")   # before the riders are read, not only in the core
+    obj = get_object(take(params, "object", "name", required=True, kind=str), want_mesh=True)
+    riders = riders_parse(params, obj, "NOTHING was changed.")
+    if not riders:
+        return _set_mesh_vertices_core(params)
+    key = params.get("shapeKey")
+    before = world_positions(obj, key)
+    out = _set_mesh_vertices_core({k: v for k, v in params.items() if k != "riders"})
+    out["riders"] = riders_apply(riders, before, world_positions(obj, key))
+    return out
+
+
+def _set_mesh_vertices_core(params):
     """Write every vertex of a mesh by array, in place - the object, its modifiers, groups, UVs and links kept.
 
     params:
@@ -1469,6 +1818,10 @@ def op_set_mesh_vertices(params):
                                shape keys: under a Basis, base positions change nothing that draws
       tolerance (float)        a vertex counts as moved past this distance (default 1e-6 m)
       dryRun (bool)            measure what would move, write nothing
+      riders [{object, radius, offset, rule}]  meshes lying on this one (lashes on eyelid skin) moved with it: each
+                               rider vertex moves by the largest (rule LARGEST, default) or the nearest (NEAREST) skin
+                               move within radius (default 0.003 m) of it, less offset (default 0); reply riders gives
+                               each one's moved-vertex count and largest move (2026-12-02). Refused with dryRun
 
     A count that is not the mesh's is refused; so is a file whose faces are not the mesh's faces (another topology).
     The reply measures how many vertices moved and by how far, in the object's local units.
@@ -1572,7 +1925,175 @@ def op_set_mesh_vertices(params):
     return out
 
 
+# --------------------------------------------------------------------------------------------- fill_eye_well
+
+_FEW_KEYS = ("head", "eye", "front", "rimScale", "ease", "inner", "ringBand", "plane", "riders", "restAttribute",
+             "dryRun", "minFacing")
+
+
+def _few_eyes(raw, head, lat, tail):
+    """[(label, [world points])] - one per eye object, or one object split into its two sides about the head's middle."""
+    names = [raw] if isinstance(raw, str) else raw
+    if not isinstance(names, (list, tuple)) or not names or not all(isinstance(n, str) for n in names):
+        raise MifOpError("eye is a mesh name (both eyes in one object, split by side) or a list of eye meshes. %s" % tail)
+    out = []
+    for nm in names:
+        o = get_object(nm, want_mesh=True)
+        if o.name == head.name:
+            raise MifOpError("eye '%s' is the head itself. %s" % (nm, tail))
+        pts = [o.matrix_world @ v.co for v in o.data.vertices]
+        if len(pts) < 3:
+            raise MifOpError("eye '%s' has %d vertices - not an outline. %s" % (nm, len(pts), tail))
+        out.append((o.name, pts))
+    if len(out) == 1:
+        from mathutils import Vector   # noqa: PLC0415
+        mid = sum((head.matrix_world @ Vector(b) for b in head.bound_box), Vector()) / 8.0
+        nm, pts = out[0]
+        a = [p for p in pts if (p - mid).dot(lat) < 0]
+        b = [p for p in pts if (p - mid).dot(lat) >= 0]
+        if len(a) >= 3 and len(b) >= 3:
+            out = [(nm + ":-side", a), (nm + ":+side", b)]
+    return out
+
+
+def op_fill_eye_well(params):
+    """Pull the ring of recessed skin between an eye and its socket rim forward to the face surface.
+
+    THE GAP (2026-12-02; FOUND on a bought anime head whose eyes sit in recessed wells: the ring of skin between each
+    eye disc's edge and the socket rim read as "weird divots" in three-quarter and profile over four review rounds; no
+    op chose vertices from another mesh's outline, and normals alone (set_custom_normals) hide shading, not a dent seen
+    at an angle). For each eye: its front outline - the eye's vertices seen along `front` (default [0, -1, 0], the
+    head facing -Y), their extent across and up - is an ellipse; a head vertex's ellipse radius q is its distance from
+    the centre in those radii. The face plane is the median depth along `front` of the front-facing head vertices
+    (normal . front above minFacing, default 0.2) with q in ringBand (default [1.35, 1.6]), or plane: a depth (metres
+    along front, world); every front-facing vertex from inner (default 1.0 - the disc's own edge, so the skin under the
+    eye stays) out to ease[1] (default rimScale, 1.45) that lies behind that plane comes forward to it - fully up to
+    ease[0] (default 1.2), easing to nothing at ease[1]. Positions are computed from the rest positions kept in the
+    POINT attribute restAttribute (default mif_eyewell_rest, written on the first run), so a re-run with other numbers
+    does not compound. riders [{object, radius, offset, rule}] move the lashes and lid lines lying on that skin with it
+    (as snap_to_surface's). dryRun writes the would-be weights into a vertex group EyeWell and moves nothing. Reply per
+    eye: centre and radii (across, up), planeDepth, ringVertices, movedVertices, maxMove; riders. Refused, nothing
+    changed: a head with shape keys, an eye with no ring of head vertices round it, rimScale at or under 1, ease not
+    inner <= ease[0] < ease[1].
+    """
+    from mathutils import Vector   # noqa: PLC0415
+    reject_unknown(params, _FEW_KEYS, "fill_eye_well")
+    tail = "NOTHING was changed."
+    head = get_object(take(params, "head", required=True, kind=str), want_mesh=True)
+    require_editable(head, "changed")
+    if head.data.shape_keys is not None:
+        raise MifOpError("'%s' has shape keys - the base mesh it writes would not draw. %s" % (head.name, tail))
+    f = Vector(finite_floats(list(params.get("front", [0.0, -1.0, 0.0])), "front"))
+    if len(f) != 3 or f.length < 1e-9:
+        raise MifOpError("front is a direction [x, y, z]. %s" % tail)
+    f.normalize()
+    up = Vector((0.0, 0.0, 1.0))
+    up = (up - f * up.dot(f))
+    if up.length < 1e-6:
+        up = Vector((0.0, 1.0, 0.0)) - f * f.y
+    up.normalize()
+    lat = f.cross(up).normalized()
+    rim = take_float(params, "rimScale", default=1.45)
+    ease = params.get("ease", [1.2, rim])
+    inner = take_float(params, "inner", default=1.0)
+    band = params.get("ringBand", [1.35, 1.6])
+    min_face = take_float(params, "minFacing", default=0.2)
+    if not rim > 1.0:
+        raise MifOpError("rimScale is above 1 (the rim's ellipse over the eye's), got %r. %s" % (rim, tail))
+    try:
+        e0, e1 = finite_floats(list(ease), "ease")
+        b0, b1 = finite_floats(list(band), "ringBand")
+    except (TypeError, ValueError, MifOpError):
+        raise MifOpError("ease and ringBand are [low, high] ellipse scales. %s" % tail) from None
+    if not (0.0 <= inner <= e0 < e1) or not (0 < b0 < b1):
+        raise MifOpError("ease is [full, outer] with inner <= full < outer, ringBand [low, high] above 0; got inner %g, "
+                         "ease %r, ringBand %r. %s" % (inner, ease, band, tail))
+    plane = params.get("plane", "RING_MEDIAN")
+    if not (isinstance(plane, str) and plane.upper() == "RING_MEDIAN") and \
+            (isinstance(plane, bool) or not isinstance(plane, (int, float)) or not math.isfinite(plane)):
+        raise MifOpError("plane is RING_MEDIAN or a depth along front (metres, world). %s" % tail)
+    riders = riders_parse(params, head, tail)
+    dry = take_bool(params, "dryRun", default=False)
+    rest_name = take(params, "restAttribute", default="mif_eyewell_rest", kind=str)
+    eyes = _few_eyes(params.get("eye"), head, lat, tail)
+    me = head.data
+    mw = head.matrix_world
+    inv = mw.inverted_safe()
+    nmat = mw.to_3x3().inverted_safe().transposed()
+    att = me.attributes.get(rest_name)
+    if att is not None and (att.domain != "POINT" or att.data_type != "FLOAT_VECTOR"):
+        raise MifOpError("'%s' has an attribute %s that is not a POINT vector. %s" % (head.name, rest_name, tail))
+    rest_local = [Vector(a.vector) for a in att.data] if att is not None else [v.co.copy() for v in me.vertices]
+    rest = [mw @ p for p in rest_local]
+    normals = [(nmat @ v.normal).normalized() for v in me.vertices]
+    facing = [n.dot(f) > min_face for n in normals]
+    weights = {}
+    target = {}
+    zone = set()
+    rows = []
+    for label, pts in eyes:
+        xs = [p.dot(lat) for p in pts]
+        zs = [p.dot(up) for p in pts]
+        cx, cz = 0.5 * (min(xs) + max(xs)), 0.5 * (min(zs) + max(zs))
+        rx, rz = 0.5 * (max(xs) - min(xs)), 0.5 * (max(zs) - min(zs))
+        if rx < 1e-6 or rz < 1e-6:
+            raise MifOpError("eye %s is flat seen along front - no outline. %s" % (label, tail))
+        q = [math.hypot((p.dot(lat) - cx) / rx, (p.dot(up) - cz) / rz) for p in rest]
+        ring = sorted(rest[i].dot(f) for i in range(len(rest)) if facing[i] and b0 <= q[i] <= b1)
+        if not ring:
+            raise MifOpError("eye %s: no front-facing head vertex lies in the ring %g-%g x its outline - is front right, "
+                             "and is the eye over this head? %s" % (label, b0, b1, tail))
+        depth = float(plane) if not isinstance(plane, str) else \
+            (ring[len(ring) // 2] if len(ring) % 2 else 0.5 * (ring[len(ring) // 2 - 1] + ring[len(ring) // 2]))
+        n_moved, big = 0, 0.0
+        for i, p in enumerate(rest):
+            if not facing[i] or not inner <= q[i] <= e1:
+                continue
+            zone.add(i)
+            d = depth - p.dot(f)
+            if d <= 0.0:
+                continue
+            t = 0.0 if q[i] <= e0 else (q[i] - e0) / (e1 - e0)
+            w = 1.0 - t * t * (3.0 - 2.0 * t)
+            if w <= 0.0:
+                continue
+            if w > weights.get(i, 0.0):
+                weights[i] = w
+                target[i] = p + f * (d * w)
+            n_moved += 1
+            big = max(big, d * w)
+        rows.append({"eye": label, "centre": [round(cx, 6), round(cz, 6)], "radii": [round(rx, 6), round(rz, 6)],
+                     "planeDepth": round(depth, 6), "ringVertices": len(ring), "movedVertices": n_moved,
+                     "maxMove": round(big, 6)})
+    out = {"head": head.name, "front": [round(x, 6) for x in f], "eyes": rows, "restAttribute": rest_name,
+           "dryRun": dry}
+    if dry:
+        g = head.vertex_groups.get("EyeWell") or head.vertex_groups.new(name="EyeWell")
+        for i, w in weights.items():
+            g.add([i], w, "REPLACE")
+        out["vertexGroup"] = g.name
+        out["weighted"] = len(weights)
+        return out
+    if att is None:
+        att = me.attributes.new(rest_name, "FLOAT_VECTOR", "POINT")
+        for a, p in zip(att.data, rest_local):
+            a.vector = p
+        out["restWritten"] = True
+    before = [mw @ v.co for v in me.vertices]
+    for i in zone - set(target):
+        me.vertices[i].co = rest_local[i]      # a vertex an earlier run moved that this one does not: back to rest
+    for i, p in target.items():
+        me.vertices[i].co = inv @ p
+    me.update()
+    if riders:
+        out["riders"] = riders_apply(riders, before, [mw @ v.co for v in me.vertices])
+    return out
+
+
+op_set_mesh_vertices.__doc__ = _set_mesh_vertices_core.__doc__   # describe_op reads the op's own docstring
+
 OPS = {
+    "fill_eye_well": op_fill_eye_well,
     "read_mesh_data": op_read_mesh_data,
     "set_mesh_vertices": op_set_mesh_vertices,
     "set_custom_normals": op_set_custom_normals,

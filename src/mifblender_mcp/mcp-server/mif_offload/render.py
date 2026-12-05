@@ -1,3 +1,4 @@
+# Copyright 2026 Mifsopo. All Rights Reserved.
 """Render offload: each chunk of a saved Blender scene's frames renders on this machine or on a render seat the person
 set up, chosen by measured free memory and the render lock, and every frame is checked before it is kept.
 
@@ -17,8 +18,9 @@ THE DATA PATH, one call:
      has no Blender at its path, or runs another version REFUSES THE CALL - nothing is rendered or sent.
   3. PACK: a headless Blender of the session's own build opens the saved file, packs every external file
      (bpy.ops.file.pack_all) and saves a copy (save_as_mainfile copy=True; the original is not touched). What could
-     not be packed (an image sequence, a movie clip, a cache, a linked library) is listed, and then no chunk goes
-     remote: a byte copy without it would render pink, so every chunk renders here.
+     not be packed (an image sequence, a movie clip, a cache, a linked library) is sent beside the copy and relinked
+     there by its exact stored path (relink_plan, 2026-12-02); only a datablock inside a linked library, or one with
+     no file found here, still keeps every chunk here - a byte copy without it would render pink.
   4. ROUTE each chunk (one worker per slot):
        here   - when this machine has min_local_free_gb free (measured: the OS's available memory) and the render lock
                 is free. The lock is the machine-wide heavy-job slot every child render here takes (mif_childproc:
@@ -33,6 +35,7 @@ THE DATA PATH, one call:
      the same value). A seat's frames are fetched into a staging folder and moved into output_dir only once they pass.
   6. CLEAN UP: the seat's job folder is removed; each seat process is waited for by its pid and stopped by that pid
      on a timeout.
+  DETACHED (detach=True, 2026-12-02): the same run on a thread, its job id returned at once; job_status reads it.
 
 THE CONFIG (path: config, else MIF_RENDER_SEATS, else ~/.mifbridge/render_seats.json), written by the person:
   {"seats": [{"name": "seat1", "host": "192.0.2.10", "user": "render", "port": 22, "key": "~/.ssh/id_render",
@@ -106,20 +109,61 @@ def rows():
                 continue
             packed = bool(getattr(b, "packed_file", None)) or bool(getattr(b, "packed_files", None))
             ab = os.path.abspath(bpy.path.abspath(path, library=getattr(b, "library", None)))
+            source = getattr(b, "source", "") if kind in ("IMAGE", "MOVIECLIP") else ""
             if kind == "IMAGE" and b.source == "TILED":
                 exists = any(os.path.isfile(ab.replace("<UDIM>", str(t.number))) for t in b.tiles)
             elif kind == "IMAGE" and b.source == "SEQUENCE":
                 exists = os.path.isdir(os.path.dirname(ab))
             else:
                 exists = os.path.exists(ab)
-            res.append({"kind": kind, "name": b.name, "filepath": path, "packed": packed, "exists": exists})
+            res.append({"kind": kind, "name": b.name, "filepath": path, "packed": packed, "exists": exists,
+                        "abspath": ab, "source": source, "linked": getattr(b, "library", None) is not None,
+                        "sequence": source == "SEQUENCE" or bool(getattr(b, "is_sequence", False)),
+                        "tiles": [t.number for t in b.tiles] if kind == "IMAGE" and b.source == "TILED" else []})
     return res
+def files_of(x):
+    """The files on disk an unpacked datablock reads: each UDIM tile, every frame of a sequence (the files in its folder
+    named as its stored one with another frame number), else the one file."""
+    ab = x["abspath"]
+    if x["tiles"]:
+        return [p for p in (ab.replace("<UDIM>", str(t)) for t in x["tiles"]) if os.path.isfile(p)]
+    if x["sequence"]:
+        import re
+        d, base = os.path.split(ab)
+        m = re.match(r"^(.*?)(\d+)(\D*)$", base)
+        if m and os.path.isdir(d):
+            pat = re.compile(re.escape(m.group(1)) + r"\d+" + re.escape(m.group(3)) + "$")
+            return sorted(os.path.join(d, n) for n in os.listdir(d) if pat.match(n))
+    return [ab] if os.path.isfile(ab) else []
 rep = {"mode": mode, "version": bpy.app.version_string, "packErrors": []}
 if mode == "pack":
     try:
         bpy.ops.file.pack_all()
     except Exception as e:
         rep["packErrors"].append(str(e)[:300])
+if mode == "relink":
+    # EACH DATABLOCK BY ITS EXACT STORED PATH: kind, name and the filepath string the copy was saved with must all match,
+    # so two files that share a basename (two basecolor.png in two folders) never relink to one copy.
+    plan = json.load(open(copy, encoding="utf-8"))
+    attrs = dict(KINDS)
+    done, failed = [], []
+    for item in plan:
+        coll = getattr(bpy.data, attrs.get(item["kind"], ""), None)
+        b = coll.get(item["name"]) if coll is not None else None
+        if b is None or getattr(b, "library", None) is not None or b.filepath != item["filepath"]:
+            failed.append({"kind": item["kind"], "name": item["name"], "why": "not found with its stored path"})
+            continue
+        try:
+            b.filepath = item["to"]
+            if item["kind"] == "LIBRARY":
+                b.reload()
+            elif item["kind"] == "IMAGE":
+                b.reload()
+            done.append(item["name"])
+        except Exception as e:
+            failed.append({"kind": item["kind"], "name": item["name"], "why": str(e)[:200]})
+    rep["relinked"], rep["relinkFailed"] = len(done), failed
+    bpy.ops.wm.save_mainfile(filepath=bpy.data.filepath, compress=False)
 sc = bpy.data.scenes.get(scene_name)
 rep["sceneFound"] = sc is not None
 if sc is not None:
@@ -129,6 +173,9 @@ if sc is not None:
                      "camera": sc.camera.name if sc.camera else None}
 rep["external"] = rows()
 rep["unpacked"] = [x for x in rep["external"] if not x["packed"]]
+for x in rep["external"]:
+    if mode == "pack" and not x["packed"] and not x["linked"] and x["exists"]:
+        x["files"] = files_of(x)
 if mode == "pack" and copy:
     bpy.ops.wm.save_as_mainfile(filepath=copy, copy=True, compress=False)
     rep["copy"] = copy
@@ -440,9 +487,11 @@ $all = @(Get-CimInstance Win32_Process -Filter "Name = 'blender.exe'" | Where-Ob
         self._read_load(out, res)
         return res
 
-    def setup(self, copy, script_path, scene, version):
+    def setup(self, copy, script_path, scene, version, relink=None):
         """Send the packed copy and the check script, then have the seat's Blender open the copy and report every
-        external file: one that does not resolve there abandons the seat for this call."""
+        external file: one that does not resolve there abandons the seat for this call. With relink, the files a pack
+        could not carry go too (one zip, expanded under ext/), and the seat's Blender repoints each datablock at its
+        own copy by its exact stored path and saves before it reports."""
         self._version = version
         rc, out, err = self.runner.run_ps("foreach ($d in 'tmp','cfg','scripts') { New-Item -ItemType Directory "
                                           "-Force (Join-Path %s $d) | Out-Null }" % ps_literal(win(self.job)), 60)
@@ -451,14 +500,29 @@ $all = @(Get-CimInstance Win32_Process -Filter "Name = 'blender.exe'" | Where-Ob
         t = time.time()
         self.runner.put(copy, self.job + "/scene.blend")
         self.runner.put(script_path, self.job + "/offload_script.py")
+        mode, extra, expand = "check", [], ""
+        if relink:
+            plan = [{"kind": x["kind"], "name": x["name"], "filepath": x["filepath"],
+                     "to": win("%s/%s" % (self.job, x["rel"]))} for x in relink["items"]]
+            local_map = os.path.join(os.path.dirname(relink["zip"]), "relink_%s.json"
+                                     % re.sub(r"[^A-Za-z0-9_-]", "_", self.seat["name"]))
+            with open(local_map, "w", encoding="utf-8") as fh:
+                json.dump(plan, fh)
+            self.runner.put(relink["zip"], self.job + "/ext.zip")
+            self.runner.put(local_map, self.job + "/relink.json")
+            mode, extra = "relink", [win(self.job) + "\\relink.json"]
+            expand = r"""
+Expand-Archive -LiteralPath "$job\ext.zip" -DestinationPath "$job\ext" -Force
+Remove-Item -LiteralPath "$job\ext.zip"
+"""
         sent = time.time() - t
-        rc, out, err = self.runner.run_ps(self._env_ps() + r"""
+        rc, out, err = self.runner.run_ps(self._env_ps() + expand + r"""
 $rc = Invoke-Blender @(%(argv)s) 'check' 300000
 'CHECK_EXIT|' + $rc
 if (Test-Path "$job\check.json") { 'CHECK|' + [IO.File]::ReadAllText("$job\check.json") }
 """ % {"argv": _ps_args(["-b", "--factory-startup", "-noaudio", win(self.job) + "\\scene.blend", "--python",
-                           win(self.job) + "\\offload_script.py", "--", "check", win(self.job) + "\\check.json",
-                           scene])}, 400)
+                           win(self.job) + "\\offload_script.py", "--", mode, win(self.job) + "\\check.json",
+                           scene] + extra)}, 400)
         rows = _lines(out, "CHECK")
         if rc != 0 or not rows:
             raise Abandon("the seat's Blender did not check the copy (rc %d): %s" % (rc, (err or out).strip()[-300:]))
@@ -655,6 +719,43 @@ def _why_bad(chk):
 
 # --------------------------------------------------------------------------------------------- the call
 
+# ------------------------------------------------------------------------------- the files a pack cannot carry, sent
+# COPIED AND RELINKED BY EXACT PATH (2026-12-02). An image sequence, a movie clip, a cache or a linked library a build
+# cannot pack used to close the seats for the whole call, so every chunk rendered here. Now each such file goes beside
+# the copy under ext/<hash of its full local path>/<its own name> - the router this ports did the same, because two
+# files both named basecolor.png otherwise relink to one - and the seat's Blender points each datablock, found by kind,
+# name AND its exact stored path, at its own copy, saves, and reports how many it relinked; a count short of the plan
+# abandons the seat (the chunks render here). Only datablocks of the file itself: one inside a linked library cannot be
+# repointed from the copy, and still closes the seats.
+
+def relink_plan(rep, work):
+    """(plan or None, stuck rows). plan: {"items": [{kind, name, filepath, rel, count}], "zip", "files", "bytes"} with
+    every file zipped as <hash>/<name>; stuck: unpacked rows that cannot be sent (linked, or no file found here)."""
+    import hashlib
+    import zipfile
+    items, stuck, files = [], [], {}
+    for x in rep.get("unpacked") or []:
+        if x.get("linked"):
+            stuck.append({"kind": x["kind"], "name": x["name"], "why": "inside a linked library"})
+            continue
+        got = [p for p in x.get("files") or [] if os.path.isfile(p)]
+        if not got:
+            stuck.append({"kind": x["kind"], "name": x["name"], "why": "no file of it found here"})
+            continue
+        h = hashlib.sha1(os.path.normcase(os.path.abspath(x["abspath"])).encode("utf-8")).hexdigest()[:12]
+        for p in got:
+            files["%s/%s" % (h, os.path.basename(p))] = p
+        items.append({"kind": x["kind"], "name": x["name"], "filepath": x["filepath"],
+                      "rel": "ext/%s/%s" % (h, os.path.basename(x["abspath"])), "count": len(got)})
+    if not items or stuck:
+        return None, stuck
+    z = os.path.join(work, "ext.zip")
+    with zipfile.ZipFile(z, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
+        for arc, p in sorted(files.items()):
+            zf.write(p, arc)
+    return {"items": items, "zip": z, "files": len(files), "bytes": sum(os.path.getsize(p) for p in files.values())}, []
+
+
 def _local_exe(ping):
     try:
         import psutil
@@ -743,19 +844,22 @@ def seats_report(blender, config=None, seats=None, runner_for=None):
 
 def run(blender, scene=None, frame_start=None, frame_end=None, frame_step=None, chunk_size=None, output_dir=None,
         route=None, seats=None, config=None, min_local_free_gb=None, lock_wait_seconds=None,
-        job_timeout_seconds=None, runner_for=None, local_blender=None):
+        job_timeout_seconds=None, runner_for=None, local_blender=None, progress=None):
     """bl_render_offload. `blender` answers add-on ops by name (the MCP server's _blender); runner_for(seat) and
-    local_blender(exe) are the seat runner and this machine's Blender, swapped only by tests."""
+    local_blender(exe) are the seat runner and this machine's Blender, swapped only by tests. progress(event), when
+    given, hears each phase and each chunk's state as it changes (a detached run's status reads it)."""
     t_call = time.time()
     try:
         return _run(blender, scene, frame_start, frame_end, frame_step, chunk_size, output_dir, route, seats, config,
-                    min_local_free_gb, lock_wait_seconds, job_timeout_seconds, runner_for, local_blender, t_call)
+                    min_local_free_gb, lock_wait_seconds, job_timeout_seconds, runner_for, local_blender, t_call,
+                    progress)
     except Refused as r:
         return {"ok": False, "error": str(r), **r.extra}
 
 
 def _run(blender, scene, frame_start, frame_end, frame_step, chunk_size, output_dir, route, seats, config,
-         min_local_free_gb, lock_wait_seconds, job_timeout_seconds, runner_for, local_blender, t_call):
+         min_local_free_gb, lock_wait_seconds, job_timeout_seconds, runner_for, local_blender, t_call, progress=None):
+    _tell = progress or (lambda ev: None)
     route = "auto" if route is None else route
     if route not in ROUTES:
         _refuse("route is one of %s, not %r." % (", ".join(ROUTES), route))
@@ -780,6 +884,7 @@ def _run(blender, scene, frame_start, frame_end, frame_step, chunk_size, output_
             _need_ssh()
 
     # 1. the session: version, program, the farm job (chunks and the external files a farm machine would miss)
+    _tell({"phase": "reading the session"})
     ping = blender("ping") or {}
     version = ping.get("blenderVersionString")
     if not ping.get("pong") or not version:
@@ -832,6 +937,10 @@ def _run_in(blender, a, cfg, cfg_path, bar, route, lock_wait, job_timeout, versi
 
     # 2. every seat probed before anything is made or sent
     seat_objs, probes = [], []
+    tell = a.get("progress") or (lambda ev: None)
+    tell({"phase": "probing the seats" if route != "local" else "checking the saved file",
+          "chunks": [{"index": c["index"], "frames": [c["frameStart"], c["frameEnd"]], "state": "queued"}
+                     for c in chunks]})
     if route != "local":
         seat_objs = _seat_objects(cfg, a["seats"], run_id, runner_for or SshRunner)
         probes, bad = _probe_all(seat_objs, version)
@@ -849,8 +958,9 @@ def _run_in(blender, a, cfg, cfg_path, bar, route, lock_wait, job_timeout, versi
         fh.write(BLENDER_SCRIPT)
     copy = os.path.join(work, "scene_packed.blend")
     pack = {"copy": None, "bytes": 0, "unpackable": [], "seconds": 0.0}
-    remote_ok, remote_closed = bool(seat_objs), None
+    remote_ok, remote_closed, relink = bool(seat_objs), None, None
     if seat_objs:
+        tell({"phase": "packing the copy"})
         t = time.time()
         rep = lb.pack(blend, scene, copy, script, os.path.join(work, "pack.json"))
         pack = {"bytes": rep.get("copyBytes") or 0, "seconds": round(time.time() - t, 1),
@@ -858,12 +968,21 @@ def _run_in(blender, a, cfg, cfg_path, bar, route, lock_wait, job_timeout, versi
                 "unpackable": [{"kind": x["kind"], "name": x["name"], "filepath": x["filepath"]}
                                for x in rep.get("unpacked") or []], "packErrors": rep.get("packErrors") or [],
                 "version": rep.get("version")}
+        relink, stuck = relink_plan(rep, work)
         if not rep.get("copy") or not os.path.isfile(copy):
             remote_ok, remote_closed = False, "the packed copy was not written"
-        elif pack["unpackable"]:
+        elif stuck:
             remote_ok = False
-            remote_closed = "%d external file(s) cannot be packed into the copy (%s), so a seat would miss them" % (
-                len(pack["unpackable"]), ", ".join("%s %s" % (x["kind"], x["name"]) for x in pack["unpackable"][:5]))
+            remote_closed = ("%d external file(s) cannot be packed into the copy or sent beside it (%s), so a seat would "
+                             "miss them" % (len(pack["unpackable"]), ", ".join(
+                                 "%s %s%s" % (x["kind"], x["name"], " (%s)" % x["why"] if x.get("why") else "")
+                                 for x in (stuck + [u for u in pack["unpackable"]
+                                                    if u["name"] not in {s["name"] for s in stuck}])[:5])))
+            relink = None
+        if relink:
+            pack["relink"] = {"datablocks": len(relink["items"]), "files": relink["files"], "bytes": relink["bytes"],
+                              "items": [{"kind": x["kind"], "name": x["name"], "filepath": x["filepath"],
+                                         "files": x["count"]} for x in relink["items"]]}
         render = rep.get("render") or {}
     else:
         rep = lb.pack(blend, scene, "", script, os.path.join(work, "pack.json"))   # check mode: no copy
@@ -872,7 +991,8 @@ def _run_in(blender, a, cfg, cfg_path, bar, route, lock_wait, job_timeout, versi
         _refuse("the scene %r was not found when the saved file was opened headless." % scene)
 
     r = Router(a, cfg, bar, route, lock_wait, job_timeout, seat_objs, probes, remote_ok, remote_closed, lb, blend,
-               scene, copy, script, version, out_dir, prefix, render, work)
+               scene, copy, script, version, out_dir, prefix, render, work, relink)
+    tell({"phase": "rendering"})
     jobs = r.run(chunks)
     cleaned = {s.seat["name"]: s.cleanup() for s in seat_objs if s.seat["name"] in r.touched}
 
@@ -911,7 +1031,9 @@ class Router:
     """Routes and runs the chunks: one worker per render slot (the lock here, plus each seat's maxJobs)."""
 
     def __init__(self, a, cfg, bar, route, lock_wait, job_timeout, seats, probes, remote_ok, remote_closed, lb,
-                 blend, scene, copy, script, version, out_dir, prefix, render, work):
+                 blend, scene, copy, script, version, out_dir, prefix, render, work, relink=None):
+        self.relink = relink
+        self.tell = a.get("progress") or (lambda ev: None)
         self.cfg, self.bar, self.route, self.lock_wait, self.job_timeout = cfg, bar, route, lock_wait, job_timeout
         self.seats, self.remote_ok, self.remote_closed, self.lb = seats, remote_ok, remote_closed, lb
         self.blend, self.scene, self.copy, self.script, self.version = blend, scene, copy, script, version
@@ -949,6 +1071,7 @@ class Router:
         pattern = os.path.join(self.out_dir, "%s_#####" % self.prefix)
         for f, p in frame_files(self.out_dir, self.prefix, chunk).items():
             os.remove(p)                                # a leftover from an earlier run passes no check
+        self.tell({"chunk": dict(self._public(rec), state="rendering", ranOn="local")})
         rc, secs, note = self.lb.render(self.blend, self.scene, chunk, pattern, self.job_timeout, sid)
         if sid:
             _childproc.release(sid)
@@ -995,20 +1118,29 @@ class Router:
             if st.get("ready") is None:
                 self.touched.add(s.seat["name"])
                 try:
-                    chk = s.setup(self.copy, self.script, self.scene, self.version)
+                    chk = s.setup(self.copy, self.script, self.scene, self.version, relink=self.relink)
                 except Abandon as exc:
                     st.update(ready=False, reason=str(exc))
                     raise
                 with self.mx:
-                    self.bytes_sent += os.path.getsize(self.copy) + os.path.getsize(self.script)
+                    self.bytes_sent += os.path.getsize(self.copy) + os.path.getsize(self.script) + (
+                        os.path.getsize(self.relink["zip"]) if self.relink else 0)
                 bad = [x for x in chk.get("external") or [] if not x.get("packed") and not x.get("exists")]
                 st["check"] = {"externalFiles": len(chk.get("external") or []), "packed": sum(
                     1 for x in chk.get("external") or [] if x.get("packed")), "unresolved": [x["name"] for x in bad],
                     "version": chk.get("version"), "sendSeconds": chk.get("sendSeconds")}
+                want = len(self.relink["items"]) if self.relink else 0
+                if want:
+                    st["check"].update(relinkExpected=want, relinked=chk.get("relinked"),
+                                       relinkFailed=chk.get("relinkFailed") or [])
                 if version_triplet(chk.get("version")) != version_triplet(self.version):
                     st.update(ready=False, reason="the copy opened in Blender %s there" % chk.get("version"))
                 elif not chk.get("sceneFound"):
                     st.update(ready=False, reason="the copy has no scene %r there" % self.scene)
+                elif want and (chk.get("relinked") != want or chk.get("relinkFailed")):
+                    st.update(ready=False, reason="%s of %d file(s) sent beside the copy were relinked there (%s)" % (
+                        chk.get("relinked"), want, "; ".join("%s %s: %s" % (f.get("kind"), f.get("name"), f.get("why"))
+                                                            for f in (chk.get("relinkFailed") or [])[:3]) or "-"))
                 elif bad:
                     st.update(ready=False, reason="%d external file(s) do not resolve there: %s" % (
                         len(bad), ", ".join(x["name"] for x in bad[:5])))
@@ -1020,6 +1152,7 @@ class Router:
     def render_there(self, s, chunk, rec):
         self.ensure_setup(s)
         t = time.time()
+        self.tell({"chunk": dict(self._public(rec), state="rendering", ranOn=s.seat["name"])})
         remote_out, files = s.render(chunk, self.scene, self.prefix, self.job_timeout)
         rec["renderSeconds"] = round(time.time() - t, 1)
         if not files:
@@ -1110,10 +1243,132 @@ class Router:
             with self.mx:
                 self.inflight[s.seat["name"]] -= 1
 
-    @staticmethod
-    def _finish(rec, chk, t0):
+    def _finish(self, rec, chk, t0):
         rec["output"] = chk
         rec["seconds"] = round(time.time() - t0, 1)
         if not chk["ok"]:
             rec["problem"] = _why_bad(chk)
+        self.tell({"chunk": dict(self._public(rec), state="done" if chk["ok"] else "failed",
+                                 framesFound=chk["found"], framesExpected=chk["expected"])})
         return rec
+
+    @staticmethod
+    def _public(rec):
+        """A chunk's record as a status shows it: no private keys."""
+        return {k: v for k, v in rec.items() if not k.startswith("_") and k != "output"}
+
+
+# ------------------------------------------------------------------------------------------------ a detached run
+# A DETACHED RUN RETURNS A JOB ID AT ONCE (2026-12-02). A call ran until every chunk was done, so a long render held the
+# MCP call for its whole length (render_animation returns a job instead). detach=True starts the same run on a thread of
+# this process and answers with its job id; a status call (job_id) reads the phase, each chunk's state, route, where it
+# ran and its frames found, and the whole reply once it ends. The state is kept in memory and written, after every
+# change, to a JSON file under the temp folder, so a status asked of another process still answers - and a job whose
+# owning process is gone without finishing reads "lost", never "running" forever.
+JOB_ID = re.compile(r"^ro_\d{8}_\d{6}_[0-9a-f]{6}$")
+_JOBS = {}
+_JOBS_MX = threading.Lock()
+
+
+def jobs_dir():
+    return os.path.join(tempfile.gettempdir(), "mif_render_offload", "jobs")
+
+
+def _save_job(st):
+    d = jobs_dir()
+    os.makedirs(d, exist_ok=True)
+    tmp = os.path.join(d, "%s.json.tmp" % st["jobId"])
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(st, fh, default=str)
+    os.replace(tmp, os.path.join(d, "%s.json" % st["jobId"]))
+
+
+def _pid_alive(pid):
+    try:
+        import psutil
+        return psutil.pid_exists(int(pid))
+    except Exception:  # noqa: BLE001 - psutil missing or a bad pid: unknown, read as alive so nothing is called lost
+        return True
+
+
+def start_detached(blender, **kw):
+    """Start run(blender, **kw) on a thread; {ok, jobId, detached, state, statusFile} at once."""
+    job_id = "ro_%s_%s" % (time.strftime("%Y%m%d_%H%M%S"), uuid.uuid4().hex[:6])
+    st = {"jobId": job_id, "state": "running", "phase": "starting", "startedAt": time.time(), "pid": os.getpid(),
+          "chunks": [], "result": None}
+    with _JOBS_MX:
+        _JOBS[job_id] = st
+        _save_job(st)
+
+    def progress(ev):
+        with _JOBS_MX:
+            if ev.get("phase"):
+                st["phase"] = ev["phase"]
+            if ev.get("chunks") is not None:
+                st["chunks"] = ev["chunks"]
+            c = ev.get("chunk")
+            if c:
+                rows = [x for x in st["chunks"] if x.get("index") == c.get("index")]
+                if rows:
+                    rows[0].update(c)
+                else:
+                    st["chunks"].append(c)
+            _save_job(st)
+
+    def _go():
+        try:
+            res = run(blender, progress=progress, **kw)
+        except Exception as exc:  # noqa: BLE001 - a detached run must end in a state, never die silently
+            res = {"ok": False, "error": "the detached run raised %s: %s" % (type(exc).__name__, exc)}
+        with _JOBS_MX:
+            st["result"] = res
+            st["state"] = "done" if res.get("ok") else ("refused" if "NOTHING was rendered or sent" in str(
+                res.get("error") or "") else "failed")
+            st["phase"] = "finished"
+            st["endedAt"] = time.time()
+            for j in res.get("jobs") or []:
+                rows = [x for x in st["chunks"] if x.get("index") == j.get("index")]
+                row = rows[0] if rows else {}
+                row.update({k: j.get(k) for k in ("index", "frames", "route", "ranOn", "why", "abandoned")},
+                           state="done" if j["output"]["ok"] else "failed", framesFound=j["output"]["found"],
+                           framesExpected=j["output"]["expected"])
+                if not rows:
+                    st["chunks"].append(row)
+            _save_job(st)
+    threading.Thread(target=_go, name="render-offload-" + job_id, daemon=True).start()
+    return {"ok": True, "jobId": job_id, "detached": True, "state": "running",
+            "statusFile": os.path.join(jobs_dir(), "%s.json" % job_id),
+            "note": "rendering on a thread of this MCP server; bl_render_offload(job_id=%r) reads each chunk's route "
+                    "and frames, and the whole reply once it ends" % job_id}
+
+
+def job_status(job_id):
+    """The detached run's state: {ok, jobId, state running|done|failed|refused|lost, phase, chunks, counts, result}."""
+    if not isinstance(job_id, str) or not JOB_ID.match(job_id):
+        return {"ok": False, "error": "job_id is the id a detached bl_render_offload returned (ro_YYYYMMDD_HHMMSS_xxxxxx), "
+                                      "not %r." % (job_id,)}
+    with _JOBS_MX:
+        st = json.loads(json.dumps(_JOBS[job_id], default=str)) if job_id in _JOBS else None
+    if st is None:
+        try:
+            with open(os.path.join(jobs_dir(), "%s.json" % job_id), encoding="utf-8") as fh:
+                st = json.load(fh)
+        except (OSError, ValueError):
+            return {"ok": False, "error": "no detached render offload %s here (its status file is gone or unread)."
+                                          % job_id}
+        if st.get("state") == "running" and not _pid_alive(st.get("pid")):
+            st["state"] = "lost"
+            st["note"] = ("the process that ran it (pid %s) has ended without finishing it; frames already checked "
+                          "into the output folder stay there" % st.get("pid"))
+    counts = {}
+    for c in st.get("chunks") or []:
+        counts[c.get("state")] = counts.get(c.get("state"), 0) + 1
+    out = {"ok": True, "jobId": job_id, "state": st["state"], "phase": st.get("phase"),
+           "seconds": round((st.get("endedAt") or time.time()) - st["startedAt"], 1), "chunks": st.get("chunks") or [],
+           "chunkStates": counts, "result": st.get("result")}
+    if st.get("note"):
+        out["note"] = st["note"]
+    res = st.get("result") or {}
+    if st["state"] in ("failed", "refused", "lost") and (res.get("error") or st.get("note")):
+        out["warning"] = "the run %s: %s" % (st["state"], res.get("error") or st.get("note"))
+    return out

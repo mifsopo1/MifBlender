@@ -854,6 +854,9 @@ def op_list_worlds(params):
     rows = exclude_rows(rows, params)
     matched = len(rows)
     rows, extra = limit_rows(rows, params, "world(s)")
+    from .ops_common import empty_listing        # noqa: PLC0415 - the list ops' empty-result rule
+    extra.update(empty_listing("worlds", matched, len(bpy.data.worlds), present=bpy.data.worlds.keys(),
+                               filters={"nameExcludes": params.get("nameExcludes")}))
     return dict({"worlds": rows, "count": matched, "current": in_use}, **extra)
 
 

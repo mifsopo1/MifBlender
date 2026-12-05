@@ -372,6 +372,11 @@ def op_describe_op(params):
                        "keys are unknown here rather than absent. Unreadable part: %s"
                        % _unreadable_part(call.args[1] if len(call.args) > 1 else None, module))
 
+    # ONE ALIAS SET PER CONCEPT (ops_common.SPELLINGS, 2026-12-04): the op's own key for a file path or a frame range,
+    # and the other spellings it reads as that key (reported in argsRenamed). acceptedKeys keeps the canonical key only.
+    from .ops_common import spellings_of
+    out["spellings"] = spellings_of(name) or None
+
     notes = None
     if len(call.args) > 3:
         notes = _resolve(call.args[3], module)

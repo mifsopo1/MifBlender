@@ -1065,11 +1065,32 @@ def op_apply_pose_asset(params):
 _ASSET_KINDS = {"ACTION": "actions", "COLLECTION": "collections", "MATERIAL": "materials", "NODE_TREE": "node_groups",
                 "OBJECT": "objects", "WORLD": "worlds"}
 _MARK_KEYS = {"datablock", "kind", "catalog", "description", "tags", "clear", "preview", "author", "copyright",
-              "license", "removeTags"}
+              "license", "removeTags", "previewImage", "previewOnly"}
+
+
+def _preview_from(params):
+    """(how, path) from preview / previewImage: GENERATE, an image file's absolute path, or NONE."""
+    raw = take(params, "previewImage", default=None, kind=str)
+    gen = take_bool(params, "preview", default=False)
+    if raw is not None and gen:
+        raise MifOpError("preview true generates the preview and previewImage sets it from a file - pass one. NOTHING "
+                         "was changed.")
+    if raw is None:
+        return "GENERATE" if gen else "NONE"
+    full = os.path.abspath(bpy.path.abspath(raw))
+    if not os.path.isfile(full):
+        raise MifOpError("previewImage: no file at '%s' (read as %s). NOTHING was changed." % (raw, full))
+    return full
 
 
 def op_mark_asset(params):
-    """Mark (or clear) a datablock as an asset of the current file - see the MCP wrapper and tool help."""
+    """Mark (or clear) a datablock as an asset of the current file - see the MCP wrapper and tool help.
+
+    PREVIEWS (2026-12-02): preview only generated one, and only while marking. previewImage 'path.png' sets the
+    preview's pixels from an image file (the route create_pose_asset's thumbnail takes), and previewOnly true gives a
+    datablock its preview - generated or from the file - without marking it an asset. The reply's preview is the size
+    read back off ID.preview, previewCustom whether its pixels were set rather than rendered.
+    """
     reject_unknown(params, _MARK_KEYS, "mark_asset")
     name = take(params, "datablock", required=True, kind=str)
     kind = str(take(params, "kind", required=True, kind=str)).upper()
@@ -1083,11 +1104,26 @@ def op_mark_asset(params):
         raise MifOpError("'%s' is linked from %s - mark it in that file. NOTHING was changed."
                          % (name, idb.library.filepath))
     clear = take_bool(params, "clear", default=False)
+    how = _preview_from(params)
+    if take_bool(params, "previewOnly", default=False):
+        marking = [k for k in ("clear", "description", "tags", "catalog", "author", "copyright", "license", "removeTags")
+                   if params.get(k) is not None]
+        if marking:
+            raise MifOpError("previewOnly gives '%s' a preview without touching its asset mark; %s describe a mark. "
+                             "NOTHING was changed." % (name, ", ".join(marking)))
+        if how == "NONE":
+            raise MifOpError("previewOnly needs preview true (generate) or previewImage (a file). NOTHING was changed.")
+        size = _apply_thumbnail(idb, how)
+        pv = idb.preview
+        return {"datablock": idb.name, "kind": kind, "isAsset": idb.asset_data is not None, "preview": size,
+                "previewSource": "generated" if how == "GENERATE" else how,
+                "previewCustom": bool(pv.is_image_custom) if pv is not None else None,
+                "note": "the preview is stored with the datablock in the .blend; its asset mark was left as it was"}
     desc = take(params, "description", default=None, kind=str)
     tags = params.get("tags")
     if tags is not None and (not isinstance(tags, list) or any(not isinstance(t, str) or not t for t in tags)):
         raise MifOpError("tags is a list of words. NOTHING was changed.")
-    preview = take_bool(params, "preview", default=False)
+    preview = how != "NONE"
     # THE REST OF THE ASSET'S METADATA (2026-11-29): author, copyright and license sit beside description on
     # AssetMetaData on every build 3.6-5.2 (measured, bl_rna); removeTags takes tags off by name.
     meta = {k: take(params, k, default=None, kind=str) for k in ("author", "copyright", "license")}
@@ -1139,12 +1175,21 @@ def op_mark_asset(params):
     if cat is not None:
         made_cat = _write_catalog(cat)
         idb.asset_data.catalog_id = cat[0]
-    size = _apply_thumbnail(idb, "GENERATE") if preview else None
+    # THE PREVIEW IS TIMED (2026-12-02): asset_generate_preview renders the thumbnail where it is called (1.67 s on an
+    # idle 5.3.0, 0.86 s on 5.2.1), and a suite's 30 s call limit died on it twice with six sweeps running at once -
+    # previewSeconds says what it cost here. Measured 2026-12-02: the FIRST preview of a session is the cost (2.37 s on
+    # 3.6.23, 1.21 s on 5.2.1, 1.70 s on 5.3.0, idle), later ones 0.03-0.11 s.
+    import time as _time                                    # noqa: PLC0415
+    t_prev = _time.perf_counter()
+    size = _apply_thumbnail(idb, how) if preview else None
+    prev_s = round(_time.perf_counter() - t_prev, 3) if preview else None
     ad = idb.asset_data
     return {"datablock": idb.name, "kind": kind, "isAsset": ad is not None, "wasAsset": was,
             "fakeUser": bool(idb.use_fake_user), "catalogId": ad.catalog_id if ad.catalog_id.strip("0-") else None,
             "catalogPath": cat[1] if cat else None, "catalogCreated": made_cat,
             "description": ad.description or None, "tags": sorted(t.name for t in ad.tags), "preview": size,
+            "previewSeconds": prev_s,
+            "previewSource": None if how == "NONE" else "generated" if how == "GENERATE" else how,
             "author": ad.author or None, "copyright": ad.copyright or None, "license": ad.license or None,
             "tagsRemoved": sorted(drop) if drop else [],
             "note": "an asset of the CURRENT file shows in the asset browser's Current File library once saved; for "

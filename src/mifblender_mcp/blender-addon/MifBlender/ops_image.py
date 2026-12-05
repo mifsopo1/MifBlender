@@ -30,7 +30,7 @@ import os
 
 import bpy
 
-from .ops_common import (abs_output_path, remove_objects, MifOpError, assign_id_name, check_output_path, file_before, finite_floats, finite_int,
+from .ops_common import (set_data_colorspace, colorspace_interop_ids, colorspace_names, colorspace_interop, colorspace_set, abs_output_path, remove_objects, MifOpError, assign_id_name, check_output_path, file_before, finite_floats, finite_int,
                          reject_unknown, replaced_fields, take, take_bool, take_float, take_int)
 
 # formats a still image can be written in on this build: the Image.file_format enum without the movie containers
@@ -54,12 +54,14 @@ def _get_image(name, tail="NOTHING was changed."):
 
 
 def _colorspace_or_refuse(img, name, tail):
+    """By name, or (5.3+) by its interop id - see ops_common.colorspace_set."""
     try:
-        img.colorspace_settings.name = name
+        colorspace_set(img.colorspace_settings, name)
     except TypeError:
-        valid = [i.identifier for i in img.colorspace_settings.bl_rna.properties["name"].enum_items]
-        raise MifOpError("'%s' is not a colour space on this Blender. Available: %s. %s"
-                         % (name, ", ".join(valid), tail))
+        ids = colorspace_interop_ids(img.colorspace_settings)
+        raise MifOpError("'%s' is not a colour space on this Blender. Available: %s%s. %s"
+                         % (name, ", ".join(colorspace_names(img.colorspace_settings)),
+                            "; or an interop id: %s" % ", ".join(ids) if ids else "", tail))
 
 
 # --------------------------------------------------------------------------------------------- create_image
@@ -158,6 +160,7 @@ def op_create_image(params):
         "generatedType": img.generated_type,
         "color": [round(c, 6) for c in img.generated_color],
         "colorSpace": img.colorspace_settings.name,
+        "colorSpaceInteropId": colorspace_interop(img.colorspace_settings),
         "fakeUser": bool(img.use_fake_user),
         "users": img.users,
         "source": img.source,
@@ -233,6 +236,7 @@ def op_load_image(params):
         "absolutePath": os.path.abspath(bpy.path.abspath(img.filepath)),
         "source": img.source,
         "colorSpace": img.colorspace_settings.name,
+        "colorSpaceInteropId": colorspace_interop(img.colorspace_settings),
         "float": bool(img.is_float),
         "channels": int(img.channels),
         "fakeUser": bool(img.use_fake_user),
@@ -245,7 +249,51 @@ def op_load_image(params):
 
 # --------------------------------------------------------------------------------------------- save_image
 
-_SAVE_KEYS = ("image", "name", "filepath", "format", "colorDepth", "quality", "overwrite", "repoint")
+_SAVE_KEYS = ("image", "name", "filepath", "format", "colorDepth", "quality", "overwrite", "repoint", "codec")
+# OpenImageIO's spelling of each EXR codec, for the rewrite the 32-bit route needs (_exr_recompress)
+_OIIO_CODEC = {"NONE": "none", "RLE": "rle", "ZIPS": "zips", "ZIP": "zip", "PIZ": "piz", "PXR24": "pxr24", "B44": "b44",
+               "B44A": "b44a", "DWAA": "dwaa", "DWAB": "dwab", "HTJ2K": "htj2k"}
+
+
+def _exr_codecs():
+    return [i.identifier for i in bpy.types.ImageFormatSettings.bl_rna.properties["exr_codec"].enum_items]
+
+
+def _exr_recompress(path, codec):
+    """Rewrite a single-part EXR with another codec through the OpenImageIO module Blender bundles (2.4.15 in 3.6.23,
+    3.1.16 in 5.3.0): the pixels are read at their own type and written back unchanged. None when done, else why not.
+
+    ImageInput / ImageOutput, not ImageBuf: an ImageBuf reads through OIIO's shared image cache, which keeps the file
+    open, and the rename over it was refused (WinError 5, measured on 3.6.23)."""
+    try:
+        import OpenImageIO as oiio   # noqa: PLC0415
+    except ImportError:
+        return "this Blender has no OpenImageIO module to rewrite the file with"
+    inp = oiio.ImageInput.open(path)
+    if inp is None:
+        return "OpenImageIO could not open it: %s" % oiio.geterror()
+    try:
+        spec = oiio.ImageSpec(inp.spec())
+        if inp.seek_subimage(1, 0):
+            return "it has more than one part and only a single-part file is rewritten"
+        inp.seek_subimage(0, 0)
+        pixels = inp.read_image(0, 0, 0, spec.nchannels, spec.format)
+    finally:
+        inp.close()
+    if pixels is None:
+        return "OpenImageIO could not read its pixels"
+    spec.attribute("compression", _OIIO_CODEC[codec])
+    tmp = path + ".mifcodec.exr"
+    out = oiio.ImageOutput.create(tmp)
+    ok = out is not None and out.open(tmp, spec) and out.write_image(pixels)
+    if out is not None:
+        out.close()
+    if not ok:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        return "OpenImageIO could not write it: %s" % ((out.geterror() if out is not None else "") or oiio.geterror())
+    os.replace(tmp, path)
+    return None
 _EXT = {"PNG": ".png", "JPEG": ".jpg", "OPEN_EXR": ".exr", "OPEN_EXR_MULTILAYER": ".exr", "TARGA": ".tga",
         "TARGA_RAW": ".tga", "TIFF": ".tif", "BMP": ".bmp", "WEBP": ".webp", "HDR": ".hdr", "JPEG2000": ".jp2",
         "AVIF": ".avif"}
@@ -270,9 +318,20 @@ def op_save_image(params):
       colorDepth (int)       8 | 16 for PNG (16 needs a float image), 16 | 32 for OPEN_EXR (16, half float, for a float
                              Non-Color image only); default the image's own
       quality (int)          0-100, JPEG only
+      codec (str)            OPEN_EXR / OPEN_EXR_MULTILAYER: the build's exr codecs (ZIP, PIZ, DWAA, NONE, ...);
+                             default ZIP, a factory scene's own. Read back from the written header (codecWritten)
       overwrite (bool)       default true; false refuses a path that exists. A replaced file is reported.
       repoint (bool)         default true: the datablock now reads the file (source FILE, not dirty); false writes a
                              copy and leaves it as it was
+    A tiled (UDIM) image (2026-12-02) needs <UDIM> in the file name and is written one file per tile; the reply's files
+    lists them and bytes is their sum (it used to answer "no file at ...<UDIM>..." after Blender had written them).
+
+    THE EXR CODEC (2026-12-02): every EXR this wrote was uncompressed. The half-float route renders through a scratch
+    scene from scenes.new, whose exr_codec is NONE (a factory startup scene's is ZIP), and Image.save on the 32-bit
+    route writes NONE too - nothing in Image's API names a codec (measured with list_exr_layers on 3.6.23 and 5.3.0).
+    codec now picks it, default ZIP: the half-float route sets the scratch scene's exr_codec, the 32-bit route rewrites
+    the single-part file it wrote through Blender's bundled OpenImageIO with the pixels unchanged. codecWritten is read
+    off the written file's header; a codec that could not be applied is said in codecNote, never reported as applied.
     """
     reject_unknown(params, _SAVE_KEYS, "save_image")
     tail = "NOTHING was written."
@@ -295,6 +354,16 @@ def op_save_image(params):
     quality = take_int(params, "quality", default=None)
     overwrite = take_bool(params, "overwrite", default=True)
     repoint = take_bool(params, "repoint", default=True)
+    codec = take(params, "codec", default=None, kind=str)
+    if codec is not None:
+        codec = str(codec).upper()
+        if fmt not in ("OPEN_EXR", "OPEN_EXR_MULTILAYER"):
+            raise MifOpError("codec is an EXR's compression; %s has none. %s" % (fmt, tail))
+        if codec not in _exr_codecs():
+            raise MifOpError("codec '%s' is not an EXR codec on Blender %s. Available: %s. %s"
+                             % (codec, bpy.app.version_string, ", ".join(_exr_codecs()), tail))
+    elif fmt in ("OPEN_EXR", "OPEN_EXR_MULTILAYER"):
+        codec = "ZIP"
     if quality is not None:
         if fmt != "JPEG":
             raise MifOpError("quality is JPEG's; %s ignores it. %s" % (fmt, tail))
@@ -331,7 +400,22 @@ def op_save_image(params):
                                 "an 8-bit PNG of a float image would round every value", tail))
     elif depth is not None:
         raise MifOpError("colorDepth applies to PNG and OPEN_EXR; %s is written at its own depth. %s" % (fmt, tail))
-    before = file_before(resolved)
+    # A TILED (UDIM) IMAGE IS ONE FILE PER TILE (2026-12-02): Blender writes each tile to the path with <UDIM> replaced
+    # by its number, and this op then looked for a file named '...<UDIM>...' and reported nothing written. The tiles'
+    # files are what is checked, measured and reported.
+    files = [resolved]
+    if img.source == "TILED":
+        if "<UDIM>" not in os.path.basename(resolved):
+            raise MifOpError("'%s' is a tiled (UDIM) image, written one file per tile: put <UDIM> in the file name "
+                             "('//tex/body.<UDIM>.png'). %s" % (img.name, tail))
+        if route != "save":
+            raise MifOpError("a half-float EXR is written through a render of the image, which takes one tile; save a "
+                             "tiled image at colorDepth 32. %s" % tail)
+        files = [resolved.replace("<UDIM>", str(t.number)) for t in img.tiles]
+        there = [f for f in files if os.path.exists(f)]
+        if there and not overwrite:
+            raise MifOpError("%s exist(s) and overwrite is false. %s" % (", ".join(there), tail))
+    before = file_before(files[0])
     if before is not None and not overwrite:
         raise MifOpError("'%s' exists and overwrite is false. %s" % (resolved, tail))
     folder = os.path.dirname(resolved)
@@ -378,6 +462,7 @@ def op_save_image(params):
                 ims.file_format = fmt
                 ims.color_depth = str(depth)
                 ims.color_mode = "RGBA" if img.depth in (32, 128) else "RGB"
+                ims.exr_codec = codec
                 sc.view_settings.view_transform = "Standard"
                 sc.view_settings.look = "None"
                 img.save_render(filepath=resolved, scene=sc)
@@ -394,7 +479,7 @@ def op_save_image(params):
         except TypeError:
             pass
         raise MifOpError("Blender could not write '%s': %s. %s" % (resolved, exc, tail))
-    if not os.path.isfile(resolved):
+    if not all(os.path.isfile(f) for f in files):
         # THE PATH PUT BACK, as the except above does: on the repoint route filepath_raw already pointed at the missing
         # file, and nothing restored it (found 2026-10-25). The source too where this op set it (the render route); on
         # the save route Blender set it, and putting GENERATED back would regenerate the pixels from the fill colour.
@@ -407,20 +492,49 @@ def op_save_image(params):
             if route != "save" and img.source != state[2]:
                 img.source = state[2]
         raise MifOpError("Blender reported the save done and no file is at '%s'. Nothing was written%s."
-                         % (resolved, "; the image's path was put back" if repoint else ""))
+                         % (next(f for f in files if not os.path.isfile(f)),
+                            "; the image's path was put back" if repoint else ""))
+    codec_written, codec_note = None, None
+    if codec is not None:
+        from .ops_file4 import _exr_headers   # noqa: PLC0415 - the one EXR header reader
+        from .ops_file4 import _exr_value     # noqa: PLC0415
+
+        def _written():
+            got = set()
+            for f in files:
+                _flags, parts = _exr_headers(f, tail)
+                got |= {str(_exr_value(*p["compression"])) for p in parts if "compression" in p}
+            return sorted(got)
+        got = _written()
+        if got != [codec] and route == "save":
+            why = next((w for w in (_exr_recompress(f, codec) for f in files) if w), None)
+            if why:
+                codec_note = "the file was written %s and not rewritten as %s: %s" % ("/".join(got), codec, why)
+            else:
+                got = _written()
+                if repoint:
+                    img.reload()
+        codec_written = got[0] if len(got) == 1 else got
+        if codec_note is None and got != [codec]:
+            codec_note = "%s was asked and the file's header says %s" % (codec, "/".join(got))
     out = {
         "image": img.name,
         "file": resolved,
-        "bytes": os.path.getsize(resolved),
+        "bytes": sum(os.path.getsize(f) for f in files),
+        **({"files": files} if img.source == "TILED" else {}),
         "format": fmt,
         "colorDepth": depth,
         "quality": quality,
         "route": route,
+        "codec": codec,
+        "codecWritten": codec_written,
+        **({"codecNote": codec_note} if codec_note else {}),
         "repointed": repoint,
         "source": img.source,
         "filepath": img.filepath if repoint else None,
         "dirty": bool(img.is_dirty),
         "colorSpace": img.colorspace_settings.name,
+        "colorSpaceInteropId": colorspace_interop(img.colorspace_settings),
     }
     out.update(replaced_fields(before))
     if not repoint:
@@ -564,6 +678,7 @@ def op_derive_image_map(params):
                      "invert": invert, "flipGreen": flip if kind == "NORMAL" else None,
                      "range": rng if kind == "SPECULAR" else None},
         "colorSpace": img.colorspace_settings.name,
+        "colorSpaceInteropId": colorspace_interop(img.colorspace_settings),
         "saved": saved,
         "note": ("green up (Blender's convention)" if kind == "NORMAL" and not flip else
                  "green down (DirectX)" if kind == "NORMAL" else None),
@@ -895,7 +1010,7 @@ def op_resize_image(params):
 
     old_cs = img.colorspace_settings.name
     if cs is not None:
-        img.colorspace_settings.name = cs
+        colorspace_set(img.colorspace_settings, cs)
     img.scale(size[0], size[1])
     saved = None
     if resolved is not None:
@@ -908,7 +1023,8 @@ def op_resize_image(params):
     if pack:
         img.pack()
     out = {"image": img.name, "sizeBefore": before, "sizeAfter": [int(img.size[0]), int(img.size[1])],
-           "colorSpace": img.colorspace_settings.name, "packed": bool(getattr(img, "packed_file", None)),
+           "colorSpace": img.colorspace_settings.name,
+           "colorSpaceInteropId": colorspace_interop(img.colorspace_settings), "packed": bool(getattr(img, "packed_file", None)),
            "file": resolved, "format": fmt, "readBack": None}
     if saved is not None:
         out.update({k: saved[k] for k in ("bytes", "overwrote", "replacedBytes", "replacedModified") if k in saved})
@@ -1084,6 +1200,7 @@ def op_create_udim_image(params):
                    "file": pattern.replace("<UDIM>", str(t.number))} for t in img.tiles],
         "copied": copied,
         "colorSpace": img.colorspace_settings.name,
+        "colorSpaceInteropId": colorspace_interop(img.colorspace_settings),
         "fakeUser": bool(img.use_fake_user),
         "wired": wired,
         "note": "a UV map reaches tile 1002 at u 1-2, 1011 at v 1-2; a face whose UVs stay in 0-1 reads tile 1001 only",
@@ -2603,7 +2720,7 @@ def op_spray_text_art(params):
         cimg.use_fake_user = True
         rimg = bpy.data.images.new(base + "_Reveal", w, h, alpha=True, float_buffer=True)
         made.append(rimg)
-        rimg.colorspace_settings.name = "Non-Color"
+        set_data_colorspace(rimg.colorspace_settings)
         rimg.alpha_mode = "CHANNEL_PACKED"
         rimg.pixels.foreach_set(rev_px.ravel())
         rimg.update()
@@ -2803,7 +2920,7 @@ def _write_data_image(np, name, rgba, has_alpha, filepath, fmt, depth, overwrite
 def _read_back(np, path, chans):
     probe = bpy.data.images.load(path, check_existing=False)
     try:
-        probe.colorspace_settings.name = "Non-Color"
+        set_data_colorspace(probe.colorspace_settings)
         px = _pixels_of(np, probe)
         return {"size": [int(probe.size[0]), int(probe.size[1])],
                 "channels": {c: _stats(np, px[..., _CHANNELS.index(c)]) for c in chans}}
@@ -3288,6 +3405,8 @@ def op_image_stats(params):
         img = loaded
     else:
         img = _get_image(name, tail)
+    tile_file, tile_read = None, None
+    shown = img.name
     try:
         tile = params.get("tile")
         if tile is not None:
@@ -3296,7 +3415,32 @@ def op_image_stats(params):
             if not any(t.number == tile for t in img.tiles):
                 raise MifOpError("'%s' has no tile %r (it has %s). %s"
                                  % (img.name, tile, [t.number for t in img.tiles], tail))
-            img.tiles.active = next(t for t in img.tiles if t.number == tile)
+            # A TILE'S OWN PIXELS (FOUND 2026-11-29, fixed 2026-12-02): this set tiles.active and read Image.pixels, which
+            # reaches the first tile whatever tile is active - tile 1002 (8 x 8 green) answered 16 x 16 and red, tile
+            # 1001's. Any other tile is read from its own file (the <UDIM> path with its number), loaded and removed
+            # again; a tile with no file, or an image with unsaved changes, is refused by name.
+            tile_read = "Image.pixels (the first tile)"
+            if tile != img.tiles[0].number:
+                raw_path = img.filepath_raw or img.filepath
+                full = os.path.abspath(bpy.path.abspath(raw_path, library=img.library)) if raw_path else ""
+                tpath = full.replace("<UDIM>", str(tile)) if "<UDIM>" in full else ""
+                why = None
+                if not tpath:
+                    why = "the image has no <UDIM> file path"
+                elif img.is_dirty:
+                    why = "the image has unsaved changes, so its files may not hold what is in memory"
+                elif not os.path.isfile(tpath):
+                    why = "no file at %s" % tpath
+                if why:
+                    raise MifOpError("tile %d of '%s' cannot be read: Python's Image.pixels reaches the first tile (%d) "
+                                     "only, so another tile is read from its own file, and %s. save_image the image to "
+                                     "a <UDIM> path first. %s" % (tile, img.name, img.tiles[0].number, why, tail))
+                tile_file = bpy.data.images.load(tpath, check_existing=False)
+                try:
+                    tile_file.colorspace_settings.name = img.colorspace_settings.name
+                except TypeError:
+                    pass
+                img, tile_read = tile_file, "its own file, %s" % tpath
         w, h = int(img.size[0]), int(img.size[1])
         if not w or not h:
             raise MifOpError("'%s' has no pixels (size %dx%d; source %s, file %s). %s"
@@ -3328,7 +3472,7 @@ def op_image_stats(params):
                                  % ("UVs of '%s'" % obj_ref if obj_ref else "mask '%s'" % mask_ref, img.name, tail))
             cover_out.update(coveredShare=round(covered / float(w * h), 6), texels=covered,
                              note="every share, mean and check below is over the covered texels only")
-        out = {"image": img.name, "size": [w, h], "channels": nch, "isFloat": bool(img.is_float),
+        out = {"image": shown, "size": [w, h], "channels": nch, "isFloat": bool(img.is_float),
                "colorspace": img.colorspace_settings.name, "source": img.source,
                "valuesNote": "as stored: an 8-bit sRGB texture reads its encoded values, a float image linear ones",
                "stats": {}}
@@ -3426,10 +3570,14 @@ def op_image_stats(params):
                 warn.append("PBR %s: %s" % (role, ", ".join(out["pbr"]["warnings"])))
         if warn:
             out["warning"] = "; ".join(warn)
+        if tile_read is not None:
+            out["tile"], out["tileRead"] = tile, tile_read
         return out
     finally:
         if loaded is not None:
             bpy.data.images.remove(loaded)
+        if tile_file is not None:
+            bpy.data.images.remove(tile_file)
 
 
 def _read_pixels_of(ref, tail):
@@ -3776,7 +3924,7 @@ def op_compose_maps(params):
         im = bpy.data.images.new(name, width=w, height=h, alpha=False)
         try:
             try:
-                im.colorspace_settings.name = cs
+                colorspace_set(im.colorspace_settings, cs)
             except TypeError:
                 pass
             im.pixels.foreach_set(rgba.ravel())

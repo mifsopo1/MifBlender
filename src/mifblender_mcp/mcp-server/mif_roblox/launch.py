@@ -1599,6 +1599,67 @@ def test_logs(own, since, log_dir=None, max_lines=400):
     return sorted(out, key=lambda r: r["first"] or 0)
 
 
+def _edit_log(pid, since=None, log_dir=None):
+    """The log file of edit Studio pid: the newest *_Studio_*.log whose UIThreadNotifier line names that pid (the file
+    name's hex id is not the pid). since (UTC seconds) skips older files. None when not found."""
+    d = log_dir or LOG_DIR
+    try:
+        names = [os.path.join(d, n) for n in os.listdir(d) if n.endswith(".log") and "_Studio_" in n]
+    except OSError:
+        return None
+    want = "Constructing UIThreadNotifier for process '%d'" % int(pid)
+    for p in sorted(names, key=lambda q: os.path.getmtime(q) if os.path.exists(q) else 0, reverse=True):
+        try:
+            if since and os.path.getmtime(p) < since - 5:
+                break
+            with open(p, "rb") as fh:
+                head = fh.read(256 << 10).decode("utf-8", "replace")
+        except OSError:
+            continue
+        if want in head and "-task StartServer" not in head[:6000] and "-task StartClient" not in head[:6000]:
+            return p
+    return None
+
+
+_SAVED = re.compile(r"^(\S+?)Z,.*\[FLog::CreatorOutput\] Saved to '(.+)'\s*$")
+_CLEARED = re.compile(r"^(\S+?)Z,.*\[FLog::CloseDataModel\] Clearing ChangeHistoryService -- (\d+) waypoints")
+
+
+def saves_from_log(pid, since=None, log_dir=None):
+    """When edit Studio pid last saved its place to a local file, read from its own log (measured on 0.748, RB2769: a
+    save writes "[FLog::CreatorOutput] Saved to '<path>'", whoever pressed it - the person's Ctrl+S, the File menu or the
+    built-in MCP save), and the waypoint counts Studio logged closing a place ("Clearing ChangeHistoryService -- N
+    waypoints"). {read, log, saves, lastSavedUtc, lastSavedAt (local), savedPath, closes: [{utc, waypoints}]}; read is
+    False with why when the log is not found. Never raises."""
+    if since is None:
+        since = _proc_start(pid) or time.time() - 2 * 86400   # its log was made after it started; a gone pid: 2 days
+    p = _edit_log(pid, since=since, log_dir=log_dir)
+    if not p:
+        return {"read": False, "why": "no Studio log names pid %s in %s" % (pid, log_dir or LOG_DIR)}
+    try:
+        with open(p, "rb") as fh:
+            text = fh.read(64 << 20).decode("utf-8", "replace")
+    except OSError as exc:
+        return {"read": False, "log": p, "why": str(exc)}
+    saves, closes = [], []
+    for line in text.splitlines():
+        if "Saved to '" in line:
+            m = _SAVED.match(line)
+            if m:
+                saves.append((_utc(m.group(1)), m.group(2)))
+        elif "Clearing ChangeHistoryService" in line:
+            m = _CLEARED.match(line)
+            if m:
+                closes.append({"utc": _utc(m.group(1)), "waypoints": int(m.group(2))})
+    out = {"read": True, "log": p, "saves": len(saves), "lastSavedUtc": None, "lastSavedAt": None, "savedPath": None,
+           "closes": closes}
+    if saves:
+        t, path = saves[-1]
+        out.update(lastSavedUtc=t, savedPath=path,
+                   lastSavedAt=time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(t)) if t else None)
+    return out
+
+
 def probe_result_from_log(server, nonce=None):
     """The probe's result as its server printed it (MIFPROBE_RESULT i/n parts, plugin 0.16.6), or None. With nonce, only
     a result that carries that nonce (plugin 0.17.4), or none at all (an older plugin), is taken."""

@@ -1432,10 +1432,71 @@ def _pow2(n):
     return isinstance(n, int) and n > 0 and (n & (n - 1)) == 0
 
 
-def island_check(T, folder="", max_assets=2000, max_meshes=300, max_textures=300):
+def experimental_features(project_json, uplugin_json=None, path=""):
+    """The experimental flags a project file records, as one island_check row. MEASURED 2026-12-02 on disk (a 43.10
+    project, fileVersion 15, read only): the .uefnproject holds them under dataSets.experimental, one object per
+    feature with boolean fields (DefaultPawn.bUseDefaultCharacter, sceneGraph.bIsSceneGraphSystemAllowed and
+    bEnableOneFilePerEntity, pythonExperimental.bEnablePythonForProject) beside an integer "version"; the root
+    .uplugin beside it carries EnableSceneGraph. NOT MEASURED: the values a blank project starts with, and which of
+    these flags the editor's publish validation refuses - so a flag that is on is a warn naming it, never a fail, and
+    a flag that is off is never called safe."""
+    j = project_json if isinstance(project_json, dict) else {}
+    exp = (j.get("dataSets") or {}).get("experimental") if isinstance(j.get("dataSets"), dict) else None
+    if not isinstance(exp, dict):
+        return {"check": "experimentalFeatures", "status": "notChecked", "project": path or None,
+                "detail": "the project file has no dataSets.experimental object (fileVersion %s), the place the "
+                          "measured 43.10 layout keeps them" % j.get("fileVersion")}
+    flags, other = [], {}
+    for feature, body in sorted(exp.items()):
+        if isinstance(body, dict):
+            for k, v in sorted(body.items()):
+                if isinstance(v, bool):
+                    flags.append({"feature": feature, "field": k, "value": v, "file": ".uefnproject"})
+                else:
+                    other["%s.%s" % (feature, k)] = v
+        elif feature != "version":
+            other[feature] = body
+    up = uplugin_json if isinstance(uplugin_json, dict) else {}
+    for k, v in sorted(up.items()):
+        if k.lower().startswith("enable") and k not in ("EnabledByDefault", "EnableVerseAssetReflection")                 and isinstance(v, bool):
+            flags.append({"feature": "plugin", "field": k, "value": v, "file": ".uplugin"})
+    on = [f for f in flags if f["value"]]
+    return {"check": "experimentalFeatures", "status": "warn" if on else "pass" if flags else "notChecked",
+            "count": len(on), "on": on, "off": [f for f in flags if not f["value"]] or None,
+            "otherFields": other or None, "project": path or None, "experimentalVersion": exp.get("version"),
+            "detail": "the flags the project file records under dataSets.experimental (and the root plugin's Enable "
+                      "fields); a flag that is on is named for the person to check against the editor's publish "
+                      "validation, which decides - which of them it refuses is not measured yet"
+                      if flags else "dataSets.experimental holds no boolean flag"}
+
+
+def _project_files(root, project):
+    """(.uefnproject path, its JSON, the root .uplugin's JSON) for island_check, or (None, None, searched)."""
+    pfile, searched = project_file(root, project)
+    if not pfile:
+        return None, None, None, searched
+    try:
+        with open(pfile, encoding="utf-8-sig") as fh:
+            pj = json.load(fh)
+    except (OSError, ValueError) as e:
+        return pfile, {"_unreadable": str(e)[:200]}, None, searched
+    up = None
+    roots = [pl.get("name") for pl in pj.get("plugins") or [] if isinstance(pl, dict) and pl.get("bIsRoot")]
+    if roots and isinstance(roots[0], str):
+        upath = os.path.join(os.path.dirname(pfile), roots[0] + ".uplugin")
+        try:
+            with open(upath, encoding="utf-8-sig") as fh:
+                up = json.load(fh)
+        except (OSError, ValueError):
+            up = None
+    return pfile, pj, up, searched
+
+
+def island_check(T, folder="", max_assets=2000, max_meshes=300, max_textures=300, project=""):
     """One table before the person publishes: asset validation, LOD0 vertices, single-LOD meshes, texture streaming
-    and size, the memory lines in the editor's log, and what only the editor decides (notChecked). Read only: every
-    step goes through T.read, which refuses a write before it is sent."""
+    and size, the memory lines in the editor's log, the experimental flags the project file records, and what only
+    the editor decides (notChecked). Read only: every step goes through T.read, which refuses a write before it is
+    sent; the project file is read on disk."""
     for k, v in (("max_assets", max_assets), ("max_meshes", max_meshes), ("max_textures", max_textures)):
         if isinstance(v, bool) or not isinstance(v, int) or not 1 <= v <= 20000:
             raise StepError("refused", "%s must be an integer 1-20000" % k)
@@ -1547,11 +1608,27 @@ def island_check(T, folder="", max_assets=2000, max_meshes=300, max_textures=300
                    "detail": "UEFN calculates the publishing memory from cooked data and no tool answers it; the "
                              "editor log's lines that mention memory are returned as they are, for the person to read "
                              "(the line's own format is not measured yet)"})
+    # 5. experimental flags: no Epic tool lists them; the project file on disk records them (measured 2026-12-02).
+    try:
+        mount = "" if project else (T.content_root() or "")
+    except StepError:
+        mount = ""
+    pfile, pj, up, searched = _project_files(mount, project)
+    if not pfile:
+        checks.append({"check": "experimentalFeatures", "status": "notChecked", "searched": searched or None,
+                       "detail": "the open project's .uefnproject was not found by its content root's mount; pass "
+                                 "project with its folder"})
+    elif "_unreadable" in (pj or {}):
+        checks.append({"check": "experimentalFeatures", "status": "notChecked", "project": pfile,
+                       "detail": "the project file does not read as JSON: %s" % pj["_unreadable"]})
+    else:
+        checks.append(experimental_features(pj, up, pfile))
     not_checked = [
         {"check": "heaviestAssetsByMemory", "why": "the per-asset memory breakdown comes from the cook, and no tool "
                                                    "answers it"},
-        {"check": "experimentalFeatures", "why": "no Epic tool lists the project's experimental features; the "
-                                                 "editor's own publish validation decides"},
+        {"check": "experimentalFeaturesBlocking", "why": "which experimental flag the editor's publish validation "
+                                                         "refuses is not measured; experimentalFeatures names the "
+                                                         "ones that are on"},
         {"check": "propertyOverridesOffAllowList", "why": "no tool lists a level's property overrides against UEFN's "
                                                           "allow-list; uefn_set_property refuses one before it is "
                                                           "written"},
@@ -2175,7 +2252,9 @@ def ui_build(T, folder, name, tree, fields=None, parent_class="/Script/UMG.UserW
     out = {"widgetBlueprint": wbp, "compiled": compiled, "tree": tree_back, "refusedClasses": refused or None,
            "skipped": sorted(skipped - {r["widget"] for r in refused}) or None, "verseFields": list(listed.values())
            or None, "bindings": bound or None, "connections": crow or None, "saved": False, "mismatch": bad,
-           "notBuilt": {"verseSnippet": "the Verse that shows the widget and sets its fields is not generated yet",
+           "notBuilt": {"verseSnippet": "not written here: save the blueprint and run uefn_verse_build so UEFN writes its "
+                                       "Verse class into the Assets digest, then uefn_ui_verse_scaffold with "
+                                       "widget_blueprint writes the device that shows it and sets its fields",
                         "animations": "not made here; uefn_ui_animate adds them to this blueprint",
                         "update": "this makes a new Widget Blueprint; uefn_ui_edit edits an existing one"}}
     if render:

@@ -24,7 +24,7 @@ import time
 
 import bpy
 
-from .ops_common import (MifOpError, remove_objects, caller_deadline, check_output_path, check_writable_dir, finite_float, get_object,
+from .ops_common import (set_data_colorspace, MifOpError, remove_objects, caller_deadline, check_output_path, check_writable_dir, finite_float, get_object,
                          reject_unknown, take, take_bool, take_float, take_int)
 
 _KEYS = ("object", "detail", "build", "types", "folder", "pattern", "width", "height", "samples", "margin", "uvLayer",
@@ -236,7 +236,7 @@ def _load(path):
     im = bpy.data.images.load(path, check_existing=False)
     try:
         try:
-            im.colorspace_settings.name = "Non-Color"
+            set_data_colorspace(im.colorspace_settings)
         except TypeError:
             pass
         w, h = int(im.size[0]), int(im.size[1])

@@ -908,7 +908,7 @@ def op_add_particles(params):
         try:
             if _settings is not None and _settings.users == 0:
                 bpy.data.particles.remove(_settings)
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - cleanup before the refusal is raised: it must not mask that refusal
             pass
         raise MifOpError(str(exc).replace("The system WAS created.",
                                           "The system was removed again, NOTHING was "
@@ -961,6 +961,8 @@ def op_list_particles(params):
         out.append(row)
     total = len(out)
     out, extra = limit_rows(out, params, "particle system(s)", excludes=False)
+    from .ops_common import empty_listing        # noqa: PLC0415 - the list ops' empty-result rule
+    extra.update(empty_listing("particle systems", total, total))
     return dict({"object": obj.name, "systems": out, "count": total}, **extra)
 
 
@@ -1110,6 +1112,8 @@ def _edit_guides(obj, psys, params):
         centers.append(Vector((-c.x, c.y, c.z)))
         dirs.append(Vector((-dirs[0].x, dirs[0].y, dirs[0].z)) if dirs[0] is not None else None)
     writes, longest = [], 0.0
+    tip_step = 2 ** pev.settings.display_step
+    apart = 0.0
     for i, (p_orig, p_ev) in enumerate(zip(psys.particles, pev.particles)):
         pts = [Vector(k.co_object(ev, evmod, p_ev)) for k in p_ev.hair_keys]
         start = [Vector(p) for p in pts]
@@ -1125,34 +1129,54 @@ def _edit_guides(obj, psys, params):
         if hit:
             moves = [((mw @ a) - (mw @ b)).length for a, b in zip(pts, start)]
             if max(moves) > 1e-9:
-                writes.append((i, pts, start[-1]))
+                drawn_tip = Vector(pev.co_hair(ev, particle_no=i, step=tip_step))
+                apart = max(apart, (drawn_tip - mw @ start[-1]).length)
+                writes.append((i, pts, start[-1], drawn_tip))
                 longest = max(longest, max(moves))
-    for i, pts, _tip in writes:
+    for i, pts, _tip, _drawn in writes:
         p_orig, p_ev = psys.particles[i], pev.particles[i]
         for k, co in zip(p_orig.hair_keys, pts):
             k.co_object_set(ev, evmod, p_ev, co)
     obj.update_tag()
     bpy.context.view_layer.update()
-    # READ BACK off the evaluated hair, not echoed: each moved guide's tip where it now is.
+    # READ BACK off the evaluated hair, not echoed: each moved guide's tip WHERE IT IS DRAWN, through
+    # ParticleSystem.co_hair (world space, the last step of the strand's path). 2026-12-02: this read HairKey.co_object,
+    # which is the space co_object_set writes in but not where a disconnected strand is drawn - measured on 3.6.23,
+    # 5.2.1 and 5.3.0, after disconnect_hair co_object kept each key where it was while the drawn strands (co_hair, and
+    # the mesh modifier_convert makes of them, vertex for vertex) stood somewhere else, so a groom of disconnected hair
+    # reported tips it is not at. The drawn tip is compared by its MOVE: the planned displacement's length against the
+    # drawn tip's, which holds in both spaces (one rigid map per strand); for connected hair the two spaces agree and the
+    # drawn tip must also sit on the planned one.
     deps = bpy.context.evaluated_depsgraph_get()
     ev = obj.evaluated_get(deps)
     pev = ev.particle_systems[idx]
-    evmod = ev.modifiers[mod_name]
+    connected = not psys.is_global_hair
     rows, worst = [], 0.0
-    for i, pts, tip in writes:
-        p_ev = pev.particles[i]
-        now = Vector(p_ev.hair_keys[-1].co_object(ev, evmod, p_ev))
-        worst = max(worst, (now - pts[-1]).length)
+    for i, pts, tip, drawn_before in writes:
+        now = Vector(pev.co_hair(ev, particle_no=i, step=tip_step))
+        planned = ((mw @ pts[-1]) - (mw @ tip)).length
+        worst = max(worst, abs((now - drawn_before).length - planned))
+        if connected:
+            worst = max(worst, (now - mw @ pts[-1]).length)
         if len(rows) < 8:
-            rows.append({"guide": i, "tipBefore": [round(v, 5) for v in (mw @ tip)],
-                         "tipAfter": [round(v, 5) for v in (mw @ now)]})
-    return {"object": obj.name, "system": psys.name, "tool": plan["tool"], "guides": len(psys.particles),
+            rows.append({"guide": i, "tipBefore": [round(v, 5) for v in drawn_before],
+                         "tipAfter": [round(v, 5) for v in now], "tipMoved": round((now - drawn_before).length, 6),
+                         "tipMovePlanned": round(planned, 6)})
+    out = {"object": obj.name, "system": psys.name, "tool": plan["tool"], "guides": len(psys.particles),
             "keysPerGuide": len(psys.particles[0].hair_keys) if len(psys.particles) else 0,
             "guidesMoved": len(writes), "longestDisplacement": round(longest, 6), "symmetry": plan["symmetry"],
-            "tips": rows, "readBackMatches": worst < 1e-4,
+            "tips": rows, "readBackMatches": worst < 1e-4, "readBackWorst": round(worst, 7),
             "edited": bool(psys.is_edited),
             "editNote": ("the guides are edited now (is_edited): a later change to the count, the hair length or the "
-                         "emission regenerates them and drops the edit - Blender's own rule for groomed hair.")}
+                         "emission regenerates them and drops the edit - Blender's own rule for groomed hair."),
+            "connected": connected, "tipsReadFrom": "co_hair (where each strand is drawn, world space)"}
+    if not connected:
+        out["drawnApart"] = round(apart, 6)
+        out["disconnectedNote"] = ("the hair is disconnected (is_global_hair): the brush reaches each key where "
+                                   "HairKey.co_object puts it, which is the space Blender writes a groom in, and the "
+                                   "strand is drawn up to drawnApart m from there; the tips above are where it is drawn. "
+                                   "particle_hair_connect connect:true puts the roots back on the surface.")
+    return out
 
 
 

@@ -66,9 +66,57 @@ def _no(error, **kw):
     return dict({"ok": False, "ran": False, "error": error}, **kw)
 
 
-_num, _vec, _r = DM._num, DM._vec, DM._r
-_add, _sub, _mul, _dot, _len, _unit, _cross = DM._add, DM._sub, DM._mul, DM._dot, DM._len, DM._unit, DM._cross
-_col, _rot_cols = DM._col, DM._rot_cols
+# domain_motion's vector helpers, looked up at call time: imported first, domain_motion is still half-made while this
+# module loads (through tools.py), so binding them at import raised AttributeError.
+
+
+def _num(*a, **kw):
+    return DM._num(*a, **kw)
+
+
+def _vec(*a, **kw):
+    return DM._vec(*a, **kw)
+
+
+def _r(*a, **kw):
+    return DM._r(*a, **kw)
+
+
+def _add(*a, **kw):
+    return DM._add(*a, **kw)
+
+
+def _sub(*a, **kw):
+    return DM._sub(*a, **kw)
+
+
+def _mul(*a, **kw):
+    return DM._mul(*a, **kw)
+
+
+def _dot(*a, **kw):
+    return DM._dot(*a, **kw)
+
+
+def _len(*a, **kw):
+    return DM._len(*a, **kw)
+
+
+def _unit(*a, **kw):
+    return DM._unit(*a, **kw)
+
+
+def _cross(*a, **kw):
+    return DM._cross(*a, **kw)
+
+
+def _col(*a, **kw):
+    return DM._col(*a, **kw)
+
+
+def _rot_cols(*a, **kw):
+    return DM._rot_cols(*a, **kw)
+
 
 
 def _int(x, lo, hi):
@@ -1122,6 +1170,83 @@ def thermal_pass(hs, talus_deg, rate, fixed, diagonal=True):
     return out, moved
 
 
+HYDRAULIC_EVAPORATION = 0.5      # of the standing water lost after each pass, so rain does not pile up for ever
+
+
+def hydraulic_pass(hs, water, sed, rain, capacity, rate, fixed, diagonal=True):
+    """One hydraulic erosion pass over [x][z] drawn heights in studs, with water and suspended sediment per column
+    (same shape; 0 where there is no ground). Rain falls on every column that may change; water flows to lower
+    neighbours by the drop of their water surfaces, at most half the largest drop and never more than the column holds,
+    carrying its share of the sediment; a column whose outflow can carry more than it holds (capacity x outflow x the
+    tangent of its steepest ground drop) cuts rate of the shortfall from its ground, no deeper than half that drop, and
+    one that holds more drops rate of the excess; then HYDRAULIC_EVAPORATION of the water dries. fixed(i, k) columns and
+    columns with no ground neither give nor take water or ground. Ground plus sediment is kept exactly.
+    Returns (heights, water, sediment, ground cut this pass)."""
+    nx, nz = len(hs), len(hs[0])
+    nb = [(-1, 0, 1.0), (1, 0, 1.0), (0, -1, 1.0), (0, 1, 1.0)]
+    if diagonal:
+        nb += [(-1, -1, math.sqrt(2)), (-1, 1, math.sqrt(2)), (1, -1, math.sqrt(2)), (1, 1, math.sqrt(2))]
+    live = [[hs[i][k] is not None and not fixed(i, k) for k in range(nz)] for i in range(nx)]
+    w = [[water[i][k] + rain if live[i][k] else 0.0 for k in range(nz)] for i in range(nx)]
+    dw = [[0.0] * nz for _ in range(nx)]
+    ds = [[0.0] * nz for _ in range(nx)]
+    flow = [[0.0] * nz for _ in range(nx)]
+    inflow = [[0.0] * nz for _ in range(nx)]
+    tan_drop = [[0.0] * nz for _ in range(nx)]
+    for i in range(nx):
+        for k in range(nz):
+            if not live[i][k]:
+                continue
+            h, ww = hs[i][k], w[i][k]
+            lower, total, worst, steep = [], 0.0, 0.0, 0.0
+            for di, dk, d in nb:
+                a, b = i + di, k + dk
+                if not (0 <= a < nx and 0 <= b < nz) or not live[a][b]:
+                    continue
+                drop = (h + ww) - (hs[a][b] + w[a][b])
+                if drop > 0:
+                    lower.append((a, b, drop))
+                    total += drop
+                    worst = max(worst, drop)
+                steep = max(steep, (h - hs[a][b]) / (d * TR.VOXEL))
+            tan_drop[i][k] = max(0.0, steep)
+            if not lower or ww <= 0:
+                continue
+            moved = min(ww, worst / 2.0)
+            share = sed[i][k] * moved / ww
+            flow[i][k] = moved
+            dw[i][k] -= moved
+            ds[i][k] -= share
+            for a, b, drop in lower:
+                dw[a][b] += moved * drop / total
+                ds[a][b] += share * drop / total
+                inflow[a][b] += moved * drop / total
+    out_h = [row[:] for row in hs]
+    out_w = [[w[i][k] + dw[i][k] for k in range(nz)] for i in range(nx)]
+    out_s = [[sed[i][k] + ds[i][k] for k in range(nz)] for i in range(nx)]
+    cut = 0.0
+    for i in range(nx):
+        for k in range(nz):
+            if not live[i][k]:
+                continue
+            cap = capacity * (flow[i][k] + inflow[i][k]) * tan_drop[i][k]
+            held = out_s[i][k]
+            if held < cap:
+                lows = [hs[i + di][k + dk] for di, dk, _d in nb if 0 <= i + di < nx and 0 <= k + dk < nz
+                        and live[i + di][k + dk]]
+                room = max(0.0, (hs[i][k] - min(lows)) / 2.0) if lows else 0.0
+                e = min(rate * (cap - held), room)
+                out_h[i][k] -= e
+                out_s[i][k] += e
+                cut += e
+            else:
+                dpos = rate * (held - cap)
+                out_h[i][k] += dpos
+                out_s[i][k] -= dpos
+            out_w[i][k] *= 1.0 - HYDRAULIC_EVAPORATION
+    return out_h, out_w, out_s, cut
+
+
 def _slopes(hs):
     n0, n2 = len(hs), len(hs[0])
     hm = [[hs[i][k] for i in range(n0)] for k in range(n2)]
@@ -1130,8 +1255,9 @@ def _slopes(hs):
 
 @_tool
 def rbx_terrain_erode(region: dict, passes: int = 20, talus: float = 33.0, rate: float = 0.5, diagonal: bool = True,
-                      material: str = None, keep_edges: bool = True, top: int = 40, dry_run: bool = True) -> dict:
-    "Roblox Studio terrain: thermal erosion on a region's ground - slopes steeper than the talus angle slump, material moving from each column to its lower neighbours until the slope settles - with a before/after height diff. region {min, max} in studs (aligned outward to the 4-stud grid) is read whole; each 4-stud column's ground is where Studio draws it. passes (1-500, default 20) of thermal erosion run on those heights: where a column stands above a neighbour (the 4 beside it, and with diagonal true, the default, the 4 corners at 1.41 x the distance) by more than tan(talus) x their distance (talus 5-80 degrees, default 33, about loose earth's angle of repose), rate (0.01-1, default 0.5) of half its largest excess moves downhill, shared by excess; the total height is kept exactly (a column moves only within the region). keep_edges true (the default) holds the region's outer ring of columns where they are, so the result meets the ground around it; columns with no ground are never touched. Raised columns take material (a terrain material; default each column's own top material). The diff answers columns changed (by more than 0.05 studs), the most cut and filled, the mean change, the height moved, the volume cut and filled in cubic studs (equal, as the volume is kept), the steepest slope and the columns steeper than talus before and after, and the top (0-500, default 40) columns by change as {x, z, before, after, change}. dry_run true (the default: run it first) writes nothing and also answers the cells and the box a write would take. Otherwise it is written through the terrain shaping writer: the smallest box holding every changed cell in one undo step, read back cell by cell, and terrain-only rays at up to 64 changed interior columns read the surface against the new heights. A column whose ground reaches the region's top refuses (read taller), and so does a new height under the region's bottom (read lower); a region with no ground, or erosion that changes nothing, fails."
+                      material: str = None, keep_edges: bool = True, top: int = 40, dry_run: bool = True,
+                      mode: str = "thermal", rain: float = 0.5, capacity: float = 1.0) -> dict:
+    "Roblox Studio terrain: thermal erosion (or, with mode, hydraulic) on a region's ground - slopes steeper than the talus angle slump, material moving from each column to its lower neighbours until the slope settles - with a before/after height diff. region {min, max} in studs (aligned outward to the 4-stud grid) is read whole; each 4-stud column's ground is where Studio draws it. passes (1-500, default 20) of thermal erosion run on those heights: where a column stands above a neighbour (the 4 beside it, and with diagonal true, the default, the 4 corners at 1.41 x the distance) by more than tan(talus) x their distance (talus 5-80 degrees, default 33, about loose earth's angle of repose), rate (0.01-1, default 0.5) of half its largest excess moves downhill, shared by excess; the total height is kept exactly (a column moves only within the region). keep_edges true (the default) holds the region's outer ring of columns where they are, so the result meets the ground around it; columns with no ground are never touched. Raised columns take material (a terrain material; default each column's own top material). The diff answers columns changed (by more than 0.05 studs), the most cut and filled, the mean change, the height moved, the volume cut and filled in cubic studs (equal, as the volume is kept), the steepest slope and the columns steeper than talus before and after, and the top (0-500, default 40) columns by change as {x, z, before, after, change}. dry_run true (the default: run it first) writes nothing and also answers the cells and the box a write would take. Otherwise it is written through the terrain shaping writer: the smallest box holding every changed cell in one undo step, read back cell by cell, and terrain-only rays at up to 64 changed interior columns read the surface against the new heights. mode 'thermal' (the default) is the slumping above; 'hydraulic' rains instead: each pass rain (0.01-10 studs, default 0.5) of water falls on every column that may change, flows to lower neighbours by the drop of their water surfaces carrying its share of the sediment, a column whose outflow can carry more than it holds (capacity 0.01-10, default 1, x the outflow x the tangent of its steepest drop) cuts rate of the shortfall from its ground (never deeper than half that drop) and one holding more drops rate of the excess - so channels deepen where water runs fast and fans form where it slows - then half the water dries; the sediment still carried after the last pass settles where it is, so the volume is kept exactly. 'both' runs a hydraulic and then a thermal pass each time. hydraulic answers sedimentSettled (the height still in suspension at the end) and groundCut beside the diff. A column whose ground reaches the region's top refuses (read taller), and so does a new height under the region's bottom (read lower); a region with no ground, or erosion that changes nothing, fails."
     c0, c1, why = W._region_cells(region)
     if why:
         return _no(why)
@@ -1144,6 +1270,10 @@ def rbx_terrain_erode(region: dict, passes: int = 20, talus: float = 33.0, rate:
             return _no("%s is true or false" % k)
     if not _int(top, 0, 500):
         return _no("top is 0-500")
+    if mode not in ("thermal", "hydraulic", "both"):
+        return _no("mode is thermal, hydraulic or both")
+    if not (_num(rain) and 0.01 <= rain <= 10) or not (_num(capacity) and 0.01 <= capacity <= 10):
+        return _no("rain is 0.01-10 studs and capacity 0.01-10")
     if material is not None:
         bad = TR._material(material)
         if bad:
@@ -1160,9 +1290,24 @@ def rbx_terrain_erode(region: dict, passes: int = 20, talus: float = 33.0, rate:
         return _no("no terrain in the region: nothing to erode")
     fixed = (lambda i, k: i in (0, n[0] - 1) or k in (0, n[2] - 1)) if keep_edges else (lambda i, k: False)
     cur, moved = hs, 0.0
+    water = [[0.0] * n[2] for _ in range(n[0])]
+    sed = [[0.0] * n[2] for _ in range(n[0])]
+    ground_cut = 0.0
     for _p in range(passes):
-        cur, m = thermal_pass(cur, talus, rate, fixed, diagonal)
-        moved += m
+        if mode in ("hydraulic", "both"):
+            cur, water, sed, c = hydraulic_pass(cur, water, sed, rain, capacity, rate, fixed, diagonal)
+            ground_cut += c
+        if mode in ("thermal", "both"):
+            cur, m = thermal_pass(cur, talus, rate, fixed, diagonal)
+            moved += m
+    settled = 0.0
+    if mode != "thermal":
+        for i in range(n[0]):
+            for k in range(n[2]):
+                if cur[i][k] is not None and sed[i][k]:
+                    settled += sed[i][k]
+                    cur[i][k] += sed[i][k]      # what is still carried after the last pass settles where it is
+        moved += ground_cut
     diffs = []
     for i in range(n[0]):
         for k in range(n[2]):
@@ -1173,7 +1318,7 @@ def rbx_terrain_erode(region: dict, passes: int = 20, talus: float = 33.0, rate:
     area = TR.VOXEL * TR.VOXEL
     rows = sorted(diffs, key=lambda d: -abs(d[0]))[:top]
     out = {"region": W._studs(c0, c1), "columns": n[0] * n[2], "withGround": len(diffs), "passes": passes,
-           "talus": talus, "rate": rate, "diagonal": diagonal, "keepEdges": keep_edges,
+           "talus": talus, "rate": rate, "diagonal": diagonal, "keepEdges": keep_edges, "mode": mode,
            "diff": {"columnsChanged": len(changed), "maxCut": _r(-min(d[0] for d in diffs), 3),
                     "maxFill": _r(max(d[0] for d in diffs), 3),
                     "meanChange": _r(sum(abs(d[0]) for d in diffs) / len(diffs), 4), "heightMoved": _r(moved, 3),
@@ -1185,6 +1330,8 @@ def rbx_terrain_erode(region: dict, passes: int = 20, talus: float = 33.0, rate:
                     "top": [{"x": (c0[0] + i + 0.5) * TR.VOXEL, "z": (c0[2] + k + 0.5) * TR.VOXEL,
                              "before": _r(hs[i][k], 3), "after": _r(cur[i][k], 3), "change": _r(d, 3)}
                             for d, i, k in rows]}}
+    if mode != "thermal":
+        out.update(rain=rain, capacity=capacity, groundCut=_r(ground_cut, 3), sedimentSettled=_r(settled, 3))
     after = TR._copy(before)
     low = []
     for d, i, k in diffs:

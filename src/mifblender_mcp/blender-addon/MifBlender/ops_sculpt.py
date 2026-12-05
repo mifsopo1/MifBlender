@@ -1021,10 +1021,11 @@ def op_groom_attach(params):
 # remove_curves on 4.4 and 5.0 (not 3.6 or 4.2) - each refused by name where it is missing. PUFF, SLIDE and DENSITY's
 # new roots need the hair's surface (Curves.surface), as groom_attach reads it.
 _GS_KEYS = {"object", "name", "mode", "center", "radius", "falloff", "strength", "vector", "factor", "iterations",
-            "length", "count", "seed"}
-_GS_MODES = ("COMB", "LENGTH", "SMOOTH", "CUT", "PUFF", "PINCH", "SLIDE", "DENSITY")
+            "length", "count", "seed", "region", "match", "dryRun", "top"}
+_GS_MODES = ("COMB", "LENGTH", "SMOOTH", "CUT", "PUFF", "PINCH", "SLIDE", "DENSITY", "REMOVE")
 _GS_KEY_MODES = {"vector": ("COMB", "SLIDE"), "factor": ("LENGTH",), "iterations": ("SMOOTH",), "length": ("CUT", "LENGTH"),
-                 "count": ("DENSITY",), "seed": ("DENSITY",)}
+                 "count": ("DENSITY",), "seed": ("DENSITY",), "region": ("REMOVE",), "match": ("REMOVE",),
+                 "dryRun": ("REMOVE",), "top": ("REMOVE",)}
 
 
 def _gs_weight(d, radius, falloff):
@@ -1104,6 +1105,95 @@ def _gs_need(cu, fn, mode, tail):
                          % (mode, fn, bpy.app.version_string, tail))
 
 
+# REMOVE BY REGION (2026-12-02): a crown tuft was removed as a mesh, and the strand system kept the copy it had grown
+# from the tuft's guides - 68 of 45,960 strands rising up to 4 cm over the crown. A sphere could not hold them; the fix
+# was a loop removing every curve with a point more than 12 mm above the crown. region names where, match whether any
+# point or every point must be there, and dryRun shows the count and the highest strands before anything goes.
+_GS_REGION_KEYS = ("aboveZ", "belowZ", "box", "inside", "sphere")
+
+
+def _gs_region(raw, tail):
+    """region -> a test of one WORLD point, and a description."""
+    if not isinstance(raw, dict) or len(raw) != 1 or next(iter(raw)) not in _GS_REGION_KEYS:
+        raise MifOpError("region is ONE of {aboveZ: z}, {belowZ: z}, {box: [[x,y,z],[x,y,z]]}, {inside: mesh object}, "
+                         "{sphere: {center, radius}} (world metres), got %r. %s" % (raw, tail))
+    key, val = next(iter(raw.items()))
+    if key in ("aboveZ", "belowZ"):
+        z = finite_float(val, "region." + key)
+        return ((lambda p: p.z > z) if key == "aboveZ" else (lambda p: p.z < z)), {key: z}
+    if key == "box":
+        if not isinstance(val, (list, tuple)) or len(val) != 2:
+            raise MifOpError("region.box is [[minX,minY,minZ],[maxX,maxY,maxZ]], got %r. %s" % (val, tail))
+        a = finite_floats(list(val[0])[:3], "region.box")
+        b = finite_floats(list(val[1])[:3], "region.box")
+        lo = [min(a[k], b[k]) for k in range(3)]
+        hi = [max(a[k], b[k]) for k in range(3)]
+        return (lambda p: all(lo[k] <= p[k] <= hi[k] for k in range(3))), {"box": [lo, hi]}
+    if key == "sphere":
+        if not isinstance(val, dict) or set(val) != {"center", "radius"}:
+            raise MifOpError("region.sphere is {center: [x,y,z], radius}, got %r. %s" % (val, tail))
+        c = Vector(finite_floats(list(val["center"])[:3], "region.sphere.center"))
+        r = finite_float(val["radius"], "region.sphere.radius")
+        if not r > 0:
+            raise MifOpError("region.sphere.radius is above 0. %s" % tail)
+        return (lambda p: (p - c).length <= r), {"sphere": {"center": rnd(list(c)), "radius": r}}
+    mesh = get_object(val) if isinstance(val, str) else None
+    if mesh is None or mesh.type != "MESH":
+        raise MifOpError("region.inside names a closed MESH object, got %r. %s" % (val, tail))
+    inv = mesh.matrix_world.inverted()
+
+    def inside(p):
+        ok, loc, nrm, _i = mesh.closest_point_on_mesh(inv @ p)
+        return bool(ok) and (inv @ p - loc).dot(nrm) < 0.0
+    return inside, {"inside": mesh.name}
+
+
+def _groom_remove(obj, cu, params, tail):
+    """groom_stroke mode REMOVE: the strands with any (or every) point in region, removed - or counted with dryRun."""
+    test, where = _gs_region(params.get("region"), tail)
+    match = str(params.get("match") or "ANY_POINT").upper()
+    if match not in ("ANY_POINT", "ALL_POINTS"):
+        raise MifOpError("match is ANY_POINT (default) or ALL_POINTS, got %r. %s" % (params.get("match"), tail))
+    dry = take_bool(params, "dryRun", default=False)
+    top = take_int(params, "top", default=10)
+    if not 0 <= top <= 1000:
+        raise MifOpError("top is 0-1000 (how many of the highest strands the reply lists), got %d. %s" % (top, tail))
+    if not dry:
+        _gs_need(cu, "remove_curves", "REMOVE", tail)
+    mw = obj.matrix_world
+    pos = [mw @ Vector(p.position) for p in cu.points]
+    hit = []
+    for ci, c in enumerate(cu.curves):
+        pts = pos[c.first_point_index:c.first_point_index + c.points_length]
+        if not pts:
+            continue
+        ins = [test(p) for p in pts]
+        if (all(ins) if match == "ALL_POINTS" else any(ins)):
+            hit.append((ci, max(p.z for p in pts), len(pts)))
+    curves0, points0 = len(cu.curves), len(cu.points)
+    highest = sorted(hit, key=lambda t: -t[1])[:top]
+    out = {"object": obj.name, "mode": "REMOVE", "region": where, "match": match, "strandsMatched": len(hit),
+           "strandsBefore": curves0, "pointsBefore": points0,
+           "highest": [{"index": ci, "topZ": round(z, 6), "points": n} for ci, z, n in highest],
+           "dryRun": dry}
+    if hit:
+        zs = [z for _ci, z, _n in hit]
+        out["matchedTopZ"] = {"min": round(min(zs), 6), "max": round(max(zs), 6)}
+    if dry or not hit:
+        out["removed"] = 0
+        if not hit:
+            out["note"] = "no strand has %s point in the region - nothing to remove" % (
+                "every" if match == "ALL_POINTS" else "a")
+        return out
+    if len(hit) == curves0:
+        raise MifOpError("region holds every strand of '%s' (%d) - removing them all leaves no hair; narrow the region or "
+                         "delete the object. %s" % (obj.name, curves0, tail))
+    cu.remove_curves(indices=[ci for ci, _z, _n in hit])
+    cu.update_tag()
+    out.update(removed=curves0 - len(cu.curves), strandsAfter=len(cu.curves), pointsAfter=len(cu.points))
+    return out
+
+
 def op_groom_stroke(params):
     """Stroke a hair Curves object's strands natively on its points: comb, lengthen or shorten, smooth, cut, puff, pinch,
     slide, or add and remove strands.
@@ -1132,6 +1222,11 @@ def op_groom_stroke(params):
                                the nearest strand's shape (Curves.add_curves; 4.2 and later; radius and
                                surface_uv_coordinate written when the hair has them); count < 0 removes that many of the
                                stroked strands, chosen by seed (Curves.remove_curves; 4.4 and later)
+      REMOVE (2026-12-02)      region ONE of {aboveZ}, {belowZ}, {box}, {inside: mesh}, {sphere: {center, radius}} (world
+                               metres); match ANY_POINT (default) or ALL_POINTS; every strand with a point (or every
+                               point) in the region is removed (Curves.remove_curves; 4.4 and later). dryRun counts
+                               only (any build) and top (default 10) lists the highest matched strands {index, topZ,
+                               points}, so a stray group shows in numbers before a render
     Reply: strands stroked, mean length before and after, the largest root move (0 but SLIDE), and the tip moves; CUT
     and DENSITY add the point and strand counts before and after.
     """
@@ -1147,6 +1242,11 @@ def op_groom_stroke(params):
     for k, modes in _GS_KEY_MODES.items():
         if params.get(k) is not None and mode not in modes:
             raise MifOpError("%s belongs to %s, not %s. %s" % (k, " / ".join(modes), mode, tail))
+    if mode == "REMOVE":
+        bad = [k for k in ("center", "radius", "falloff", "strength") if params.get(k) is not None]
+        if bad:
+            raise MifOpError("REMOVE takes region (and match, dryRun, top), not %s. %s" % (", ".join(bad), tail))
+        return _groom_remove(obj, obj.data, params, tail)
     has_c, has_r = params.get("center") is not None, params.get("radius") is not None
     if has_c != has_r:
         raise MifOpError("center and radius go together - give both to stroke a region, or neither for every strand. %s"

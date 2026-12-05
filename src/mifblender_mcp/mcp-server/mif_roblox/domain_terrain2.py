@@ -1407,3 +1407,6 @@ def rbx_terrain_export(region: dict, path: str, height_scale: float = None, raw:
     if not ok:
         out["error"] = "the files read back unlike the terrain (png worst %s, raw worst %s)" % (worst8, worst16)
     return out
+
+
+T._join_late(__all__, globals())

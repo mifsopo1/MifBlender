@@ -43,6 +43,8 @@ _LIGHT_KEYS = {
     "energy", "power", "color", "radius", "size", "sizeY", "shape",
     "spotAngle", "spotBlend", "angle", "shadow", "diffuseFactor", "specularFactor",
     "temperature", "useTemperature",
+    # 5.0+ (2026-12-02): exposure multiplies the power by 2 ** exposure, normalize off stops dividing by the emitter's area.
+    "exposure", "normalize",
 }
 # collection is the CREATE call's alone: where a new light is linked. set_light changes one that exists and never
 # moves it, so _SET_LIGHT_KEYS builds on _LIGHT_KEYS without it (see _SET_IN_COLLECTION_NOTE).
@@ -270,7 +272,37 @@ def _plan_light_props(params):
         "shadow": take_bool(params, "shadow", default=True) if "shadow" in params else None,
         "diffuseFactor": take_float(params, "diffuseFactor", default=None),
         "specularFactor": take_float(params, "specularFactor", default=None),
+        **_plan_light_exposure(params),
     }
+
+
+def _plan_light_exposure(params):
+    """exposure and normalize, parsed and refused by name on a Blender whose Light has neither (before 5.0).
+
+    FOUND 2026-11-29, BUILT 2026-12-02: Blender 5.0 lights carry `exposure` (the power times 2 ** exposure, RNA range
+    -32..32) and `normalize` (on by default; off, an area light's power is no longer divided by its emitting surface, so
+    resizing it brightens it). Both were measured in a render and no typed op wrote either. Asked of the RNA, as the
+    temperature check asks, so 3.6 to 4.4 refuse rather than store nothing.
+    """
+    out = {"exposure": None, "normalize": None}
+    sent = [k for k in ("exposure", "normalize") if params.get(k) is not None]
+    if not sent:
+        return out
+    have = bpy.types.Light.bl_rna.properties.keys()
+    missing = [k for k in sent if k not in have]
+    if missing:
+        raise MifOpError("this Blender (%s) has no light %s - bpy.types.Light gained exposure and normalize in 5.0. "
+                         "Scale `energy` instead (energyScale / stops on set_light). NOTHING was changed."
+                         % (bpy.app.version_string, " or ".join(missing)))
+    if params.get("exposure") is not None:
+        ev = take_float(params, "exposure")
+        if not -32.0 <= ev <= 32.0:
+            raise MifOpError("exposure %g is outside Blender's -32..32 (the power is multiplied by 2 ** exposure). "
+                             "NOTHING was changed." % ev)
+        out["exposure"] = ev
+    if params.get("normalize") is not None:
+        out["normalize"] = take_bool(params, "normalize")
+    return out
 
 
 def _apply_light_props(data, plan, params, checked):
@@ -354,6 +386,10 @@ def _apply_light_props(data, plan, params, checked):
         data.diffuse_factor = plan["diffuseFactor"]
     if plan["specularFactor"] is not None:
         data.specular_factor = plan["specularFactor"]
+    if plan["exposure"] is not None:
+        data.exposure = plan["exposure"]
+    if plan["normalize"] is not None:
+        data.normalize = plan["normalize"]
 
 
 _PROBE_KEYS = {"name", "type", "location", "rotation", "influenceDistance", "influenceType",
@@ -751,6 +787,9 @@ def op_set_light(params):
       angle (float)                SUN only, angular diameter in radians
       shadow (bool)
       diffuseFactor / specularFactor (float)
+      exposure (float) / normalize (bool)  5.0+ only, refused by name before: power times 2 ** exposure (-32..32);
+                                   normalize off stops dividing an emitter's power by its area. Read back in after.
+                                   (2026-12-02, found 2026-11-29: both measured in a render, written by no op.)
       location / rotation {x,y,z}  moves the light OBJECT; rotation is radians, written into the property the
                                    light's rotation_mode reads - as given in an Euler mode, converted from an XYZ
                                    Euler for QUATERNION or AXIS_ANGLE (every glTF import). rotationWrittenTo names
@@ -935,6 +974,10 @@ def op_list_lights(params):
     # reading it off the truncated list would do.
     any_rendering = any(not r["hideRender"] for r in rows)
     rows, extra = limit_rows(rows, params, "light(s)")
+    from .ops_common import empty_listing        # noqa: PLC0415 - the list ops' empty-result rule
+    lights = [o.name for o in bpy.data.objects if o.type == "LIGHT"]
+    extra.update(empty_listing("lights", matched, len(lights), present=lights,
+                               filters={"nameContains": sub, "type": want, "nameExcludes": params.get("nameExcludes")}))
     return dict({
         "count": matched,
         "lights": rows,
@@ -1381,6 +1424,10 @@ def op_list_cameras(params):
     rows = exclude_rows(rows, params)
     matched = len(rows)
     rows, extra = limit_rows(rows, params, "camera(s)")
+    from .ops_common import empty_listing        # noqa: PLC0415 - the list ops' empty-result rule
+    cams = [o.name for o in bpy.data.objects if o.type == "CAMERA" and o.data is not None]
+    extra.update(empty_listing("cameras", matched, len(cams), present=cams,
+                               filters={"nameContains": sub, "nameExcludes": params.get("nameExcludes")}))
     return dict({
         "count": matched,
         "cameras": rows,

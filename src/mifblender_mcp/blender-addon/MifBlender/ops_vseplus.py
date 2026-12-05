@@ -440,7 +440,7 @@ def op_vse_ripple(params):
 #     back off the strip.
 #   * Strip types that retime: MOVIE, IMAGE, SCENE and SOUND (the classes with retiming_keys on 4.4.0 and 5.2.1).
 
-VSE_RETIME_PARAMS = ("scene", "strip", "speed", "length", "reset")
+VSE_RETIME_PARAMS = ("scene", "strip", "speed", "length", "reset", "frameRange")
 _RETIME_TYPES = ("MOVIE", "IMAGE", "SCENE", "SOUND")
 
 
@@ -461,8 +461,10 @@ def _is_retimed(st):
     keys = _retime_keys(st)
     if keys is not None:
         return bool(keys)
+    # 4.2 has no keys in Python and keeps frame_duration: the shown frames plus the trims are the source's frames
+    # unless it is retimed (2026-12-02: the trims were left out, so a trimmed strip read as retimed there)
     a, b = _span(st)
-    return (b - a) != int(st.frame_duration)
+    return (b - a) + int(round(st.frame_offset_start)) + int(round(st.frame_offset_end)) != int(st.frame_duration)
 
 
 def _has_retiming():
@@ -479,9 +481,10 @@ def _speed_ready(sc, st):
     return _speed_set(sc, st, None, poll_only=True)
 
 
-def _speed_set(sc, st, pct, poll_only=False):
+def _speed_set(sc, st, pct, poll_only=False, after_reset=None):
     """sequencer.retiming_segment_speed_set on st alone, in a borrowed Sequencer area; the selection is put back.
-    poll_only: only whether the speed operator would run there (a bool), nothing run."""
+    poll_only: only whether the speed operator would run there (a bool), nothing run. after_reset: called between
+    the reset and the speed (vse_retime trims the strip to the part it retimes there)."""
     ed = sc.sequence_editor
     sel = [(s, bool(s.select)) for s in _all_strips(ed)]
     active = ed.active_strip
@@ -502,6 +505,8 @@ def _speed_set(sc, st, pct, poll_only=False):
             # where it can.
             if bpy.ops.sequencer.retiming_reset.poll():
                 bpy.ops.sequencer.retiming_reset()
+            if after_reset is not None:
+                after_reset()
             if pct is not None:
                 bpy.ops.sequencer.retiming_segment_speed_set(speed=pct)
     finally:
@@ -516,23 +521,72 @@ def _speed_set(sc, st, pct, poll_only=False):
             pass
 
 
+# 2026-12-02: TRIMMED STRIPS AND A SPEED ON PART OF A STRIP, still without writing a retiming key. MEASURED on 4.2.17,
+# 4.4.0, 5.0.1, 5.2.1 and 5.3.0 (a 48-frame scene strip): retiming_segment_speed_set on a TRIMMED strip retimes only
+# the part that shows - it lays keys at the trims (4.4+: [1, 11, 26, 34] for 10 frames off the head and 8 off the
+# tail at 200%) and keeps the trims, the head and tail at their own speed. So a speed on PART of a strip is the same
+# call with the strip trimmed to that part for the moment of the call (frame_offset_start / _end, not keys), the trims
+# put back after: 10 frames from frame 11 at 50% gave the strip 10 + 20 + 28 frames on 4.2.17, 4.4.0, 5.2.1 and 5.3.0.
+# 5.0.1 does not: its keys move and the strip's length does not (11-41 stayed 11-41 at 200%), so a trimmed strip or a
+# part is refused there by name; a whole untrimmed strip retimes on 5.0.1 as before. 5.3.0 lands a slowed trimmed part
+# short (30 frames at 50% gave 37), which the same re-run as for a whole strip corrects. The part's source frames are
+# kept in the strip's custom property "mif_retime" {partStart (source frames before the part), sourceFrames, frames,
+# speed}, because a retimed strip's source length is not readable from 4.4 (frame_duration is rewritten): that record
+# is what vse_export_edl writes its speed events from.
+RETIME_RECORD = "mif_retime"
+
+
+def _content_first(st):
+    return int(round(st.content_start if "content_start" in st.bl_rna.properties else st.frame_start))
+
+
+def _trims(st):
+    return int(round(st.frame_offset_start)), int(round(st.frame_offset_end))
+
+
+def _trims_break_retime():
+    """5.0.x moves the keys of a trimmed strip and not its length (measured on 5.0.1)."""
+    return (5, 0, 0) <= bpy.app.version < (5, 1, 0)
+
+
+def retime_record(st):
+    """The record vse_retime left on a strip, as a dict, or None."""
+    try:
+        rec = st.get(RETIME_RECORD)
+    except (TypeError, AttributeError):
+        return None
+    if rec is None:
+        return None
+    try:
+        rec = rec.to_dict() if hasattr(rec, "to_dict") else dict(rec)
+        return {k: float(rec[k]) for k in ("partStart", "sourceFrames", "frames", "speed")}
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
 def op_vse_retime(params):
-    """Play a sequencer strip faster or slower as a whole - a speed factor, or the length it should fill - or reset
-    it to its own speed; the new length read back off the strip. Blender 4.2 and later.
+    """Play a sequencer strip - or a part of it - faster or slower: a speed factor, or the length it should fill - or
+    reset it to its own speed; the new length read back off the strip. Blender 4.2 and later.
 
     params:
       strip (str, required), scene (str)
-      speed (float)     0.01-100: 2 plays twice as fast in half the frames, 0.5 half as fast in twice the frames
-      length (int)      the frames it should fill instead (the speed is the source's frames over this)
-      reset (bool)      back to the source's own speed
-    One of the three. MOVIE, IMAGE, SCENE and SOUND strips retime; an effect is retimed through its inputs. The strip
-    must be untrimmed (trim after retiming) and not already retimed (reset it first). The new end must be free on the
-    strip's channel. Reply: sourceFrames, lengthBefore / lengthFrames (the strip's frames now), expectedLength
-    (round(sourceFrames / speed)), speedRead (sourceFrames / lengthFrames), the retiming keys on 4.4+, and the effects
-    it feeds read back.
+      speed (float)       0.01-100: 2 plays twice as fast in half the frames, 0.5 half as fast in twice the frames
+      length (int)        the frames it (or the part) should fill instead (the speed is the source's frames over this)
+      frameRange [first, last]  timeline frames (inclusive) of the part to retime, inside the strip's shown range;
+                          the frames before and after keep their speed and follow it (default: all that shows)
+      reset (bool)        back to the source's own speed
+    One of speed, length or reset. MOVIE, IMAGE, SCENE and SOUND strips retime; an effect is retimed through its
+    inputs. A TRIMMED strip keeps its trims: what shows is retimed, the hidden head and tail keep their speed (not on
+    5.0.x, which moves the keys and not the length - refused there; a whole untrimmed strip retimes on every build from
+    4.2). A strip already retimed is refused (reset it first). The new end must be free on the strip's channel. Reply:
+    sourceFrames (the part's), lengthBefore / lengthFrames (the strip's shown frames), partFrames, expectedLength
+    (round(sourceFrames / speed)), speedRead (sourceFrames / partFrames), trims (kept), part {first, last} after, the
+    retiming keys on 4.4+, record (the strip's mif_retime property, which vse_export_edl reads) and the effects it
+    feeds read back.
     """
     reject_unknown(params, VSE_RETIME_PARAMS, "vse_retime", notes={
         "factor": "spelled speed", "frames": "spelled length", "speedFactor": "spelled speed",
+        "range": "spelled frameRange", "frame_range": "spelled frameRange",
     })
     tail = _CHANGED
     sc = _seq_scene(params, tail)
@@ -546,10 +600,18 @@ def op_vse_retime(params):
     speed = take_float(params, "speed")
     length = take_int(params, "length")
     reset = take_bool(params, "reset", default=False)
+    rng = params.get("frameRange")
     given = [k for k, v in (("speed", speed), ("length", length), ("reset", reset or None)) if v is not None]
     if len(given) != 1:
         raise MifOpError("pass exactly one of speed, length or reset%s. %s"
                          % (" (got %s)" % ", ".join(given) if given else "", tail))
+    if rng is not None:
+        if reset:
+            raise MifOpError("frameRange picks the part a speed or length applies to; reset takes none. %s" % tail)
+        if (not isinstance(rng, (list, tuple)) or len(rng) != 2
+                or any(isinstance(v, bool) or not isinstance(v, int) for v in rng) or rng[0] > rng[1]):
+            raise MifOpError("frameRange is [first, last], two whole timeline frames with first <= last, not %r. %s"
+                             % (rng, tail))
     if not _has_retiming():
         raise MifOpError("strip retiming arrived in Blender 4.0, and this is %s: a strip's speed here is its "
                          "speed_factor (edit_strip settings) or a SPEED effect over it (add_strip type SPEED). %s"
@@ -564,62 +626,131 @@ def op_vse_retime(params):
     if length is not None and not 1 <= length <= 1048574:
         raise MifOpError("length is the frames the strip should fill, 1 or more, not %d. %s" % (length, tail))
     retimed = _is_retimed(st)
+    first, end = _span(st)
+    head, tail_trim = _trims(st)
+    p0, p1 = first, end
     if not reset:
-        if int(round(st.frame_offset_start)) or int(round(st.frame_offset_end)):
-            raise MifOpError("strip '%s' is trimmed (%d frames off its head, %d off its tail) - retime the whole strip, "
-                             "then trim it with edit_strip. %s" % (st.name, int(round(st.frame_offset_start)),
-                                                                   int(round(st.frame_offset_end)), tail))
         if retimed:
             raise MifOpError("strip '%s' is already retimed%s - reset it first (reset true), then set its speed. %s"
                              % (st.name, " (keys at %s)" % _retime_keys(st) if _retime_keys(st) else "", tail))
-    first, end = _span(st)
-    n = _source_frames(st)
+        if rng is not None:
+            p0, p1 = int(rng[0]), int(rng[1]) + 1
+            if p0 < first or p1 > end:
+                raise MifOpError("frameRange [%d, %d] is not inside strip '%s', which shows frames %d-%d. %s"
+                                 % (rng[0], rng[1], st.name, first, end - 1, tail))
+    trimming = bool(head or tail_trim or (p0, p1) != (first, end))
+    if not reset and trimming and _trims_break_retime():
+        raise MifOpError("Blender %s retimes a trimmed strip's keys and not its length (measured on 5.0.1: 11-41 at "
+                         "200%% stayed 11-41), so a trimmed strip or a frameRange is refused on 5.0.x; a whole, "
+                         "untrimmed strip retimes here. %s" % (bpy.app.version_string, tail))
+    n = (p1 - p0) if trimming else _source_frames(st)
     if reset:
         target = None if not retimed else n
     else:
         target = length if length is not None else max(1, int(math.floor(n / speed + 0.5)))
         if speed is None:
             speed = n / target            # true division: target is an int
-    if target is not None:
+    if target is not None and not reset:
+        new_end = end + (target - n)
+        clash = [s.name for s in _top_strips(ed) if s.name != st.name and int(s.channel) == int(st.channel)
+                 and _span(s)[0] < new_end and _span(s)[1] > first]
+        if clash:
+            raise MifOpError("retimed, strip '%s' would run to frame %d over %s on channel %d - move them or pick "
+                             "a free channel first. %s" % (st.name, new_end - 1, ", ".join(clash), int(st.channel),
+                                                          tail))
+    elif target is not None:
         clash = [s.name for s in _top_strips(ed) if s.name != st.name and int(s.channel) == int(st.channel)
                  and _span(s)[0] < first + target and _span(s)[1] > first]
-        if clash:
+        if clash and not trimming:
             raise MifOpError("at %d frames strip '%s' would run to frame %d over %s on channel %d - move them or pick "
                              "a free channel first. %s" % (target, st.name, first + target - 1, ", ".join(clash),
                                                           int(st.channel), tail))
     out = {"scene": sc.name, "strip": st.name, "type": st.type, "channel": int(st.channel), "frameStart": first,
            "sourceFrames": n, "lengthBefore": end - first, "wasRetimed": retimed}
+    if trimming and not reset:
+        out["trims"] = [head, tail_trim]
+        out["partBefore"] = {"first": p0, "last": p1 - 1}
     # ------------------------------------------------------------------ the writes
+    cf = _content_first(st)
+    content_end = cf + int(st.frame_duration)        # unretimed here: frame_duration is the source's frames
+
+    def to_part():
+        st.frame_offset_start = p0 - cf
+        st.frame_offset_end = content_end - p1
+
+    def put_trims_back():
+        st.frame_offset_start = head
+        st.frame_offset_end = tail_trim
+
     attempts = 0
     gave = []
     if reset:
         _speed_set(sc, st, None)
+        try:
+            if RETIME_RECORD in st:
+                del st[RETIME_RECORD]
+        except (TypeError, KeyError):
+            pass
     else:
         pct = 100.0 * speed
-        while True:
-            attempts += 1
-            if attempts > 1 and not _speed_ready(sc, st):
-                break       # the first run retimed it: what that run gave is read back below, not refused
-            _speed_set(sc, st, pct)
-            got = _span(st)[1] - _span(st)[0]
-            gave.append([got, _retime_keys(st)])
-            if got == target or attempts >= 6 or got < 1:
-                break
-            # The operator's own rounding differs by build (the header), so it is run again with the speed scaled by
-            # what it gave - never by writing a retiming key, which crashed 4.4.0 on a sound strip (exit, measured).
-            pct = pct * got / float(target)
+        try:
+            while True:
+                attempts += 1
+                if attempts > 1 and not _speed_ready(sc, st):
+                    break       # the first run retimed it: what that run gave is read back below, not refused
+                _speed_set(sc, st, pct, after_reset=to_part if trimming else None)
+                got = _span(st)[1] - _span(st)[0]
+                gave.append([got, _retime_keys(st)])
+                if got == target or attempts >= 6 or got < 1:
+                    break
+                # The operator's own rounding differs by build (the header), so it is run again with the speed scaled
+                # by what it gave - never by writing a retiming key, which crashed 4.4.0 on a sound strip (measured).
+                pct = pct * got / float(target)
+                if trimming:
+                    put_trims_back()
+        finally:
+            if trimming:
+                put_trims_back()
+    if trimming and not reset and gave and gave[-1][0] < target:
+        # 4.2.17, 4.4.0 and 5.3.0 move a trimmed part's end no further than where the source's last frame stood at its
+        # own speed (30 frames at 0.5 gave 36-37, not 60, run after run; 5.2.1 gave 60), so a slowdown that would carry
+        # it further is put back and refused rather than left short.
+        _speed_set(sc, st, None)
+        put_trims_back()
+        raise MifOpError("Blender %s stops a trimmed part's end at about frame %d, where the source's last frame stood "
+                         "at its own speed: %d frames were asked and the operator gave %s. Slow less, retime the whole "
+                         "untrimmed strip, or split the strip first (the part as its own strip). The strip was put "
+                         "back as it was - NOTHING was changed." % (bpy.app.version_string, content_end - 1, target,
+                                                                     [g[0] for g in gave]))
     a, b = _span(st)
     out["lengthFrames"] = b - a
     out["frameEnd"] = b - 1
     if not reset:
+        part = gave[-1][0] if gave else (b - a)
         out["speed"] = round(float(speed), 6)
         out["expectedLength"] = target
-        out["speedRead"] = round(n / float(b - a), 6) if b > a else None
+        out["partFrames"] = part
+        out["speedRead"] = round(n / float(part), 6) if part > 0 else None
         out["operatorRuns"] = attempts
         out["operatorGave"] = [g[0] for g in gave]
-        if b - a != target:
-            out["warning"] = ("Blender %s gave %d frames where %d were asked - read lengthFrames"
-                              % (bpy.app.version_string, b - a, target))
+        if trimming:
+            out["trims"] = list(_trims(st))
+            out["part"] = {"first": p0, "last": p0 + part - 1}
+            out["lengthExpected"] = (end - first) - n + part
+            if b - a != out["lengthExpected"]:
+                out["warning"] = ("the strip shows %d frames where %d were expected from the part's %d - read "
+                                  "lengthFrames" % (b - a, out["lengthExpected"], part))
+        if part != target:
+            out["warning"] = ("Blender %s gave %d frames where %d were asked - read partFrames"
+                              % (bpy.app.version_string, part, target))
+        rec = {"partStart": float(p0 - cf), "sourceFrames": float(n), "frames": float(part),
+               "speed": round(n / float(part), 6) if part > 0 else 0.0}
+        try:
+            st[RETIME_RECORD] = rec
+            out["record"] = retime_record(st)
+        except (TypeError, AttributeError) as exc:
+            out["record"] = None
+            out["recordNote"] = "the strip took no custom property (%s): vse_export_edl cannot read its speed" % exc
     else:
         out["reset"] = True
     keys = _retime_keys(st)
@@ -662,7 +793,11 @@ def op_vse_sync_check(params):
     Reply: sceneFps; pairs (movie, sound, offsetFrames = sound's content start minus the movie's, lengthDiffFrames =
     the movie's content frames minus the sound's, movieFps, inSync); unpaired movies (no sound strip reads the file);
     rateMismatch (movies and scene strips whose fps is not the scene's, with the frames they would need); issues;
-    clean when none.
+    clean when none; sizeMismatch (2026-12-02, found 2026-11-29: a movie or image strip whose picture is not the
+    scene's render size is scaled to fit in silence) - each such strip with pictureSize (its file's, off the strip's
+    first element), renderSize (resolution x and y, the size the fit is made against), its transform scale and the
+    size it covers on the frame; sizeUnknown names a strip whose picture size Blender has not read. A picture of
+    another size is a choice, not a sync fault, so these do not count in issues or clean.
     """
     reject_unknown(params, VSE_SYNC_CHECK_PARAMS, "vse_sync_check", notes={"frames": "spelled tolerance"})
     tail = _MEASURED
@@ -726,7 +861,25 @@ def op_vse_sync_check(params):
         if row["type"] == "MOVIE" and not any(p["movie"] == row["name"] for p in pairs):
             issues.append("movie '%s' is %g fps in a %g fps scene: its %d frames last %d frames of real time"
                           % (row["name"], round(row["fps"], 3), round(fps, 3), row["frames"], row["framesAtSceneFps"]))
+    rw, rh = int(sc.render.resolution_x), int(sc.render.resolution_y)
+    sized, unknown = [], []
+    for s in sorted((s for s in every if s.type in ("MOVIE", "IMAGE")), key=lambda s: (_span(s)[0], int(s.channel))):
+        el = s.elements[0] if len(getattr(s, "elements", ()) or ()) else None
+        w, h = (int(el.orig_width), int(el.orig_height)) if el is not None else (0, 0)
+        if not w or not h:
+            unknown.append(s.name)
+            continue
+        if (w, h) == (rw, rh):
+            continue
+        tf = getattr(s, "transform", None)
+        sx, sy = (float(tf.scale_x), float(tf.scale_y)) if tf is not None else (1.0, 1.0)
+        sized.append({"name": s.name, "type": s.type, "channel": int(s.channel), "pictureSize": [w, h],
+                      "renderSize": [rw, rh], "scale": [round(sx, 6), round(sy, 6)],
+                      "coversPixels": [round(w * sx, 2), round(h * sy, 2)],
+                      "fills": abs(w * sx - rw) < 0.5 and abs(h * sy - rh) < 0.5})
     return {"scene": sc.name, "sceneFps": round(fps, 6), "tolerance": tol, "movies": len(movies),
+            "renderSize": [rw, rh], "renderPercentage": int(sc.render.resolution_percentage),
+            "sizeMismatch": sized[:limit], "sizeMismatchCount": len(sized), "sizeUnknown": unknown[:limit] or None,
             "pairs": pairs[:limit], "pairsTruncated": len(pairs) > limit, "unpaired": unpaired[:limit],
             "rateMismatch": mismatch[:limit], "issues": issues[:limit], "issueCount": len(issues),
             "clean": not issues}

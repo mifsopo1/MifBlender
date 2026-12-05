@@ -25,7 +25,7 @@ import tempfile
 
 import bpy
 
-from .ops_common import (MifOpError, finite_float, finite_int, get_object, reject_unknown, require_editable,
+from .ops_common import (set_data_colorspace, MifOpError, finite_float, finite_int, get_object, reject_unknown, require_editable,
                          shared_data_note, take, take_bool, take_float, take_int)
 from .ops_common import remove_objects
 
@@ -250,6 +250,31 @@ def _shifted(np, a, dy, dx, fill):
     return out
 
 
+def dilate_from(px, inside, pixels):
+    """(pixels grown, texels reached, passes): every pass gives each texel outside `inside` with an inside or already
+    reached neighbour (8-connected) the mean of those neighbours, alpha included - Blender's EXTEND margin in numpy.
+    Shared by bake_dilate_margin and bake_texture's coverage TEXEL_CENTRE."""
+    np = _np()
+    h, w = inside.shape
+    filled = inside.copy()
+    cur = px.copy()
+    passes = 0
+    for _ in range(pixels):
+        acc = np.zeros_like(cur)
+        cnt = np.zeros((h, w), dtype=np.float32)
+        for dy, dx in _NEIGH8:
+            m = _shifted(np, filled, dy, dx, False)
+            acc += _shifted(np, cur, dy, dx, 0.0) * m[..., None]
+            cnt += m
+        grow = (~filled) & (cnt > 0)
+        if not grow.any():
+            break
+        cur[grow] = acc[grow] / cnt[grow][:, None]
+        filled |= grow
+        passes += 1
+    return cur, filled, passes
+
+
 def op_bake_dilate_margin(params):
     """Grow a baked image's colors past its UV islands by a number of texels - the bake margin, run again on an image
     that has one too small or none (a painted, composed or resized map).
@@ -297,22 +322,7 @@ def op_bake_dilate_margin(params):
         raise MifOpError("every texel of '%s' is inside (%s) - there is no margin to fill. %s" % (image.name, source,
                                                                                                 tail))
     before = px.copy()
-    filled = inside.copy()
-    cur = px.copy()
-    passes = 0
-    for _ in range(pixels):
-        acc = np.zeros_like(cur)
-        cnt = np.zeros((h, w), dtype=np.float32)
-        for dy, dx in _NEIGH8:
-            m = _shifted(np, filled, dy, dx, False)
-            acc += _shifted(np, cur, dy, dx, 0.0) * m[..., None]
-            cnt += m
-        grow = (~filled) & (cnt > 0)
-        if not grow.any():
-            break
-        cur[grow] = acc[grow] / cnt[grow][:, None]
-        filled |= grow
-        passes += 1
+    cur, filled, passes = dilate_from(px, inside, pixels)
     _put_pixels(image, cur)
     back = _pixels(image)
     tol = 1.0 / 512.0 if not image.is_float else 1e-6
@@ -359,7 +369,7 @@ def _scratch_composite(src, wire, what, tail):
         feed[..., :3] = _srgb_to_linear(np, feed[..., :3])
     proxy = bpy.data.images.new("MifScratchCompSrc", w, h, alpha=True, float_buffer=True)
     try:
-        proxy.colorspace_settings.name = "Non-Color"
+        set_data_colorspace(proxy.colorspace_settings)
     except TypeError:
         pass
     _put_pixels(proxy, feed)
@@ -997,7 +1007,7 @@ def op_bake_gradient_mask(params):
         px[inside] = np.stack([vals, vals, vals, np.ones_like(vals)], axis=1)
         img = bpy.data.images.new(want, w, h, alpha=True, float_buffer=fb)
         try:
-            img.colorspace_settings.name = "Non-Color"
+            set_data_colorspace(img.colorspace_settings)
         except TypeError:
             pass
         img.use_fake_user = True

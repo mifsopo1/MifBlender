@@ -1,0 +1,140 @@
+{
+  "_source": "EVERY PROGRAM MIFBRIDGE DRIVES, one row each: the one place a backend's name, tool prefix, module and status are written. server.py builds find_tools' backend words from it, the pack generator takes a pack title's '(preview)' from it, the site's program and tool lists are written from it, and a test checks it (a row per mif_<id>/ module, a module per row, a live row has a passing live record or says where its evidence is). A NEW BACKEND ADDS ONE ROW HERE; nothing else needs its name typed again. status is 'live' or 'preview'. PROMOTION is one line: status preview -> live, in the commit that records its live suite passing. since is the release the program first shipped in ('' while it is in none); the site lists a program only when since is a shipped release or the release it previews. findWords are the words find_tools reads as backend:<word>; packBackend is the 'backend' its pack carries in packs.json; held means a search that does not name it leaves its tools out (Unity's always were).",
+  "backends": [
+    {
+      "id": "unreal", "name": "Unreal Engine", "toolPrefix": "", "packBackend": "ue", "findWords": ["unreal", "ue"],
+      "module": "", "status": "live", "since": "1.0", "held": false,
+      "docs": "/docs", "logo": "unreal",
+      "liveRecord": {"file": "tools/suite_results.json", "backend": "unreal"}
+    },
+    {
+      "id": "blender", "name": "Blender", "toolPrefix": "bl_", "packBackend": "blender", "findWords": ["blender"],
+      "module": "blender-addon/MifBlender", "status": "live", "since": "1.0", "held": false,
+      "docs": "/mifblender", "logo": "blender",
+      "liveRecord": {"file": "tools/suite_results.json", "backend": "blender"}
+    },
+    {
+      "id": "unity", "name": "Unity", "toolPrefix": "uy_", "packBackend": "unity", "findWords": ["unity"],
+      "module": "mcp-server/unity_backend.py", "status": "live", "since": "1.4", "held": true,
+      "docs": "/unity", "logo": "unity",
+      "liveRecord": {"file": "tools/unity_suite_results.json", "backend": ""}
+    },
+    {
+      "id": "roblox", "name": "Roblox Studio", "toolPrefix": "rbx_", "packBackend": "roblox", "findWords": ["roblox"],
+      "module": "mcp-server/mif_roblox", "status": "live", "since": "1.5", "held": true,
+      "docs": "/roblox", "logo": "roblox",
+      "liveRecord": null,
+      "liveNote": "The tools/test_roblox_live_*.py suites run against a real Studio and record nothing in a results file yet."
+    },
+    {
+      "id": "defold", "name": "Defold", "toolPrefix": "df_", "packBackend": "defold", "findWords": ["defold"],
+      "module": "mcp-server/mif_defold", "status": "preview", "since": "1.5", "held": true,
+      "docs": "/docs", "logo": "defold",
+      "liveRecord": null
+    },
+    {
+      "id": "gamemaker", "name": "GameMaker", "toolPrefix": "gm_", "packBackend": "gamemaker", "findWords": ["gamemaker"],
+      "module": "mcp-server/mif_gamemaker", "status": "preview", "since": "1.5", "held": true,
+      "docs": "/docs", "logo": "gamemaker",
+      "liveRecord": null
+    },
+    {
+      "id": "godot", "name": "Godot", "toolPrefix": "gd_", "packBackend": "godot", "findWords": ["godot"],
+      "module": "mcp-server/mif_godot", "status": "preview", "since": "1.5", "held": true,
+      "docs": "/docs", "logo": "godot",
+      "liveRecord": null
+    },
+    {
+      "id": "houdini", "name": "Houdini", "toolPrefix": "hou_", "packBackend": "houdini", "findWords": ["houdini"],
+      "module": "mcp-server/mif_houdini", "status": "preview", "since": "1.5", "held": true,
+      "docs": "/docs", "logo": "houdini",
+      "liveRecord": null
+    },
+    {
+      "id": "gimp", "name": "GIMP", "toolPrefix": "gimp_", "packBackend": "gimp", "findWords": ["gimp"],
+      "module": "mcp-server/mif_gimp", "status": "preview", "since": "1.5", "held": true,
+      "docs": "/docs", "logo": "gimp",
+      "liveRecord": {"file": "tools/raster_suite_results.json", "backend": "gimp"}
+    },
+    {
+      "id": "krita", "name": "Krita", "toolPrefix": "krita_", "packBackend": "krita", "findWords": ["krita"],
+      "module": "mcp-server/mif_krita", "status": "preview", "since": "1.5", "held": true,
+      "docs": "/docs", "logo": "krita",
+      "liveRecord": {"file": "tools/raster_suite_results.json", "backend": "krita"}
+    },
+    {
+      "id": "uefn", "name": "UEFN", "toolPrefix": "uefn_", "packBackend": "uefn", "findWords": ["uefn"],
+      "module": "mcp-server/mif_uefn", "status": "preview", "since": "1.4", "held": false,
+      "docs": "/docs", "logo": "uefn",
+      "liveRecord": null
+    },
+    {
+      "id": "phaser", "name": "Phaser", "toolPrefix": "phaser_", "packBackend": "phaser", "findWords": ["phaser"],
+      "module": "mcp-server/mif_web", "status": "preview", "since": "1.5", "held": true,
+      "docs": "/docs", "logo": "phaser",
+      "liveRecord": null,
+      "liveNote": "No results file records this backend's live runs yet."
+    },
+    {
+      "id": "playcanvas", "name": "PlayCanvas", "toolPrefix": "playcanvas_", "packBackend": "playcanvas", "findWords": ["playcanvas"],
+      "module": "mcp-server/mif_web", "status": "preview", "since": "1.5", "held": true,
+      "docs": "/docs", "logo": "playcanvas",
+      "liveRecord": null,
+      "liveNote": "No results file records this backend's live runs yet."
+    },
+    {
+      "id": "cocos", "name": "Cocos Creator", "toolPrefix": "cocos_", "packBackend": "cocos", "findWords": ["cocos"],
+      "module": "mcp-server/mif_web", "status": "preview", "since": "1.5", "held": true,
+      "docs": "/docs", "logo": "cocos",
+      "liveRecord": null,
+      "liveNote": "No results file records this backend's live runs yet."
+    },
+    {
+      "id": "figma", "name": "Figma", "toolPrefix": "figma_", "packBackend": "figma", "findWords": ["figma"],
+      "module": "mcp-server/mif_web", "status": "preview", "since": "1.5", "held": true,
+      "docs": "/docs", "logo": "figma",
+      "liveRecord": null,
+      "liveNote": "No results file records this backend's live runs yet."
+    },
+    {
+      "id": "tiled", "name": "Tiled", "toolPrefix": "tiled_", "packBackend": "tiled", "findWords": ["tiled", "tmx"],
+      "module": "mcp-server/mif_tiled", "status": "preview", "since": "1.5", "held": true,
+      "docs": "/docs", "logo": "tiled",
+      "liveRecord": null,
+      "liveNote": "tools/tiled_suite_results.json records the headless live runs; the row stays preview until released."
+    },
+    {
+      "id": "ldtk", "name": "LDtk", "toolPrefix": "ldtk_", "packBackend": "ldtk", "findWords": ["ldtk"],
+      "module": "mcp-server/mif_ldtk", "status": "preview", "since": "1.5", "held": true,
+      "docs": "/docs", "logo": "ldtk",
+      "liveRecord": null,
+      "liveNote": "tools/ldtk_suite_results.json records the headless live runs; the row stays preview until released."
+    },
+    {
+      "id": "bevy", "name": "Bevy", "toolPrefix": "bevy_", "packBackend": "bevy", "findWords": ["bevy"],
+      "module": "mcp-server/mif_bevy", "status": "preview", "since": "1.5", "held": true,
+      "docs": "/docs", "logo": "bevy",
+      "liveRecord": null,
+      "liveNote": "No results file records this backend's live runs yet."
+    },
+    {
+      "id": "construct", "name": "Construct 3", "toolPrefix": "construct_", "packBackend": "construct", "findWords": ["construct", "c3"],
+      "module": "mcp-server/mif_web", "status": "preview", "since": "1.5", "held": true,
+      "docs": "/docs", "logo": "construct",
+      "liveRecord": null,
+      "liveNote": "No results file records this backend's live runs yet."
+    },
+    {
+      "id": "minecraft", "name": "Minecraft: Java Edition", "toolPrefix": "mc_", "packBackend": "minecraft",
+      "findWords": ["minecraft"],
+      "module": "mcp-server/mif_minecraft", "status": "preview", "since": "1.5", "held": true,
+      "docs": "/docs", "logo": "",
+      "liveRecord": null,
+      "liveNote": "No results file records this backend's live runs yet. No logo: the game's marks are not used."
+    }
+  ],
+  "_services": "PACKS WHOSE backend IS A SERVICE, NOT A PROGRAM: they carry a backend name of their own and are no program a person opens, so they get no row above, no find word and no place on the site. The backends test accepts a pack backend named here instead of a row.",
+  "services": [
+    {"packBackend": "gen3d", "module": "mcp-server/mif_gen3d", "why": "cloud 3D generation through the person's own provider key"}
+  ]
+}

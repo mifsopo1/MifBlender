@@ -9,10 +9,12 @@ blender/<AddOn>/ - a Blender add-on that registers ops into MifBlender's dispatc
     python mifext.py new <name> [--prefix p_] [--native] [--dir D]   write a working skeleton
     python mifext.py validate <folder> [--load]                      every check the loader makes, and the native half's
     python mifext.py install <folder> [--force]                      validate, then copy into the extensions directory
+    python mifext.py update <folder> [--force]                       replace an installed copy with a newer version
     python mifext.py list                                            what is installed, and what would fail to load
     python mifext.py remove <name>                                   move it to <extensions dir>/.removed/
     python mifext.py install-native <folder> --project <dir> [--force]   copy native/<Plugin>/ into <project>/Plugins/
     python mifext.py install-blender <folder> --addons <dir> [--force]   copy blender/<AddOn>/ into a Blender add-ons folder
+    python mifext.py install-skills (--user | --project <dir> | --dest <dir>) [--force]   copy skills/ to an agent's skills folder
 
 The extensions directory is MIF_EXTENSIONS_DIR (several joined with the path separator; the first is where install
 writes) or, unset, ~/.mifbridge/extensions. The MCP server loads an installed extension only when its environment opts
@@ -40,6 +42,8 @@ import types
 API_VERSIONS = (1,)                 # the server-side api versions this module speaks
 NATIVE_API_VERSION = 2              # MIFBRIDGE_EXTENSION_API_VERSION in Source/MifBridge/Public/MifBridgeExtensionApi.h
 MANIFEST = "mifextension.json"
+FLOW_SUFFIXES = (".json", ".yaml", ".yml")
+SKILL_RE = re.compile(r"^[a-z][a-z0-9-]{1,47}$")
 RESERVED_PREFIXES = ("bl_", "mif_", "kr_", "ue_", "ext_", "vfx_")
 NAME_RE = re.compile(r"^[a-z][a-z0-9_]{1,31}$")
 PREFIX_RE = re.compile(r"^[a-z][a-z0-9]{1,15}_$")
@@ -108,7 +112,8 @@ def check_manifest(m):
     errs = []
     if not isinstance(m, dict):
         return ["%s must hold a JSON object" % MANIFEST]
-    known = {"apiVersion", "name", "version", "description", "prefix", "pack", "module", "tools", "native", "blender"}
+    known = {"apiVersion", "name", "version", "description", "prefix", "pack", "module", "tools", "native", "blender",
+             "flows", "issues", "skills"}
     for k in sorted(set(m) - known):
         errs.append("unknown manifest key %r (known: %s)" % (k, ", ".join(sorted(known))))
     v = m.get("apiVersion")
@@ -197,8 +202,24 @@ def check_manifest(m):
                     errs.append("blender op %r must be lowercase snake_case" % e)
                 elif isinstance(prefix, str) and not e.startswith(prefix):
                     errs.append("blender op %r must start with the prefix %r" % (e, prefix))
-    if not tools and not endpoints and not bl_ops:
-        errs.append("the extension declares nothing: no tools, no native endpoints and no Blender ops")
+    flows = m.get("flows")
+    if flows is not None and (not isinstance(flows, str) or not flows.strip() or os.path.isabs(flows) or
+                              ".." in flows.replace("\\", "/").split("/")):
+        errs.append("flows %r must be a relative folder inside the extension (its .json / .yaml / .yml flows join "
+                    "mif_workflow's library as ext_<name>.<file name>)" % (flows,))
+    skills = m.get("skills")
+    if skills is not None and (not isinstance(skills, str) or not skills.strip() or os.path.isabs(skills) or
+                               ".." in skills.replace("\\", "/").split("/")):
+        errs.append("skills %r must be a relative folder inside the extension (each <skill>/SKILL.md is served by "
+                    "mif_help as ext_<name>.<skill>)" % (skills,))
+    issues = m.get("issues")
+    if issues is not None and not (isinstance(issues, str) and issues.startswith("https://") and len(issues) <= 300 and
+                                   not any(c.isspace() for c in issues)):
+        errs.append("issues %r must be an https:// link of at most 300 characters - where the extension's author takes "
+                    "bug reports (mif_report_draft and a failed call of its endpoints name it)" % (issues,))
+    if not tools and not endpoints and not bl_ops and not flows and not skills:
+        errs.append("the extension declares nothing: no tools, no native endpoints, no Blender ops, no flows and no "
+                    "skills")
     return errs
 
 
@@ -555,6 +576,61 @@ def validate(folder, load=False):
     if os.path.basename(folder) != manifest.get("name"):
         warnings.append("the folder is %r and the extension %r; install names the installed folder after the extension"
                         % (os.path.basename(folder), manifest.get("name")))
+    if isinstance(manifest.get("flows"), str):
+        # FLOWS (matrix 323, 2026-12-02): a folder of workflow documents mif_workflow reads as ext_<name>.<file name>.
+        fdir = os.path.join(folder, manifest["flows"])
+        docs = sorted(f for f in os.listdir(fdir) if os.path.splitext(f)[1].lower() in FLOW_SUFFIXES)             if os.path.isdir(fdir) else []
+        checked.append("flows folder")
+        if not docs:
+            errors.append("flows names %s, which holds no .json, .yaml or .yml flow" % fdir)
+        for f in docs:
+            if f.lower().endswith(".json"):
+                try:
+                    with open(os.path.join(fdir, f), encoding="utf-8") as fh:
+                        doc = json.load(fh)
+                except (OSError, ValueError) as exc:
+                    errors.append("flow %s is not JSON: %s" % (f, exc))
+                    continue
+                if not isinstance(doc, dict) or not isinstance(doc.get("steps"), list) or not doc["steps"]:
+                    errors.append("flow %s is not a flow {steps: [...]}" % f)
+        not_checked.append("each flow's steps against the live endpoints (mif_workflow checks them before a run)")
+    if isinstance(manifest.get("skills"), str):
+        # SKILLS (matrix 313 / 321, 2026-12-02): <skill>/SKILL.md, served by mif_help as ext_<name>.<skill>.
+        sdir = os.path.join(folder, manifest["skills"])
+        found = [d for d in (sorted(os.listdir(sdir)) if os.path.isdir(sdir) else [])
+                 if os.path.isfile(os.path.join(sdir, d, "SKILL.md"))]
+        checked.append("skills folder")
+        if not found:
+            errors.append("skills names %s, which holds no <skill>/SKILL.md" % sdir)
+        for d in found:
+            if not SKILL_RE.match(d):
+                errors.append("skill folder %r must be lowercase letters, digits and '-' (it is served as ext_%s.%s)"
+                              % (d, manifest.get("name"), d))
+            with open(os.path.join(sdir, d, "SKILL.md"), encoding="utf-8", errors="replace") as fh:
+                head = fh.read(2000)
+            if not head.startswith("---") or "\ndescription:" not in head.split("\n---", 1)[0]:
+                errors.append("skill %s has no front matter with a description: line (--- description: ... ---)" % d)
+        # THE NAMES THE SKILLS QUOTE (matrix 322, 2026-12-03): checked against the build plus this extension's own tools,
+        # native endpoints and Blender ops by a dev test, when this copy sits in a MifBridge checkout
+        # (the audit reads the Source tree); a shipped server without it says so.
+        audit_path = os.path.join(os.path.dirname(HERE), "audit_skill_names.py")
+        if found and os.path.isfile(audit_path) and _plugin_root():
+            try:
+                spec = importlib.util.spec_from_file_location("audit_skill_names", audit_path)
+                audit = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(audit)
+                r = audit.check_extension(folder)
+            except Exception as exc:      # noqa: BLE001 - reported as not checked, never as clean
+                r = {"error": "the skill-name audit failed to run: %s" % exc}
+            if r.get("error"):
+                not_checked.append("the names the skills quote: %s" % r["error"])
+            else:
+                checked.append("the names the skills quote (%d, against the build and this extension)" % r["checked"])
+                for f in r.get("findings") or []:
+                    errors.append("skill %s:%d quotes `%s` - %s" % (f["file"], f["line"], f["name"], f["why"]))
+        elif found:
+            not_checked.append("the names the skills quote: MifBridge's skill-name audit and its Source are not "
+                               "beside this copy of mifext.py")
     tools = builtin_tools()
     if tools is None:
         not_checked.append("prefix clash with MifBridge's tools (packs.json not found beside mifext.py)")
@@ -717,6 +793,50 @@ def install(folder, force=False):
     if manifest.get("native"):
         out["nativeNote"] = ("the native half is not installed by this: run install-native with --project <your "
                              "project folder>, then build the project")
+    return out
+
+
+def _version_key(v):
+    """A dotted version as a tuple of whole numbers ('1.2.10' -> (1, 2, 10)), or None when it is not one."""
+    parts = str(v).strip().lstrip("vV").split(".")
+    return tuple(int(x) for x in parts) if parts and all(x.isdigit() for x in parts) else None
+
+
+def update(folder, force=False):
+    """MATRIX 330 (2026-12-02): replace an INSTALLED extension with a newer version of it. Refuses a name that is not
+    installed (that is install), and a version that is not newer - the same or older, or one that cannot be compared as
+    dotted numbers - unless force. The old copy is moved to .removed/, as install --force does."""
+    folder = os.path.abspath(folder)
+    manifest, errs = read_manifest(folder)
+    if errs:
+        return {"ok": False, "error": "not updated - %s" % "; ".join(errs)}
+    installed = None
+    for root in extension_dirs():
+        path = os.path.join(root, manifest["name"])
+        if os.path.isfile(os.path.join(path, MANIFEST)):
+            installed = path
+            break
+    if installed is None:
+        return {"ok": False, "error": "%r is not installed in %s - use install for a first copy"
+                                      % (manifest["name"], ", ".join(extension_dirs()))}
+    if os.path.normcase(installed) != os.path.normcase(os.path.join(extension_dirs()[0], manifest["name"])):
+        return {"ok": False, "error": "%r is installed in %s, not the first extensions directory install writes to - "
+                                      "update it there by hand" % (manifest["name"], installed)}
+    old, _ = read_manifest(installed)
+    was, now = (old or {}).get("version"), manifest["version"]
+    ka, kb = _version_key(was), _version_key(now)
+    if not force:
+        if ka is None or kb is None:
+            return {"ok": False, "from": was, "to": now,
+                    "error": "versions %r and %r are not both dotted numbers, so newer cannot be told - pass --force to "
+                             "replace it anyway" % (was, now)}
+        if kb <= ka:
+            return {"ok": False, "from": was, "to": now,
+                    "error": "%s is not newer than the installed %s - pass --force to replace it anyway (a downgrade or "
+                             "a reinstall)" % (now, was)}
+    out = install(folder, force=True)
+    if out.get("ok"):
+        out.update({"from": was, "to": now})
     return out
 
 
@@ -998,8 +1118,8 @@ def _print(result):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(prog="mifext.py", description="MifBridge extensions: new, validate, install, list, "
-                                 "remove, install-native, install-blender. Local folders only - nothing is downloaded.")
+    ap = argparse.ArgumentParser(prog="mifext.py", description="MifBridge extensions: new, validate, install, update, "
+                                 "list, remove, install-native, install-blender, install-skills. Local folders only - nothing is downloaded.")
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("new", help="write a working extension skeleton")
     p.add_argument("name")
@@ -1012,6 +1132,9 @@ def main(argv=None):
     p = sub.add_parser("install", help="validate, then copy into the extensions directory")
     p.add_argument("folder")
     p.add_argument("--force", action="store_true")
+    p = sub.add_parser("update", help="replace an installed extension with a newer version of it")
+    p.add_argument("folder")
+    p.add_argument("--force", action="store_true", help="also a downgrade, a reinstall or versions that cannot be compared")
     sub.add_parser("list", help="the installed extensions")
     p = sub.add_parser("remove", help="move an installed extension to .removed/")
     p.add_argument("name")
@@ -1023,13 +1146,24 @@ def main(argv=None):
     p.add_argument("folder")
     p.add_argument("--addons", required=True, help="Blender's scripts/addons folder")
     p.add_argument("--force", action="store_true")
+    p = sub.add_parser("install-skills", help="copy the shipped skills into an agent's skills folder")
+    g = p.add_mutually_exclusive_group(required=True)
+    g.add_argument("--user", action="store_true", help="~/.claude/skills")
+    g.add_argument("--project", dest="skills_project", help="<project>/.claude/skills")
+    g.add_argument("--dest", help="any skills folder")
+    p.add_argument("--force", action="store_true")
     a = ap.parse_args(argv)
+    if a.cmd == "install-skills":
+        import mifskills
+        return _print(mifskills.install_skills(user=a.user, project=a.skills_project, dest=a.dest, force=a.force))
     if a.cmd == "new":
         return _print(scaffold(a.name, a.dir, a.prefix, a.native))
     if a.cmd == "validate":
         return _print(validate(a.folder, a.load))
     if a.cmd == "install":
         return _print(install(a.folder, a.force))
+    if a.cmd == "update":
+        return _print(update(a.folder, a.force))
     if a.cmd == "list":
         return _print(list_installed())
     if a.cmd == "remove":

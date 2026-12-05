@@ -1511,3 +1511,6 @@ def rbx_anim_audit(root: Any = "game", check: bool = True, max_scripts: int = 50
     if fails:
         out["error"] = "%d animation fault(s): %s" % (len(fails), ", ".join(sorted({f["kind"] for f in fails})))
     return out
+
+
+T._join_late(__all__, globals())

@@ -2279,15 +2279,4 @@ def rbx_ui_animate(sequences: Any = None, parent: Any = "ReplicatedStorage", nam
     return out
 
 
-def _register():
-    """Join tools.TOOLS and PACK when this module finished loading after tools.py did: imported first, it loads tools.py
-    (through domain_geo), whose own import line then finds this module half-made and takes no names from it."""
-    if isinstance(vars(T).get("TOOLS"), dict):
-        for n in __all__:
-            if n not in T.TOOLS:
-                setattr(T, n, globals()[n])
-                T.TOOLS[n] = globals()[n]
-        T.PACK["tools"] = sorted(T.TOOLS)
-
-
-_register()
+T._join_late(__all__, globals())

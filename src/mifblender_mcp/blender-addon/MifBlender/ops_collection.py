@@ -354,6 +354,9 @@ def op_list_collections(params):
     rows = exclude_rows(rows, params)
     matched = len(rows)
     rows, extra = limit_rows(rows, params, "collection(s)")
+    from .ops_common import empty_listing        # noqa: PLC0415 - the list ops' empty-result rule
+    extra.update(empty_listing("collections", matched, len(bpy.data.collections), present=bpy.data.collections.keys(),
+                               filters={"nameExcludes": params.get("nameExcludes")}))
     return dict({
         "ok": True,
         "viewLayer": vl.name,
@@ -734,9 +737,21 @@ def op_delete_collection(params):
     root_after = {o.name for o in _scene_root().objects}
     homeless = sorted(o.name for o in bpy.data.objects
                       if not after.get(o.name) and o.name not in root_after)
+    # READ BACK THE REST (2026-12-04, op audit): the collection's absence and the homeless set were read; where each
+    # rehomed object and relinked child landed, and that a deleted object is gone, were not.
+    in_target = set(target.objects.keys())
+    not_rehomed = sorted(n for n in rehomed if n not in in_target)
+    not_relinked = sorted(n for n in relinked if n not in target.children.keys())
+    still_there = sorted(n for n in deleted if bpy.data.objects.get(n) is not None)
+    if not_rehomed or not_relinked or still_there:
+        raise MifOpError("delete_collection removed '%s' and read back: rehomed but not in '%s': %s; relinked but not "
+                         "its child: %s; deleted but still present: %s. The collection IS gone - check the scene."
+                         % (name, target.name, not_rehomed or "none", not_relinked or "none", still_there or "none"))
     return {
         "ok": True,
         "deletedCollection": name,
+        "readBack": {"collectionGone": True, "rehomedInTarget": len(rehomed), "childrenRelinked": len(relinked),
+                     "objectsGone": len(deleted), "objectsInNoCollection": len(homeless), "matches": True},
         "objectsDeleted": sorted(deleted),
         "objectsRehomedTo": target.name if rehomed else None,
         "objectsRehomed": sorted(rehomed),

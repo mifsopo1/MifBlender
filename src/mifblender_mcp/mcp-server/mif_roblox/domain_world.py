@@ -1706,7 +1706,7 @@ def _write_and_clear(c0, mat, occ, clear):
 def rbx_terrain_heightmap(origin: list, source: str = None, heights: list = None, height_scale: float = None,
                           size: list = None, width: int = None, material: str = "Grass", paint: list = None,
                           up: str = "y", obj_scale: float = 1.0, verify_points: int = 64, air_above: Any = None) -> dict:
-    "Roblox Studio terrain from heights: a PNG (red channel, 0-255 times height_scale), a 16-bit little-endian RAW or .r16 (0-65535 times height_scale; width when not square), an OBJ exported from Blender (Y up by default; heights in studs times obj_scale) or heights, a list of rows (z) of studs (x), null (like 0 or below) for a column left as it is - a round island's grid past its edge. origin [x, y, z] is the minimum corner on the 4-stud grid; one sample per 4-stud column, or size [x, z] in studs to resample to. Each column is written by WriteVoxels so the surface smooth terrain draws stands at its height: the voxels hold h - 2 studs, because Studio draws a surface half a cell (2 studs) above the solid it is given; a height between 0 and 2 is drawn at 2, the lowest a column on that origin can stand (lowered, counted). material, or paint rules [{material, min_height, max_height, min_slope, max_slope}] in studs and degrees, first match wins. Read back: heights sampled by WorldRoot:Raycast against Terrain only (a part over the ground is never hit) at up to verify_points columns, each within 1 stud of the range of its 3x3 neighbourhood (on flat ground, its own height; at a cliff smooth terrain blends a column toward its neighbours, and byNeighbourhood counts those); a neighbour past the block's edge is the terrain already standing there, read by a ray too (besideRead, besideTerrain), so a tile written beside an earlier one is judged against it. The reply says surface \"drawn\" and surfaceConvention 2: the drawn surface is the height given (convention 1, before the fix, wrote solid to h and drew it 2 studs high), so a caller never needs its own +2. The block written is the tile's footprint from origin up to its own highest column, so terrain standing above that (an older, taller build's hills) survives as arches, slabs and floating discs over the new ground (RB3065): air_above true also empties the footprint from the block's top up to the top of Terrain.MaxExtents, or a number up to that world height in studs (aligned up to the 4-stud grid, held inside MaxExtents), by Terrain:FillRegion with Air in as few calls as the measured per-call limit allows (airAbove.calls), in the same undo step as the write; read back by Terrain:ReadVoxels on up to 9 sample columns of the footprint over the whole cleared height, every cell of which must be empty (airAbove.columnsRead, solidLeft). The cleared region is gated like the write, so in scratch-box mode give a ceiling inside the box. rbx_terrain_voxels floating with this heightmap finds what is left standing above it."
+    "Roblox Studio terrain from heights: a PNG (red channel, 0-255 times height_scale), a 16-bit little-endian RAW or .r16 (0-65535 times height_scale; width when not square), an OBJ exported from Blender (Y up by default; heights in studs times obj_scale) or heights, a list of rows (z) of studs (x), null (like 0 or below) for a column left as it is - a round island's grid past its edge. origin [x, y, z] is the minimum corner on the 4-stud grid; one sample per 4-stud column, or size [x, z] in studs to resample to. Each column is written by WriteVoxels so the surface smooth terrain draws stands at its height: the voxels hold h - 2 studs, because Studio draws a surface half a cell (2 studs) above the solid it is given; a height between 0 and 2 is drawn at 2, the lowest a column on that origin can stand (lowered, counted). material, or paint rules [{material, min_height, max_height, min_slope, max_slope}] in studs and degrees, first match wins. Read back: heights sampled by WorldRoot:Raycast against Terrain only (a part over the ground is never hit) at up to verify_points columns, each within 1 stud of the range of its 3x3 neighbourhood (a rough material's ray within its measured relief instead: Rock 1.25, Brick and WoodPlanks 2, Concrete 1 - the sample names its material and tolerance) (on flat ground, its own height; at a cliff smooth terrain blends a column toward its neighbours, and byNeighbourhood counts those); a neighbour past the block's edge is the terrain already standing there, read by a ray too (besideRead, besideTerrain), so a tile written beside an earlier one is judged against it. The reply says surface \"drawn\" and surfaceConvention 2: the drawn surface is the height given (convention 1, before the fix, wrote solid to h and drew it 2 studs high), so a caller never needs its own +2. The block written is the tile's footprint from origin up to its own highest column, so terrain standing above that (an older, taller build's hills) survives as arches, slabs and floating discs over the new ground (RB3065): air_above true also empties the footprint from the block's top up to the top of Terrain.MaxExtents, or a number up to that world height in studs (aligned up to the 4-stud grid, held inside MaxExtents), by Terrain:FillRegion with Air in as few calls as the measured per-call limit allows (airAbove.calls), in the same undo step as the write; read back by Terrain:ReadVoxels on up to 9 sample columns of the footprint over the whole cleared height, every cell of which must be empty (airAbove.columnsRead, solidLeft). The cleared region is gated like the write, so in scratch-box mode give a ceiling inside the box. rbx_terrain_voxels floating with this heightmap finds what is left standing above it."
     if not _vec(origin) or any(float(x) % VOXEL for x in origin):
         return {"ok": False, "ran": False, "error": "origin is [x, y, z] in studs on the 4-stud grid"}
     if air_above is not None and not isinstance(air_above, bool) and not _num(air_above):
@@ -1777,7 +1777,7 @@ def rbx_terrain_heightmap(origin: list, source: str = None, heights: list = None
     # Sample columns on an even grid, skipping the edges where a ray may graze the side.
     want = max(1, min(int(verify_points or 0), nx * nz, 400))
     step = max(1, int(math.sqrt(nx * nz / want)))
-    samples, bad, by_nb = [], [], 0
+    samples, bad, by_nb, relief = [], [], 0, None
     base = origin[1]
 
     beside = {}                 # a column just outside the block: the terrain already there, read once (None: none)
@@ -1803,6 +1803,8 @@ def rbx_terrain_heightmap(origin: list, source: str = None, heights: list = None
             hit, err = _raycast_down(x, z, base + top + 64, top + 128)
             if err:
                 return dict(err, ok=False, written=w, error="written, but the Raycast read-back failed: %s" % err.get("error"))
+            if relief is None:
+                from mif_roblox.domain_terrain2 import RELIEF as relief   # imported here: it loads after this module
             got = hit["position"][1] - base if hit.get("hit") else None
             near = [d for d in (drawn(i + a, k + b) for a in (-1, 0, 1) for b in (-1, 0, 1)) if d is not None]
             lo, hi = min(near + [0.0] if len(near) < 9 else near), max(near)   # an empty neighbour pulls toward the base
@@ -1814,9 +1816,15 @@ def rbx_terrain_heightmap(origin: list, source: str = None, heights: list = None
                 bad.append(s)
                 continue
             s["outside"] = round(max(0.0, lo - got, got - hi), 3)
-            if s["outside"] > HEIGHT_TOL:
+            # a rough material draws its top with relief (Rock up to ~1.1 studs, Brick 2; RB3122): judged by the
+            # material the ray hit, as rbx_terrain_* surface checks are, while Grass and the smooth ones keep 1 stud
+            tol = max(HEIGHT_TOL, relief.get(hit.get("material"), 0.0))
+            s["material"] = hit.get("material")
+            if tol > HEIGHT_TOL:
+                s["tolerance"] = tol
+            if s["outside"] > tol:
                 bad.append(s)
-            elif abs(got - h) > HEIGHT_TOL:
+            elif abs(got - h) > tol:
                 by_nb += 1
     out = {"ok": not bad and bool(samples), "verified": not bad and bool(samples), "region": _studs(c0, c1),
            "columns": [nx, nz], "maxHeight": round(top, 3), "painted": painted, "writeCalls": w["calls"],
@@ -3157,3 +3165,6 @@ def rbx_render_settings_get(set: dict = None) -> dict:  # noqa: A002 - the verb 
 
 
 __all__ = sorted(n for n in globals() if n.startswith("rbx_") and callable(globals()[n]))
+
+
+T._join_late(__all__, globals())

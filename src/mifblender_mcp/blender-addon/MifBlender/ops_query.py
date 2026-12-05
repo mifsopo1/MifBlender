@@ -943,7 +943,7 @@ def op_vertex_info(params):
 
 _SELF_KEYS ={"object", "name", "material", "slot", "axis", "direction", "angle", "minArea",
               "maxArea", "insideBox", "boxMin", "boxMax", "smooth", "limit", "evaluated",
-              "requireAll", "towardPoint", "nonManifold", "uvBox", "uvLayer", "trait"}
+              "requireAll", "towardPoint", "nonManifold", "uvBox", "uvLayer", "trait", "sides"}
 
 # SELECT BY TRAIT (2026-10-06): mesh_quality lists only the first 50 of each defect, and nothing listed the interior
 # faces at all. Each trait is read from how many faces share each of a face's edges - the same count mesh_quality uses.
@@ -1024,6 +1024,8 @@ def op_select_faces(params):
                               1e-9 m2) - the full list mesh_quality caps at 50 (2026-10-06); ENCLOSED (every edge
                               shared by more than two faces: Blender's Select Interior Faces, a wall left inside a
                               solid by a join - 2026-11-29)
+      sides {min, max}        faces with that many corners, either bound optional and inclusive - {min: 5} is the n-gons,
+                              to triangulate alone (clean_mesh triangulate "ngons"; 2026-12-02)
       requireAll (bool)       AND all criteria (default) or OR them
       limit (int)             cap on returned indices, 0 for all of them. The COUNT is always exact.
       evaluated (bool)        test the modifier result rather than the base mesh. Default FALSE here, unlike the
@@ -1130,6 +1132,16 @@ def op_select_faces(params):
         if trait not in FACE_TRAITS:
             raise MifOpError("trait must be one of %s, got %r. NOTHING was searched." % (", ".join(FACE_TRAITS), trait))
     require_all = take_bool(params, "requireAll", default=True)
+    sides = params.get("sides")
+    if sides is not None:
+        if not isinstance(sides, dict) or not sides or set(sides) - {"min", "max"}:
+            raise MifOpError("sides is {min, max} - the corner count, either bound, inclusive - got %r. NOTHING was "
+                             "searched." % (sides,))
+        s_min = take_int(sides, "min", default=3)
+        s_max = take_int(sides, "max", default=1_000_000)
+        if s_min < 3 or s_max < s_min:
+            raise MifOpError("sides wants 3 <= min <= max, got %r. NOTHING was searched." % (sides,))
+        sides = (s_min, s_max)
     non_manifold = take_bool(params, "nonManifold") if "nonManifold" in params else None
     uv_lo, uv_hi = _uv_box(params)
     uv_name = take(params, "uvLayer", kind=str)
@@ -1140,10 +1152,10 @@ def op_select_faces(params):
     tests = [t for t in (want_mat is not None or want_slot is not None,
                          direction is not None, min_area is not None, max_area is not None,
                          box_min is not None, smooth is not None, toward is not None,
-                         non_manifold is not None, uv_lo is not None, trait is not None) if t]
+                         non_manifold is not None, uv_lo is not None, trait is not None, sides is not None) if t]
     if not tests:
         raise MifOpError("no criteria given - pass at least one of material, slot, axis, "
-                         "direction, towardPoint, minArea, maxArea, insideBox, smooth, nonManifold, uvBox or trait. "
+                         "direction, towardPoint, minArea, maxArea, insideBox, smooth, nonManifold, uvBox, trait or sides. "
                          "Without "
                          "one this would return every face, which face_info already does.")
 
@@ -1236,6 +1248,8 @@ def op_select_faces(params):
             u = sum(uv_data[i].uv[0] for i in range(first, first + n)) / n
             v = sum(uv_data[i].uv[1] for i in range(first, first + n)) / n
             results.append(("uvBox", uv_lo[0] <= u <= uv_hi[0] and uv_lo[1] <= v <= uv_hi[1]))
+        if sides is not None:
+            results.append(("sides", sides[0] <= poly.loop_total <= sides[1]))
         if trait is not None:
             if trait == "DEGENERATE":
                 hit = world_area < _DEGENERATE_FACE_AREA
@@ -1907,7 +1921,7 @@ def op_set_shading(params):
                  "rather than a failure.") if smooth is not None and changed == 0 else None,
     }
 
-_OVERLAP_KEYS = {"a", "b", "objects", "tolerance", "maxSamples", "evaluated"}
+_OVERLAP_KEYS = {"a", "b", "objects", "tolerance", "maxSamples", "evaluated", "instances"}
 
 _DEFAULT_OVERLAP_SAMPLES = 2000
 _OVERLAP_GRID = 7          # cell centers per axis over the common box when faces cross and no sample is inside
@@ -2031,6 +2045,40 @@ def _inside_parity(tree, point, tol, box):
     return True
 
 
+def world_tris(obj, depsgraph, use_eval, instances):
+    """An object's surface as WORLD-space triangles: its own mesh (evaluated or base) and, with instances, the mesh of
+    every instance it draws at that instance's world matrix - the geometry the evaluated mesh leaves out. Returns
+    {verts, tris, centres (each polygon's centre, world), instances (how many were added), sources}."""
+    verts, tris, centres = [], [], []
+
+    def add(mesh, mw):
+        base = len(verts)
+        verts.extend(mw @ v.co for v in mesh.vertices)
+        mesh.calc_loop_triangles()
+        tris.extend((base + lt.vertices[0], base + lt.vertices[1], base + lt.vertices[2]) for lt in mesh.loop_triangles)
+        centres.extend(mw @ p.center for p in mesh.polygons)
+
+    if obj.type == "MESH":
+        source = obj.evaluated_get(depsgraph) if use_eval else obj
+        mesh = source.to_mesh()
+        try:
+            add(mesh, obj.matrix_world.copy())
+        finally:
+            source.to_mesh_clear()
+    n = 0
+    if use_eval and instances and drawn_instances(obj, depsgraph):
+        name = obj.name
+        for inst in depsgraph.object_instances:
+            if not (inst.is_instance and inst.parent is not None and inst.parent.original.name == name):
+                continue
+            io = inst.object
+            if io is None or io.type != "MESH" or io.data is None:
+                continue
+            add(io.data, inst.matrix_world.copy())
+            n += 1
+    return {"verts": verts, "tris": tris, "centres": centres, "instances": n}
+
+
 def _points_box(points):
     return ([min(p[i] for p in points) for i in range(3)], [max(p[i] for p in points) for i in range(3)])
 
@@ -2074,6 +2122,14 @@ def op_objects_overlap(params):
       maxSamples (int)      cap on containment sample points per object. Default 2000.
       evaluated (bool)      use the MODIFIER RESULT rather than the base mesh. Default true - what
                             renders and what collides is the evaluated geometry.
+      instances (bool)      with evaluated: the instances an object draws (Geometry Nodes instances,
+                            particles, vertex/face or collection instancing) are part of its geometry.
+                            Default true. An EMPTY that instances a collection is then a valid object.
+
+    INSTANCES ARE GEOMETRY (2026-12-04, op audit): the evaluated mesh holds none of an object's instances,
+    so an object built from them answered from its bare mesh - DISJOINT against what its instances cut
+    through, with only an instancesNote saying so. Now each instance's mesh is added at its own world
+    matrix (instancesIncluded counts them), and the verdict is the full one.
     """
     reject_unknown(params, _OVERLAP_KEYS, "objects_overlap")
     pair = params.get("objects")
@@ -2095,27 +2151,49 @@ def op_objects_overlap(params):
     if max_samples < 1:
         raise MifOpError("maxSamples must be at least 1, got %d." % max_samples)
     use_eval = take_bool(params, "evaluated", default=True)
+    want_inst = take_bool(params, "instances", default=True)
+    if want_inst and not use_eval and params.get("instances") is not None:
+        raise MifOpError("instances reads the evaluated scene; with evaluated false there are none to include.")
+    with_inst = use_eval and want_inst
 
     obj_a, obj_b = get_object(a_name), get_object(b_name)
+    # NO DEPSGRAPH BEFORE THE TYPE CHECK: drawn_instances evaluates only for an object that can draw instances, so a
+    # plain lamp or camera is refused without the scene being evaluated (as in closest_point_on_mesh above).
     # BOTH TYPE CHECKS BEFORE EITHER MESH READ. Interleaved, a non-MESH `b` goes unreported
     # whenever `a` has anything odd about its data - and the type check is the one guarding against
     # a class of object this op must never hand to a BVH builder.
+    inst_n = {}
     for obj in (obj_a, obj_b):
-        if obj.type != "MESH":
-            raise MifOpError("'%s' is a %s. Only meshes have a surface to intersect."
-                             % (obj.name, obj.type))
+        inst_n[obj.name] = drawn_instances(obj) if with_inst else 0
+        if obj.type != "MESH" and not inst_n[obj.name]:
+            raise MifOpError("'%s' is a %s%s. Only meshes, and objects that draw mesh instances, have a surface to "
+                             "intersect." % (obj.name, obj.type, " drawing no instances" if with_inst else ""))
+    depsgraph = bpy.context.evaluated_depsgraph_get()
     # THE MESH THAT IS ASKED IS THE MESH THAT IS CHECKED, as in closest_point_on_mesh: the base mesh was checked for
     # faces even with evaluated true, so an object whose faces all come from its modifiers was refused on the
     # default path.
-    depsgraph = bpy.context.evaluated_depsgraph_get()
+    geo = {}
     for obj in (obj_a, obj_b):
+        if inst_n[obj.name]:
+            geo[obj.name] = world_tris(obj, depsgraph, True, True)
+            if not geo[obj.name]["tris"]:
+                raise MifOpError("'%s' has no faces after its modifiers or in its %d instance(s), so it encloses "
+                                 "nothing and cannot overlap anything." % (obj.name, inst_n[obj.name]))
+            continue
         mesh = obj.evaluated_get(depsgraph).data if use_eval else obj.data
         if not mesh.polygons:
             raise MifOpError("'%s' has no faces %s, so it encloses nothing and cannot overlap anything."
                              % (obj.name, "after its modifiers" if use_eval else "in its base mesh"))
 
-    tree_a, pts_a = _world_bvh(obj_a, depsgraph, use_eval)
-    tree_b, pts_b = _world_bvh(obj_b, depsgraph, use_eval)
+    def _tree(obj):
+        g = geo.get(obj.name)
+        if g is None:
+            return _world_bvh(obj, depsgraph, use_eval)
+        return (mathutils.bvhtree.BVHTree.FromPolygons(g["verts"], g["tris"], all_triangles=True),
+                list(g["verts"]) + list(g["centres"]))
+
+    tree_a, pts_a = _tree(obj_a)
+    tree_b, pts_b = _tree(obj_b)
 
     # SUBSAMPLED BY STRIDE, NOT BY TRUNCATION. Taking the first N points of a mesh samples one
     # corner of it, which on a large object is a different question from the one that was asked.
@@ -2200,6 +2278,8 @@ def op_objects_overlap(params):
     # given, so a caller can see the disagreement rather than take it on faith that the expensive
     # path was worth taking.
     def _aabb(obj):
+        if obj.name in geo:                    # an instancer's own bound_box does not hold its instances
+            return _points_box(geo[obj.name]["verts"])
         corners = [obj.matrix_world @ mathutils.Vector(c) for c in obj.bound_box]
         return ([min(c[i] for c in corners) for i in range(3)],
                 [max(c[i] for c in corners) for i in range(3)])
@@ -2243,9 +2323,11 @@ def op_objects_overlap(params):
         "samplesTested": {"a": len(sam_a), "b": len(sam_b), "strideA": stride_a,
                           "strideB": stride_b},
         "aabbSaysOverlap": aabb_overlap,
-        "instancesNote": (" ".join(n for n in (instances_note(obj_a, "this overlap test"),
-                                              instances_note(obj_b, "this overlap test")) if n) or None)
-        if use_eval else None,
+        "instancesIncluded": {obj_a.name: geo[obj_a.name]["instances"] if obj_a.name in geo else 0,
+                              obj_b.name: geo[obj_b.name]["instances"] if obj_b.name in geo else 0},
+        "instancesNote": (" ".join(n for n in (instances_note(obj_a, "this overlap test (instances false)"),
+                                              instances_note(obj_b, "this overlap test (instances false)")) if n)
+                          or None) if use_eval and not with_inst else None,
         # THE HEADLINE WHEN THEY DISAGREE. An AABB test is what this was being approximated with,
         # and this is the case that made it worth replacing.
         "aabbWouldHaveLied": aabb_overlap != truth,
@@ -2256,6 +2338,295 @@ def op_objects_overlap(params):
         (("the geometry overlaps and the bounding-box test agrees, so the cheap answer would have "
           "been right here too.") if aabb_overlap and truth else None),
     }
+
+# --------------------------------------------------------------------------------------------- mesh_crossing_report
+
+_CROSS_KEYS = {"a", "b", "objects", "evaluated", "instances", "weld", "maxPairs", "maxLoops", "maxPointsPerLoop",
+               "maxSamples"}
+_CROSS_MAX_PAIRS = 200000
+
+
+def _plane_cut(tri, d, eps):
+    """Where triangle `tri` meets a plane its corners are signed distances `d` from: its corners on the plane and the
+    points where an edge changes side. Two points for a crossing, one for a touch, none when it stays on one side."""
+    out = [tri[i] for i in range(3) if abs(d[i]) <= eps]
+    for i, j in ((0, 1), (1, 2), (2, 0)):
+        if (d[i] > eps and d[j] < -eps) or (d[i] < -eps and d[j] > eps):
+            t = d[i] / (d[i] - d[j])
+            out.append(tri[i].lerp(tri[j], t))
+    return out
+
+
+def _tri_tri_segment(p, q):
+    """The segment where triangles p and q (three world Vectors each) cross: (start, end), "coplanar", or None."""
+    n2 = (q[1] - q[0]).cross(q[2] - q[0])
+    n1 = (p[1] - p[0]).cross(p[2] - p[0])
+    if n1.length < 1e-20 or n2.length < 1e-20:
+        return None
+    n1.normalize()
+    n2.normalize()
+    scale = max(max(abs(c) for v in p for c in v), max(abs(c) for v in q for c in v), 1.0)
+    eps = 1e-7 * scale
+    dp = [n2.dot(x - q[0]) for x in p]
+    if all(x > eps for x in dp) or all(x < -eps for x in dp):
+        return None
+    if all(abs(x) <= eps for x in dp):
+        return "coplanar"
+    dq = [n1.dot(x - p[0]) for x in q]
+    if all(x > eps for x in dq) or all(x < -eps for x in dq):
+        return None
+    cp, cq = _plane_cut(p, dp, eps), _plane_cut(q, dq, eps)
+    if not cp or not cq:
+        return None
+    line = n1.cross(n2)
+    if line.length < 1e-12:
+        return "coplanar"
+    line.normalize()
+    sp = sorted(cp, key=line.dot)
+    sq = sorted(cq, key=line.dot)
+    a0, a1 = sp[0], sp[-1]
+    b0, b1 = sq[0], sq[-1]
+    lo = max(line.dot(a0), line.dot(b0))
+    hi = min(line.dot(a1), line.dot(b1))
+    if hi < lo - eps:
+        return None
+    ta0, ta1 = line.dot(a0), line.dot(a1)
+
+    def at(t):
+        if ta1 - ta0 < 1e-15:
+            return a0.copy()
+        return a0.lerp(a1, (t - ta0) / (ta1 - ta0))
+
+    s, e = at(lo), at(max(lo, hi))
+    if (e - s).length <= eps:
+        return None
+    return s, e
+
+
+def _chain_segments(segs, weld):
+    """Segments (start, end) welded at `weld` and walked into chains: [(node positions, closed)]. A node where three
+    or more segments meet ends the chains through it."""
+    ends = [p for sg in segs for p in sg]
+    from mathutils.kdtree import KDTree   # noqa: PLC0415 - the offline stub has no submodules
+    kd = KDTree(len(ends))
+    for i, p in enumerate(ends):
+        kd.insert(p, i)
+    kd.balance()
+    parent = list(range(len(ends)))
+
+    def root(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for i, p in enumerate(ends):
+        for _co, j, _d in kd.find_range(p, weld):
+            a, b = root(i), root(j)
+            if a != b:
+                parent[max(a, b)] = min(a, b)
+    node_pos = {}
+    for i, p in enumerate(ends):
+        node_pos.setdefault(root(i), p)
+    edges = set()
+    for k in range(len(segs)):
+        a, b = root(2 * k), root(2 * k + 1)
+        if a != b:
+            edges.add((min(a, b), max(a, b)))
+    adj = {}
+    for a, b in edges:
+        adj.setdefault(a, []).append(b)
+        adj.setdefault(b, []).append(a)
+    used = set()
+    chains = []
+
+    def walk(start, nxt):
+        path = [start]
+        prev, cur = start, nxt
+        used.add((min(prev, cur), max(prev, cur)))
+        while True:
+            path.append(cur)
+            if cur == start:
+                return path, True
+            if len(adj[cur]) != 2:
+                return path, False
+            step = [x for x in adj[cur] if (min(cur, x), max(cur, x)) not in used]
+            if not step:
+                return path, False
+            prev, cur = cur, step[0]
+            used.add((min(prev, cur), max(prev, cur)))
+
+    for start in sorted(adj, key=lambda n: len(adj[n]) == 2):      # chain ends and junctions first, then the rings
+        for nxt in adj[start]:
+            if (min(start, nxt), max(start, nxt)) not in used:
+                path, closed = walk(start, nxt)
+                chains.append(([node_pos[n] for n in path], closed))
+    return chains
+
+
+def op_mesh_crossing_report(params):
+    """Where two meshes cross: the intersection as loops of world points, each with its centre, length and how deep
+    the deeper side sinks into the other. Read-only.
+
+    WHY (2026-12-04, op audit): objects_overlap says WHETHER two meshes intersect; two queries then needed WHERE - the
+    crossing curve a boolean would cut along, how long it is, and which part pokes how far into the other - and built
+    it by hand in run_python.
+
+    HOW: both surfaces in world space as triangles (instances included, as objects_overlap now does); a BVH overlap
+    gives the candidate triangle pairs; each pair's exact crossing segment (the two triangles' plane cuts intersected
+    along their common line); the segments welded at `weld` and walked into loops. Coplanar pairs carry no crossing
+    line and are counted, not chained.
+
+    DEPTH: every vertex and face centre (strided to maxSamples) of each mesh that lies inside the other (ray parity,
+    as objects_overlap) is measured to the other's surface and given to the nearest loop. Per loop, depthA (how far A
+    reaches into B), depthB, deeperSide and penetrationDepth (the larger). A crossing whose inside part holds no sample,
+    or a mesh that is not closed, reads 0 with depthNote - a lower bound, not a measurement of nothing.
+
+    params:
+      a, b (str) | objects [a, b]   two objects: meshes, or objects that draw mesh instances
+      evaluated (bool)       modifiers applied, default true
+      instances (bool)       with evaluated: instances are geometry, default true
+      weld (float)           world distance at which segment ends join, default 1e-5 x the scene's size (min 1e-6)
+      maxPairs (int)         triangle pairs tested, default 200000; past it the call is refused (nothing to hide)
+      maxLoops (int)         loops reported in full, default 32 (counts cover all)
+      maxPointsPerLoop (int) points listed per loop, default 64 (evenly picked; 0 lists none)
+      maxSamples (int)       depth samples per mesh, default 2000
+    """
+    reject_unknown(params, _CROSS_KEYS, "mesh_crossing_report")
+    pair = params.get("objects")
+    if pair is not None:
+        if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+            raise MifOpError("'objects' must be exactly two object names, got %r." % (pair,))
+        a_name, b_name = str(pair[0]), str(pair[1])
+    else:
+        a_name = take(params, "a", required=True, kind=str)
+        b_name = take(params, "b", required=True, kind=str)
+    if a_name == b_name:
+        raise MifOpError("'%s' was given for both objects; a mesh crossing itself is not this report." % a_name)
+    use_eval = take_bool(params, "evaluated", default=True)
+    inst_flag = take_bool(params, "instances", default=True)   # read first: a bad value is refused in every state
+    with_inst = use_eval and inst_flag
+    max_pairs = take_int(params, "maxPairs", default=_CROSS_MAX_PAIRS)
+    max_loops = take_int(params, "maxLoops", default=32)
+    max_pts = take_int(params, "maxPointsPerLoop", default=64)
+    max_samples = take_int(params, "maxSamples", default=_DEFAULT_OVERLAP_SAMPLES)
+    if max_pairs < 1 or max_loops < 1 or max_pts < 0 or max_samples < 1:
+        raise MifOpError("maxPairs, maxLoops and maxSamples are at least 1 and maxPointsPerLoop at least 0.")
+    weld = params.get("weld")
+    if weld is not None:
+        weld = take_float(params, "weld")
+        if not weld > 0.0:
+            raise MifOpError("weld is a world distance above 0, got %r." % weld)
+    obj_a, obj_b = get_object(a_name), get_object(b_name)
+    # Both type checks first, with no depsgraph: drawn_instances evaluates only for an object that can draw instances.
+    for obj in (obj_a, obj_b):
+        if obj.type != "MESH" and not (drawn_instances(obj) if with_inst else 0):
+            raise MifOpError("'%s' is a %s; the report reads meshes and objects that draw mesh instances."
+                             % (obj.name, obj.type))
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    geo = {}
+    for obj in (obj_a, obj_b):
+        g = world_tris(obj, depsgraph, use_eval, with_inst)
+        if not g["tris"]:
+            raise MifOpError("'%s' has no faces%s, so nothing of it can cross anything."
+                             % (obj.name, " after its modifiers" if use_eval else ""))
+        geo[obj.name] = g
+    ga, gb = geo[obj_a.name], geo[obj_b.name]
+    tree_a = mathutils.bvhtree.BVHTree.FromPolygons(ga["verts"], ga["tris"], all_triangles=True)
+    tree_b = mathutils.bvhtree.BVHTree.FromPolygons(gb["verts"], gb["tris"], all_triangles=True)
+    box_a, box_b = _points_box(ga["verts"]), _points_box(gb["verts"])
+    span = max(max(box_a[1][i] - box_a[0][i], box_b[1][i] - box_b[0][i]) for i in range(3))
+    if weld is None:
+        weld = max(1e-6, 1e-5 * span)
+    pairs = tree_a.overlap(tree_b)
+    if len(pairs) > max_pairs:
+        raise MifOpError("%d triangle pairs cross-test, over maxPairs %d - raise it (each pair is one exact test) or "
+                         "decimate a scratch copy. Nothing was measured." % (len(pairs), max_pairs))
+    segs, coplanar = [], 0
+    va, ta, vb, tb = ga["verts"], ga["tris"], gb["verts"], gb["tris"]
+    for i, j in pairs:
+        r = _tri_tri_segment((va[ta[i][0]], va[ta[i][1]], va[ta[i][2]]), (vb[tb[j][0]], vb[tb[j][1]], vb[tb[j][2]]))
+        if r is None:
+            continue
+        if r == "coplanar":
+            coplanar += 1
+            continue
+        segs.append(r)
+    chains = _chain_segments(segs, weld) if segs else []
+    loops = []
+    for pts, closed in chains:
+        length, acc = 0.0, mathutils.Vector((0.0, 0.0, 0.0))
+        for p, q in zip(pts, pts[1:]):
+            d = (q - p).length
+            length += d
+            acc += (p + q) * (0.5 * d)
+        centre = acc / length if length > 0 else pts[0]
+        loops.append({"closed": closed, "points": pts, "length": length, "centre": centre,
+                      "depthA": 0.0, "depthB": 0.0, "samplesA": 0, "samplesB": 0})
+    # DEPTH: inside samples of each mesh, measured to the other's surface and handed to the nearest loop
+    if loops:
+        npts = sum(len(lp["points"]) for lp in loops)
+        from mathutils.kdtree import KDTree   # noqa: PLC0415 - the offline stub has no submodules
+        kd = KDTree(npts)
+        k = 0
+        for li, lp in enumerate(loops):
+            for p in lp["points"]:
+                kd.insert(p, li)
+                k += 1
+        kd.balance()
+
+        def sample(g):
+            pts = list(g["verts"]) + list(g["centres"])
+            step = max(1, (len(pts) + max_samples - 1) // max_samples)
+            return pts[::step]
+
+        for side, pts, tree, box in (("A", sample(ga), tree_b, box_b), ("B", sample(gb), tree_a, box_a)):
+            for p in pts:
+                if not _inside_parity(tree, p, 0.0, box):
+                    continue
+                hit = tree.find_nearest(p)
+                if hit[0] is None:
+                    continue
+                _co, li, _d = kd.find(p)
+                lp = loops[li]
+                lp["samples" + side] += 1
+                if hit[3] > lp["depth" + side]:
+                    lp["depth" + side] = hit[3]
+    loops.sort(key=lambda lp: -lp["length"])
+    rows = []
+    for lp in loops[:max_loops]:
+        pts = lp["points"]
+        if max_pts == 0:
+            shown = []
+        elif len(pts) <= max_pts:
+            shown = pts
+        else:
+            shown = [pts[round(i * (len(pts) - 1) / (max_pts - 1))] for i in range(max_pts)] if max_pts > 1 else [pts[0]]
+        deeper = "a" if lp["depthA"] > lp["depthB"] else "b" if lp["depthB"] > lp["depthA"] else None
+        row = {"closed": lp["closed"], "pointCount": len(pts) - (1 if lp["closed"] else 0),
+               "length": round(lp["length"], 6), "centre": rnd(list(lp["centre"])),
+               "depthA": round(lp["depthA"], 6), "depthB": round(lp["depthB"], 6),
+               "deeperSide": None if deeper is None else (obj_a.name if deeper == "a" else obj_b.name),
+               "penetrationDepth": round(max(lp["depthA"], lp["depthB"]), 6),
+               "depthSamples": {"a": lp["samplesA"], "b": lp["samplesB"]},
+               "points": [rnd(list(p)) for p in shown]}
+        if not (lp["samplesA"] or lp["samplesB"]):
+            row["depthNote"] = ("no sampled vertex or face centre of either mesh lies inside the other at this loop - "
+                                "the crossing is shallower than the sample spacing, or a mesh is open; 0 is a lower "
+                                "bound")
+        rows.append(row)
+    return {
+        "a": obj_a.name, "b": obj_b.name, "space": "WORLD", "geometry": "evaluated" if use_eval else "base",
+        "crossing": bool(loops), "loopCount": len(loops), "closedLoops": sum(1 for lp in loops if lp["closed"]),
+        "totalLength": round(sum(lp["length"] for lp in loops), 6), "loops": rows, "loopsReported": len(rows),
+        "segments": len(segs), "trianglePairsTested": len(pairs), "coplanarPairs": coplanar,
+        "weld": weld, "instancesIncluded": {obj_a.name: ga["instances"], obj_b.name: gb["instances"]},
+        "readOnly": True,
+        "note": None if loops else ("no surface of one crosses the other's%s" % (
+            " (%d coplanar triangle pairs touch face to face, which carries no crossing line)" % coplanar
+            if coplanar else "")),
+    }
+
 
 _AUDIT_KEYS = {"bounds", "floor", "floorTolerance", "prefix", "collection", "ignore",
                "checkOverlaps", "maxReport", "evaluated"}
@@ -2786,5 +3157,6 @@ OPS = {
     "bisect_plane": op_bisect_plane,
     "set_shading": op_set_shading,
     "objects_overlap": op_objects_overlap,
+    "mesh_crossing_report": op_mesh_crossing_report,
     "audit_placement": op_audit_placement,
 }

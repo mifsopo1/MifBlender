@@ -1391,11 +1391,41 @@ def answer(sources, origin, truncated=False, checks=CHECKS):
 SCRIPT_CLASSES = ("Script", "LocalScript", "ModuleScript")
 
 
+_XML_TOKEN = None
+
+
+def keep_cr(text):
+    """An XML place's text with every carriage return outside its tags written as a character reference, so the parser
+    keeps it. XML parsers turn CRLF and a lone CR into LF; Studio keeps a CRLF script's CRs in Source, so without this a
+    CRLF .rbxlx's scripts hashed differently from the same scripts read from Studio (found 2026-11-29, RB3251). A CR in
+    a CDATA section is split out of it (]]>&#13;<![CDATA[), where a reference would not be read; a CR inside a tag is
+    whitespace there and stays as it is. str in, str out; bytes are decoded as UTF-8 first."""
+    global _XML_TOKEN
+    if isinstance(text, (bytes, bytearray)):
+        text = bytes(text).decode("utf-8", "replace")
+    if "\r" not in text:
+        return text
+    if _XML_TOKEN is None:
+        import re
+        _XML_TOKEN = re.compile(r"<!\[CDATA\[.*?\]\]>|<!--.*?-->|<\?.*?\?>|<[^>]*>", re.S)
+    out, at = [], 0
+    for m in _XML_TOKEN.finditer(text):
+        seg = text[at:m.start()]
+        out.append(seg.replace("\r", "&#13;") if at else seg)      # before the first tag: the prolog's whitespace
+        tok = m.group(0)
+        if tok.startswith("<![CDATA["):
+            tok = tok.replace("\r", "]]>&#13;<![CDATA[")
+        out.append(tok)
+        at = m.end()
+    out.append(text[at:])           # after the root element only whitespace may stand, where a reference is not allowed
+    return "".join(out)
+
+
 def sources_from_rbxlx(text, text_classes=()):
     """[{path, className, source}] for every script in an XML place (.rbxlx). With text_classes (TEXT_CLASSES), each
     instance of those classes is answered too, as {path, className, text} with its Text property."""
     import xml.etree.ElementTree as ET
-    root = ET.fromstring(text)
+    root = ET.fromstring(keep_cr(text))
     out = []
 
     def walk(item, path):
@@ -1457,7 +1487,7 @@ def instance_paths_from_file(path):
         out.append(me)
         for child in item.findall("Item"):
             walk(child, me)
-    for item in ET.fromstring(blob.decode("utf-8", "replace")).findall("Item"):
+    for item in ET.fromstring(keep_cr(blob)).findall("Item"):
         walk(item, [])
     return out
 

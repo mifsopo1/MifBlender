@@ -89,8 +89,9 @@ def read_rbxlx(blob):
     """[{cls, parent (index or None), ref, props: {name: (kind, type, value)}}] from an XML place. kind is "str",
     "bytes", "ref" (value: the referent text, or None) or "val"."""
     import xml.etree.ElementTree as ET
+    from mif_roblox.save_audit import keep_cr
     try:
-        root = ET.fromstring(blob)
+        root = ET.fromstring(keep_cr(blob))
     except ET.ParseError as exc:
         raise ManifestError("not readable as XML: %s" % exc) from exc
     if root.tag != "roblox":

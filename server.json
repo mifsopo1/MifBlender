@@ -3,7 +3,7 @@
   "name": "io.github.mifsopo1/mifblender",
   "title": "MifBlender",
   "description": "AI in a running Blender: typed tools that read their result back, and each change is one undo step.",
-  "version": "1.5.1",
+  "version": "1.5.2",
   "repository": {
     "url": "https://github.com/mifsopo1/MifBlender",
     "source": "github"
@@ -12,7 +12,7 @@
     {
       "registryType": "pypi",
       "identifier": "mifblender-mcp",
-      "version": "1.5.1",
+      "version": "1.5.2",
       "runtimeHint": "uvx",
       "transport": {
         "type": "stdio"

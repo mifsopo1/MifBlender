@@ -222,6 +222,74 @@ def mif_dump(bpy):
             names[k] = sorted(b.name for b in coll if getattr(b, "library", None) is None or k == "libraries")
     def r5(v):
         return [round(float(x), 5) for x in v]
+
+    # 2026-12-02: materials, node groups and modifier settings compared field by field (they were compared by name
+    # only, so a material whose node values changed read as unchanged). Every value is flattened to one field.
+    def val(v):
+        if isinstance(v, bool) or v is None or isinstance(v, (int, str)):
+            return v
+        if isinstance(v, float):
+            return round(v, 5)
+        if isinstance(v, bpy.types.ID):
+            return v.name
+        if isinstance(v, (set, frozenset)):
+            return sorted(v)
+        try:
+            return [val(x) for x in v]
+        except TypeError:
+            return None
+
+    def rna_fields(owner, skip, prefix, out):
+        for p in owner.bl_rna.properties:
+            k = p.identifier
+            if k in skip or k == "rna_type":
+                continue
+            if p.type == "POINTER":
+                ft = getattr(p, "fixed_type", None)
+                if ft is None or not issubclass(getattr(bpy.types, ft.identifier, type(None)), bpy.types.ID):
+                    continue
+            elif p.type == "COLLECTION" or (p.is_readonly and p.type != "POINTER"):
+                continue
+            try:
+                out[prefix + k] = val(getattr(owner, k))
+            except (AttributeError, TypeError):
+                pass
+
+    node_base = set(bpy.types.Node.bl_rna.properties.keys()) - {"mute"}
+
+    def tree_fields(nt, out):
+        for n in nt.nodes:
+            pre = "node %s." % n.name
+            out[pre + "type"] = n.bl_idname
+            rna_fields(n, node_base, pre, out)
+            for i, s in enumerate(n.inputs):
+                if s.is_linked or not hasattr(s, "default_value") or not getattr(s, "enabled", True):
+                    continue
+                out["%sinput %d %s" % (pre, i, s.identifier)] = val(s.default_value)
+        out["links"] = sorted("%s.%s > %s.%s" % (lk.from_node.name, lk.from_socket.identifier, lk.to_node.name,
+                                                 lk.to_socket.identifier) for lk in nt.links)
+
+    materials = {}
+    for m in bpy.data.materials:
+        if getattr(m, "library", None) is not None:
+            continue
+        row = {"diffuseColor": r5(m.diffuse_color), "metallic": round(m.metallic, 5),
+               "roughness": round(m.roughness, 5), "useNodes": bool(m.use_nodes)}
+        if m.node_tree is not None:
+            tree_fields(m.node_tree, row)
+        materials[m.name] = row
+    groups = {}
+    for g in bpy.data.node_groups:
+        if getattr(g, "library", None) is not None:
+            continue
+        row = {"treeType": g.bl_idname}
+        if hasattr(g, "interface"):
+            row["interface"] = ["%s %s %s" % (getattr(it, "in_out", "PANEL"), it.item_type, it.name)
+                                for it in g.interface.items_tree]
+        else:
+            row["interface"] = (["INPUT %s" % s.name for s in g.inputs] + ["OUTPUT %s" % s.name for s in g.outputs])
+        tree_fields(g, row)
+        groups[g.name] = row
     objects = {}
     for o in bpy.data.objects:
         row = {"type": o.type, "data": o.data.name if o.data is not None else None,
@@ -234,6 +302,27 @@ def mif_dump(bpy):
         if o.type == "MESH" and o.data is not None:
             row["vertices"] = len(o.data.vertices)
             row["faces"] = len(o.data.polygons)
+        for md in o.modifiers:
+            rna_fields(md, {"name", "type", "is_override_data", "persistent_uid", "is_active", "show_expanded"},
+                       "modifier %s." % md.name, row)
+            inputs = getattr(getattr(md, "properties", None), "inputs", None) if md.type == "NODES" else None
+            if inputs is not None:
+                # 5.2+: no id-properties on the modifier; each input is a group {value, type, attribute_name} in
+                # md.properties.inputs, keyed by socket identifier (measured on 5.3.0)
+                for key in inputs.keys():
+                    item = inputs[key]
+                    for sub in ("value", "attribute_name"):
+                        if sub in item:
+                            row["modifier %s.[%s].%s" % (md.name, key, sub)] = val(item[sub])
+                continue
+            try:
+                keys = list(md.keys()) if md.type == "NODES" else []
+            except TypeError:
+                keys = []           # "bpy_struct.keys(): this type doesn't support IDProperties" (5.3.0)
+            if keys:
+                for key in keys:                 # a Nodes modifier's inputs are id-properties, not RNA
+                    row["modifier %s.[%s]" % (md.name, key)] = val(md[key]) if not hasattr(md[key], "to_dict") \
+                        else None
         objects[o.name] = row
     scenes = {}
     for s in bpy.data.scenes:
@@ -243,7 +332,7 @@ def mif_dump(bpy):
                           "camera": s.camera.name if s.camera is not None else None,
                           "resolution": [r.resolution_x, r.resolution_y, r.resolution_percentage]}
     return {"blenderVersion": bpy.app.version_string, "file": bpy.data.filepath, "names": names,
-            "objects": objects, "scenes": scenes}
+            "objects": objects, "scenes": scenes, "materials": materials, "nodeGroups": groups}
 
 
 def _dump_session():
@@ -323,7 +412,8 @@ def _diff_rows(a, b, tol, limit):
 
 def op_file_diff(params):
     """Compare a .blend file with the open session, or with a second .blend - datablocks added and removed by kind,
-    objects changed field by field (transform, parent, data, materials, modifiers, counts), scenes changed - each file
+    objects changed field by field (transform, parent, data, materials, modifiers and their settings, counts), scenes,
+    materials and node groups changed - each file
     read by a background Blender, so this session does not change. Read-only.
 
     params:
@@ -334,8 +424,14 @@ def op_file_diff(params):
       listLimit (int)        rows per list (default 100)
       timeout (float)        seconds each background read may take (default 120, 5-600)
     Reply: a {file, blenderVersion}, b {file or "session", blenderVersion}, datablocks {kind: {added, removed}} (by name;
-    added means in b and not a), objects {added, removed, changed [{name, fields {field: [a, b]}}], counts}, scenes the
-    same, identical.
+    added means in b and not a), objects {added, removed, changed [{name, fields {field: [a, b]}}], counts}, scenes,
+    materials and nodeGroups the same, identical, versionNote when the two sides were read by different builds.
+    2026-12-02: every kind but objects and scenes was compared by name only, so a material whose node values changed
+    read as unchanged. Materials (viewport colour, metallic, roughness, use_nodes and their node tree) and node groups
+    (tree type, interface, node tree) are now compared field by field - a node's type, its own settings and its
+    unlinked input values, fields named "node <name>.<setting>" and "node <name>.input <index> <identifier>", and the
+    links - and an object's fields gain every modifier setting, "modifier <name>.<setting>" (a Nodes modifier's input
+    values as "modifier <name>.[<key>]").
     """
     reject_unknown(params, FILE_DIFF_PARAMS, "file_diff", notes={
         "merge": "file_diff reads both sides and writes nothing; append_from_file brings datablocks in",
@@ -373,11 +469,19 @@ def op_file_diff(params):
                         "addedCount": len(nb - na), "removedCount": len(na - nb)}
     objs = _diff_rows(a["objects"], b["objects"], tol, limit)
     scenes = _diff_rows(a["scenes"], b["scenes"], tol, limit)
-    same = not kinds and not any(objs["counts"].values()) and not any(scenes["counts"].values())
-    return {"a": {"file": files[0], "blenderVersion": a["blenderVersion"]},
-            "b": {"file": files[1] or "session", "blenderVersion": b["blenderVersion"]},
-            "datablocks": kinds, "objects": objs, "scenes": scenes, "identical": same, "tolerance": tol,
-            "note": "names are compared per kind; only objects and scenes are compared field by field"}
+    mats = _diff_rows(a.get("materials") or {}, b.get("materials") or {}, tol, limit)
+    groups = _diff_rows(a.get("nodeGroups") or {}, b.get("nodeGroups") or {}, tol, limit)
+    same = not kinds and not any(any(d["counts"].values()) for d in (objs, scenes, mats, groups))
+    out = {"a": {"file": files[0], "blenderVersion": a["blenderVersion"]},
+           "b": {"file": files[1] or "session", "blenderVersion": b["blenderVersion"]},
+           "datablocks": kinds, "objects": objs, "scenes": scenes, "materials": mats, "nodeGroups": groups,
+           "identical": same, "tolerance": tol,
+           "note": ("names are compared per kind; objects (with every modifier setting), scenes, materials and node "
+                    "groups (every node's type, settings and unlinked input values, and the links) field by field")}
+    if a["blenderVersion"] != b["blenderVersion"]:
+        out["versionNote"] = ("the two sides were read by Blender %s and %s; a node or modifier setting one build has "
+                              "and the other lacks reads as changed" % (a["blenderVersion"], b["blenderVersion"]))
+    return out
 
 
 # ========================================================================================================== render_farm_job
@@ -493,14 +597,26 @@ def op_render_farm_job(params):
 
 # =========================================================================================================== vse_export_edl
 # CMX 3600, the cut list every editing program reads. One picture track (V) from one channel - a channel's strips never
-# overlap, which the format needs - and up to two audio tracks (A, A2), each from its own channel. Cuts only: a
-# transition, an effect strip, a title, a colour card, a meta and a retimed strip have no event here and are named in
-# notCarried. The reel is AX for every source and the strip and file are named in comment lines (a design choice: AX
-# with FROM CLIP NAME is the form editing programs relink by; an 8-character reel cut from a file name collides).
+# overlap, which the format needs - and up to two audio tracks (A, A2), each from its own channel. The reel is AX for
+# every source and the strip and file are named in comment lines (a design choice: AX with FROM CLIP NAME is the form
+# editing programs relink by; an 8-character reel cut from a file name collides).
+# 2026-12-02, DISSOLVES AND SPEEDS. A CROSS or GAMMA_CROSS strip whose two inputs are picture strips, one of them on the
+# picture channel, is a dissolve: the outgoing strip (input_1) is cut where the effect starts and the incoming one
+# (input_2, on any channel) is an event of two lines under one number - the outgoing source held at that frame (C, in =
+# out) and the incoming one with D and the dissolve's length in frames, the CMX 3600 form. A retimed strip is written
+# at its speed with an M2 line (reel, the speed in frames a second - the scene's rate times the speed - and the source
+# in), its source out advanced by the frames it plays: a strip retimed by vse_retime is read from the record it leaves
+# (the part, its source frames and speed), a part retimed inside a strip becomes up to three events (the head, the part
+# with its M2, the tail); a strip retimed elsewhere is carried when it is one segment (two keys) of an image sequence
+# or a scene, whose source frames are known, and named in notCarried otherwise, as are wipes, other effects, titles,
+# colour cards, metas and 3.6's speed_factor (its length rule differs by strip type).
 _PICTURE = ("MOVIE", "IMAGE", "SCENE", "MOVIECLIP")
+_DISSOLVES = ("CROSS", "GAMMA_CROSS")
 _TC = re.compile(r"^(\d{2}):(\d{2}):(\d{2}):(\d{2})$")
-_EVENT = re.compile(r"^(\d{3})\s+(\S+)\s+(\S+)\s+C\s+(\d\d:\d\d:\d\d:\d\d) (\d\d:\d\d:\d\d:\d\d) "
-                    r"(\d\d:\d\d:\d\d:\d\d) (\d\d:\d\d:\d\d:\d\d)\s*$")
+_TCX = r"(\d\d:\d\d:\d\d:\d\d)"
+_EVENT = re.compile(r"^(\d{3})\s+(\S+)\s+(\S+)\s+(C|D\s+\d{3})\s+" + _TCX + " " + _TCX + " " + _TCX + " " + _TCX
+                    + r"\s*$")
+_M2 = re.compile(r"^M2\s+(\S+)\s+(-?\d+\.\d)\s+" + _TCX + r"\s*$")
 
 
 def _tc(frames, fps):
@@ -520,12 +636,55 @@ def _content_start(st):
     return float(st.content_start if "content_start" in st.bl_rna.properties else st.frame_start)
 
 
-def _retimed(st):
-    keys = getattr(st, "retiming_keys", None)
-    if keys is not None and len(keys) > 2:
-        return True
-    sf = getattr(st, "speed_factor", None)
-    return sf is not None and abs(float(sf) - 1.0) > 1e-6
+def _speed_segments(st):
+    """How a strip's source plays along the timeline: (segments, None) - [(timeline first, timeline end, source frame
+    at first, speed)] over the strip's content - or (None, why) when it is retimed and its speed cannot be read, or
+    ([], None) when it plays at its own speed."""
+    from .ops_vseplus import _is_retimed, _retime_keys, retime_record   # noqa: PLC0415
+    cf = _content_start(st)
+    if "retiming_keys" not in st.bl_rna.properties and not _has_retime_op():
+        sf = getattr(st, "speed_factor", None)
+        if sf is not None and abs(float(sf) - 1.0) > 1e-6:
+            return None, ("speed_factor %g: Blender %s's speed factor sets the length by strip type, so its speed is "
+                          "not written" % (float(sf), bpy.app.version_string))
+        return [], None
+    if not _is_retimed(st):
+        return [], None
+    rec = retime_record(st)
+    keys = _retime_keys(st)
+    if keys:
+        # 4.4.0 numbers the keys from the strip's content (a strip at frame 200 read [1, 11, 31, 58]), 5.x on the
+        # timeline ([200, 210, 230, 258]); the first key is the content's start on both, so they are read from it
+        keys = [int(round(cf + k - keys[0])) for k in keys]
+    if rec is not None and rec["frames"] > 0:
+        ps, n, fr = rec["partStart"], rec["sourceFrames"], rec["frames"]
+        t0, t1 = cf + ps, cf + ps + fr
+        inner = {int(round(t)) for t in (t0, t1) if keys and keys[0] < round(t) < keys[-1]}
+        if keys is not None and not inner <= set(keys):
+            return None, ("retimed again since vse_retime recorded it (keys %s, the record's part %d-%d)"
+                          % (keys, int(t0), int(t1) - 1))
+        return [(cf, t0, 0.0, 1.0), (t0, t1, ps, n / fr), (t1, float("inf"), ps + n, 1.0)], None
+    if keys is not None and len(keys) == 2 and st.type in ("IMAGE", "SCENE"):
+        if st.type == "IMAGE":
+            n = len(st.elements)
+        else:
+            sc = st.scene
+            n = (int(sc.frame_end) - int(sc.frame_start) + 1) if sc is not None else 0
+        # the shown frames, not the keys' gap: 4.4.0 puts the last key one frame short of the strip's end
+        from .ops_audio import _span   # noqa: PLC0415
+        a, b = _span(st)
+        span = b - a if not (round(st.frame_offset_start) or round(st.frame_offset_end)) else keys[1] - keys[0]
+        if n > 0 and span > 0:
+            return [(float(keys[0]), float(keys[1]), 0.0, n / float(span))], None
+    return None, ("retimed outside vse_retime%s: its speed is not readable on Blender %s (frame_duration is rewritten)"
+                  % (" (keys %s)" % keys if keys else "", bpy.app.version_string))
+
+
+def _has_retime_op():
+    try:
+        return bpy.ops.sequencer.retiming_segment_speed_set.get_rna_type() is not None
+    except (AttributeError, KeyError, RuntimeError):
+        return False
 
 
 def _source_path(st):
@@ -542,24 +701,50 @@ def _source_path(st):
     return None
 
 
+def _strip_events(st, track, ca, cb, segs, fps, rec0, lo):
+    """The events of one strip over timeline [ca, cb): one per speed segment it crosses."""
+    cf = _content_start(st)
+    segs = segs or [(cf, float("inf"), 0.0, 1.0)]
+    out = []
+    for ta, tb, s0, spd in segs:
+        a, b = max(ca, ta), min(cb, tb)
+        if b <= a:
+            continue
+        a, b = int(round(a)), int(round(b))
+        src_in = int(round(s0 + (a - ta) * spd))
+        src_out = int(round(s0 + (b - ta) * spd))
+        ev = {"track": track, "strip": st.name, "type": st.type, "reel": "AX", "source": _source_path(st),
+              "sourceIn": _tc(src_in, fps), "sourceOut": _tc(src_out, fps),
+              "recordIn": _tc(rec0 + a - lo, fps), "recordOut": _tc(rec0 + b - lo, fps), "frames": b - a,
+              "_a": a, "_srcIn": src_in}
+        if abs(spd - 1.0) > 1e-6:
+            ev["speed"] = round(spd, 6)
+            ev["m2Fps"] = round(spd * fps, 1)
+        out.append(ev)
+    return out
+
+
 def op_vse_export_edl(params):
     """Write a scene's sequencer cut as a CMX 3600 EDL - one picture channel as track V and up to two sound channels
     as A and A2, each strip an event with source and record timecode, the clip and file named in comments - and parse
-    the written file back; transitions, effects, metas and retimed strips are named as not carried.
+    the written file back. A CROSS / GAMMA_CROSS between two picture strips is a dissolve (D) event, a retimed strip
+    carries an M2 speed line; wipes, other effects, metas and a speed that cannot be read are named as not carried.
 
     params:
       file (str, required)      the .edl written; overwrite (default true)
       scene (str)               whose sequencer (default as add_strip)
       channel (int)             the picture channel (default the lowest channel holding a movie, image, scene or clip
-                                strip; 0 writes no picture track)
+                                strip; 0 writes no picture track). A dissolve's incoming strip joins it from its own
+                                channel.
       audioChannels [int]       up to two sound channels, as A and A2 (default none)
       title (str)               the EDL's TITLE (default the scene's name)
       startTimecode (str)       the record timecode of the scene's first frame, HH:MM:SS:FF (default 01:00:00:00, a
                                 design choice: the broadcast convention)
       listLimit (int)           event rows in the reply (default 100)
     Reply: file, fps (the timecode rate), dropFrame (always false), timecodeNote, events [{event, track, strip, reel,
-    sourceIn, sourceOut, recordIn, recordOut, frames}], eventCount, notCarried [{strip, why}], clipped, readBack
-    {events, matches}, overwrote.
+    sourceIn, sourceOut, recordIn, recordOut, frames, and on a dissolve transition DISSOLVE, dissolveFrames, fromStrip,
+    fromSource; on a retimed one speed and m2Fps}], eventCount, dissolves, speedEvents, notCarried [{strip, why}],
+    clipped, readBack {events, matches, dissolves, m2}, overwrote.
     """
     reject_unknown(params, VSE_EXPORT_EDL_PARAMS, "vse_export_edl", notes={
         "format": "the EDL is CMX 3600; other cut lists are not written",
@@ -605,71 +790,139 @@ def op_vse_export_edl(params):
     lo, hi = int(sc.frame_start), int(sc.frame_end) + 1
     rec0 = _tc_frames(start_tc, fps)
     tracks = ([("V", chan)] if chan else []) + list(zip(("A", "A2"), auds))
+    # ---- dissolves: incoming strip name -> (outgoing strip, the effect strip, its span)
+    incoming, outgoing, carried_fx = {}, {}, set()
+    if chan:
+        for x in strips:
+            if x.type not in _DISSOLVES:
+                continue
+            i1, i2 = getattr(x, "input_1", None), getattr(x, "input_2", None)
+            if (i1 is None or i2 is None or i1.type not in _PICTURE or i2.type not in _PICTURE
+                    or chan not in (int(i1.channel), int(i2.channel)) or i1.mute or i2.mute or x.mute):
+                continue
+            if i2.name in incoming or i1.name in outgoing:
+                continue
+            xa, xb = _span(x)
+            incoming[i2.name] = (i1, x, xa, xb)
+            outgoing[i1.name] = xa
+            carried_fx.add(x.name)
     events, not_carried, clipped = [], [], []
     for st in sorted(strips, key=lambda s: (_span(s)[0], int(s.channel))):
         ch = int(st.channel)
         track = next((t for t, c in tracks if c == ch), None)
-        if track is None:
+        if track is None and st.name in incoming:
+            track = "V"
+        if track is None or st.name in carried_fx:
             continue
         want = ("SOUND",) if track != "V" else _PICTURE
         if st.type not in want:
-            not_carried.append({"strip": st.name, "type": st.type, "why": "an effect, transition, title, colour or meta "
-                                "strip has no event in a cuts-only EDL" if st.type not in _PICTURE + ("SOUND",)
+            why = ("a wipe is written as cuts here (no W event)" if st.type == "WIPE" else
+                   "a dissolve whose inputs are not two picture strips, one on the picture channel" if st.type in
+                   _DISSOLVES else "an effect, title, colour or meta strip has no event in this EDL")
+            not_carried.append({"strip": st.name, "type": st.type, "why": why if st.type not in _PICTURE + ("SOUND",)
                                 else "a %s strip on the %s track's channel" % (st.type, track)})
             continue
         if st.mute:
             not_carried.append({"strip": st.name, "type": st.type, "why": "muted"})
             continue
-        if _retimed(st):
-            not_carried.append({"strip": st.name, "type": st.type, "why": "retimed: a speed change has no event here"})
+        segs, why = _speed_segments(st)
+        if segs is None:
+            not_carried.append({"strip": st.name, "type": st.type, "why": why})
             continue
         a, b = _span(st)
+        if st.name in outgoing:
+            b = min(b, max(a, outgoing[st.name]))
         if b <= lo or a >= hi:
-            not_carried.append({"strip": st.name, "type": st.type, "why": "outside the scene's range"})
+            if st.name not in outgoing:
+                not_carried.append({"strip": st.name, "type": st.type, "why": "outside the scene's range"})
             continue
         ca, cb = max(a, lo), min(b, hi)
         if (ca, cb) != (a, b):
             clipped.append(st.name)
-        src_in = int(round(ca - _content_start(st)))
-        events.append({"track": track, "strip": st.name, "type": st.type, "reel": "AX",
-                       "source": _source_path(st),
-                       "sourceIn": _tc(src_in, fps), "sourceOut": _tc(src_in + (cb - ca), fps),
-                       "recordIn": _tc(rec0 + ca - lo, fps), "recordOut": _tc(rec0 + cb - lo, fps),
-                       "frames": cb - ca})
+        evs = _strip_events(st, track, ca, cb, segs, fps, rec0, lo)
+        if st.name in incoming and evs:
+            src, x, xa, xb = incoming[st.name]
+            first = evs[0]
+            if first["_a"] == xa:
+                hold = int(round(xa - _content_start(src)))
+                s_segs, _w = _speed_segments(src)
+                for ta, tb, s0, spd in (s_segs or []):
+                    if ta <= xa < tb:
+                        hold = int(round(s0 + (xa - ta) * spd))
+                first["transition"] = "DISSOLVE"
+                first["dissolveFrames"] = min(xb - xa, first["frames"])
+                first["fromStrip"] = src.name
+                first["fromSource"] = _tc(hold, fps)
+                first["fromReel"] = "AX"
+                first["effect"] = x.name
+        events.extend(evs)
     if not events:
         raise MifOpError("no strip on channel(s) %s makes an event (%s). %s"
                          % ([c for _t, c in tracks], "; ".join("%s: %s" % (n["strip"], n["why"])
                                                                for n in not_carried[:6]) or "they hold nothing", tail))
     for i, e in enumerate(events, 1):
         e["event"] = i
+        e.pop("_a", None)
+        e.pop("_srcIn", None)
     lines = ["TITLE: %s" % title, "FCM: NON-DROP FRAME", ""]
     for e in events:
-        lines.append("%03d  %-8s %-5s C        %s %s %s %s" % (e["event"], e["reel"], e["track"], e["sourceIn"],
-                                                              e["sourceOut"], e["recordIn"], e["recordOut"]))
-        lines.append("* FROM CLIP NAME: %s" % e["strip"])
+        if e.get("transition") == "DISSOLVE":
+            lines.append("%03d  %-8s %-5s C        %s %s %s %s" % (e["event"], e["fromReel"], e["track"],
+                                                                  e["fromSource"], e["fromSource"], e["recordIn"],
+                                                                  e["recordIn"]))
+            lines.append("%03d  %-8s %-5s D    %03d %s %s %s %s" % (e["event"], e["reel"], e["track"],
+                                                                   e["dissolveFrames"], e["sourceIn"], e["sourceOut"],
+                                                                   e["recordIn"], e["recordOut"]))
+        else:
+            lines.append("%03d  %-8s %-5s C        %s %s %s %s" % (e["event"], e["reel"], e["track"], e["sourceIn"],
+                                                                  e["sourceOut"], e["recordIn"], e["recordOut"]))
+        if "m2Fps" in e:
+            lines.append("M2   %-8s %05.1f                %s" % (e["reel"], e["m2Fps"], e["sourceIn"]))
+        if e.get("transition") == "DISSOLVE":
+            lines.append("* FROM CLIP NAME: %s" % e["fromStrip"])
+            lines.append("* TO CLIP NAME: %s" % e["strip"])
+        else:
+            lines.append("* FROM CLIP NAME: %s" % e["strip"])
         if e["source"]:
             lines.append("* SOURCE FILE: %s" % e["source"])
         lines.append("")
     with open(path, "w", encoding="ascii", errors="replace", newline="\r\n") as fh:
         fh.write("\n".join(lines))
-    parsed = []
+    parsed, m2s = [], []
     with open(path, encoding="ascii", errors="replace") as fh:
         for line in fh:
-            mm = _EVENT.match(line.rstrip("\r\n"))
+            line = line.rstrip("\r\n")
+            mm = _EVENT.match(line)
             if mm:
                 parsed.append(mm.groups())
-    matches = len(parsed) == len(events) and all(
-        int(p[0]) == e["event"] and p[2] == e["track"] and list(p[3:]) == [e["sourceIn"], e["sourceOut"], e["recordIn"],
-                                                                          e["recordOut"]]
-        for p, e in zip(parsed, events))
+            mm = _M2.match(line)
+            if mm:
+                m2s.append(mm.groups())
+    want_rows = []
+    for e in events:
+        if e.get("transition") == "DISSOLVE":
+            want_rows.append((e["event"], e["track"], "C", [e["fromSource"], e["fromSource"], e["recordIn"],
+                                                             e["recordIn"]]))
+            want_rows.append((e["event"], e["track"], "D%03d" % e["dissolveFrames"],
+                              [e["sourceIn"], e["sourceOut"], e["recordIn"], e["recordOut"]]))
+        else:
+            want_rows.append((e["event"], e["track"], "C", [e["sourceIn"], e["sourceOut"], e["recordIn"],
+                                                             e["recordOut"]]))
+    want_m2 = [("AX", "%05.1f" % e["m2Fps"], e["sourceIn"]) for e in events if "m2Fps" in e]
+    matches = len(parsed) == len(want_rows) and all(
+        int(p[0]) == w[0] and p[2] == w[1] and p[3].replace(" ", "") == w[2] and list(p[4:]) == w[3]
+        for p, w in zip(parsed, want_rows)) and [tuple(x) for x in m2s] == want_m2
+    n_dis = sum(1 for e in events if e.get("transition") == "DISSOLVE")
     return {"file": path, "bytes": os.path.getsize(path), **replaced_fields(before), "scene": sc.name, "title": title,
             "fps": fps, "dropFrame": False,
             "timecodeNote": None if abs(real_fps - fps) < 1e-6 else
             "the scene runs at %g fps; the timecode is written non-drop-frame at %d" % (real_fps, fps),
             "tracks": {t: c for t, c in tracks}, "startTimecode": start_tc,
             "events": events[:limit], "eventCount": len(events), "eventsTruncated": len(events) > limit,
+            "dissolves": n_dis, "speedEvents": len(want_m2),
             "notCarried": not_carried, "clipped": clipped,
-            "readBack": {"events": len(parsed), "matches": matches}}
+            "readBack": {"events": len(set(int(p[0]) for p in parsed)), "lines": len(parsed), "matches": matches,
+                         "dissolves": sum(1 for p in parsed if p[3].startswith("D")), "m2": len(m2s)}}
 
 
 # ================================================================================================================ edit_mask

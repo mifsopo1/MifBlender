@@ -73,6 +73,56 @@ SERVER_PY = os.path.join(os.path.dirname(os.path.dirname(DAEMON_PY)), "server.py
 MODES = ("read", "scratch", "full")
 
 
+PLUGIN_LUA = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(DAEMON_PY))), "roblox-plugin",
+                          "MifBridge.server.lua")
+_built = {}
+
+
+def built_plugin_version():
+    """The plugin version this MCP side was built with: PLUGIN_VERSION read from the plugin source that ships beside it
+    (tools/roblox-plugin/MifBridge.server.lua), so the two cannot drift apart by hand. None when unreadable."""
+    try:
+        mt = os.path.getmtime(PLUGIN_LUA)
+        if _built.get("mtime") != mt:
+            with open(PLUGIN_LUA, encoding="utf-8") as f:
+                head = f.read(4096)
+            import re  # noqa: PLC0415 - only here
+            m = re.search(r'local\s+PLUGIN_VERSION\s*=\s*"([0-9.]+)"', head)
+            _built.update(mtime=mt, version=m.group(1) if m else None)
+        return _built.get("version")
+    except OSError:
+        return None
+
+
+def _vt(v):
+    try:
+        return tuple(int(x) for x in str(v).split("."))
+    except ValueError:
+        return None
+
+
+def plugin_mismatch(have, built=None):
+    """None when the connected plugin's version equals the one this MCP side was built with (or either is unknown and
+    cannot be compared), else {plugin, built, older, error}: found 2026-11-25 (N99), a plugin with undo-group owners and
+    a daemon on older code that sent none refused 114 of 152 build steps with nothing saying the sides were out of step."""
+    built = built if built is not None else built_plugin_version()
+    if not isinstance(have, str) or not built:
+        return None
+    a, b = _vt(have), _vt(built)
+    if a is None or b is None or a == b:
+        return None
+    older = "plugin" if a < b else "mcp"
+    step = ("install the plugin built from this MifBridge (copy %s into Studio's "
+            "plugins folder) and restart Studio: a running Studio keeps the plugin it loaded" % PLUGIN_LUA
+            if older == "plugin" else
+            "update this MifBridge (its MCP server and daemon) to the one the plugin came with, or install the older "
+            "plugin; restart the daemon after updating")
+    return {"plugin": have, "built": built, "older": older, "step": step,
+            "error": "the Studio plugin is %s and this MCP side was built with plugin %s: the %s side is older, and "
+                     "calls whose fields changed between them can be refused or misread" % (have, built,
+                     "plugin" if older == "plugin" else "MCP")}
+
+
 def catalog_stamp():
     """The Studio build the catalog was generated from, for the plugin's panel and rbx_status; None when unreadable."""
     try:
@@ -385,7 +435,8 @@ class Daemon:
                            "studioVersion": s.get("studioVersion"), "placeId": s.get("placeId"),
                            "placeName": s.get("placeName"), "mode": s.get("mode"),
                            "pluginPort": s.get("pluginPort"), "portFrom": s.get("portFrom"),
-                           "studioPid": s.get("studioPid"), "requestStats": s.get("requestStats")},
+                           "studioPid": s.get("studioPid"), "requestStats": s.get("requestStats"),
+                           "builtPlugin": built_plugin_version(), "pluginMismatch": s.get("pluginMismatch")},
                 "catalog": catalog_stamp(), "policy": {k: v for k, v in read_policy().items() if k != "file"},
                 "owner": owner_info()}
 
@@ -455,6 +506,8 @@ class Daemon:
                             "studioPid": new_pid,
                             "portFrom": body.get("portFrom") if body.get("portFrom") in ("place", "setting") else None,
                             "mode": body.get("mode") if body.get("mode") in MODES else None, "since": time.time()}
+            self.session["pluginMismatch"] = plugin_mismatch(body.get("plugin"))
+            self.session["mismatchSaid"] = False
             self.last_seen = time.monotonic()
             self.cond.notify_all()                  # a call held for a plugin (expected) goes ahead now
             # Calls handed to the previous session may have run there. A plugin from 0.15.0 carries in its hello the
@@ -479,7 +532,8 @@ class Daemon:
         # two (Studio's HttpService budget, RB1001). A plugin that does not see it keeps posting /plugin/reply.
         return 200, {"ok": True, "sessionId": self.session["id"], "protocol": PROTOCOL, "hold": self.hold, "replyOnPoll": True,
                      "port": self.port, "catalog": catalog_stamp(), "server": SERVER_PY, "daemonScript": DAEMON_PY,
-                     "coverage": _coverage_now()}
+                     "coverage": _coverage_now(), "builtPlugin": built_plugin_version(),
+                     "pluginMismatch": self.session.get("pluginMismatch")}
 
     def _held(self, new_pid):
         """The refusal session-held when a hello comes from another Studio while this session's Studio is alive and
@@ -540,7 +594,11 @@ class Daemon:
                     return 200, {"ok": True, "call": call, "verdicts": self._take_verdicts(), "replyAck": ack}
                 left = deadline - time.monotonic()
                 if left <= 0 or not self._session_ok(body) or self.verdicts:
-                    self.last_seen = time.monotonic()
+                    # Only a poll of the live session marks the host seen: a poll held open when /plugin/bye (or a
+                    # re-hello) ended its session wakes here, and stamping it kept a stopped host "connected" for
+                    # hold + GRACE after its bye (found 2026-12-03 on a web page's stop button).
+                    if self._session_ok(body):
+                        self.last_seen = time.monotonic()
                     return 200, {"ok": True, "call": None, "verdicts": self._take_verdicts(), "replyAck": ack}
                 self.cond.wait(min(left, 1.0))
 
@@ -725,6 +783,11 @@ class Daemon:
                        "error": "the plugin took this call and did not answer within %ss: it may have run. Read the "
                                 "target, or ask for the late reply, before sending anything else" % timeout}
         out.update(requestId=r.id, ms=ms)
+        sess = self.session or {}
+        if sess.get("pluginMismatch") and not sess.get("mismatchSaid"):
+            # the first call after a hello says the two sides are out of step (N99), once per session
+            out["pluginMismatch"] = sess["pluginMismatch"]
+            sess["mismatchSaid"] = True
         if behind and behind.get("requestId") != r.id:
             out["queuedBehind"] = behind
         if why:

@@ -39,14 +39,20 @@ _RB_KEYS = {"object", "name", "type", "mass", "friction", "bounciness", "restitu
 _CLOTH_KEYS = {"object", "name", "quality", "mass", "stiffness", "damping", "gravity",
                "usePressure", "pressure", "collisionQuality", "selfCollision",
                "pinGroup", "pinStiffness", "preset", "bending", "bendingDamping", "bendingModel",
-               "bendingGroup", "bendingMax", "pressureGroup", "pressureFactor"}
+               "bendingGroup", "bendingMax", "pressureGroup", "pressureFactor", "settle"}
+_CLOTH_NOTES = {
+    # THE RESPONSE'S NAME SENT BACK IN (second seat, mailbox id 30). The reply says gravityWeight because the value
+    # weights the scene's gravity, and physics_info reports the scene's own gravity VECTOR as `gravity`.
+    "gravityWeight": "spelt gravity on the way in - a weight on the scene's gravity, which the response reports as "
+                     "gravityWeight to keep it apart from physics_info's gravity vector",
+}
 _COLL_KEYS = {"object", "name", "damping", "friction", "thickness", "remove"}
 _SOFTBODY_KEYS = {"object", "name", "mass", "friction", "speed", "useGoal", "goalDefault",
                   "goalSpring", "pull", "push", "bend", "useEdges", "selfCollision", "gravity",
                   "goalVertexGroup", "goalMin", "goalMax", "goalFriction"}
 _RBC_KEYS = {"name", "type", "object1", "object2", "location", "rotation", "disableCollisions",
              "breakingThreshold", "enabled", "objects", "active", "pattern", "pivot", "collection",
-             "solverIterations", "useBreaking", "update", "names"}
+             "solverIterations", "useBreaking", "update", "names", "limits", "springs"}
 
 # THE AXIS EACH JOINT TYPE WORKS ALONG, in the constraint object's own frame. MEASURED 2026-09-16 on 3.6.23, 4.2.17,
 # 4.4.0, 5.0.1 and 5.2.1: a passive anchor and a plank sticking out along +X, the joint at the anchor's face, gravity -Z,
@@ -60,7 +66,7 @@ _RBC_AXIS = {"HINGE": "Z", "SLIDER": "X", "PISTON": "X", "MOTOR": "X"}
 # THE SAME ROLE-SPLIT AS FLUID, for the same reason: a CANVAS receives paint and a BRUSH applies
 # it, they carry different fields, and a setting sent to the wrong one must be refused naming the
 # role that owns it rather than dropped.
-_DP_COMMON = {"object", "name", "type"}
+_DP_COMMON = {"object", "name", "type", "addSurface", "activeSurface"}
 _DP_BY_TYPE = {
     "CANVAS": {"surfaceType", "surfaceFormat", "frameStart", "frameEnd", "useDissolve",
                "dissolveSpeed"},
@@ -70,7 +76,7 @@ _DP_BY_TYPE = {
 # WRITTEN OUT, NOT COMPUTED - parity_check reads accept-lists STATICALLY and a computed set is
 # invisible to it, which cost a false contract break on add_fluid an hour ago. The assertion below
 # keeps the literal and the roles in step.
-_DP_KEYS = {"object", "name", "type",
+_DP_KEYS = {"object", "name", "type", "addSurface", "activeSurface",
             "surfaceType", "surfaceFormat", "frameStart", "frameEnd", "useDissolve",
             "dissolveSpeed",
             "paintColor", "paintAlpha", "paintWetness", "paintSource", "paintDistance",
@@ -694,20 +700,249 @@ _PRESSURE_LAYERS_NOTE = (
     "and Blender cloth has no collision layer, so layered pieces are built and draped in order.")
 
 
+# STARTING VALUES TO CONFIRM BY MEASUREMENT (spec "Extend bl_add_cloth: sim-mesh checks", 2026-11-29): none is a
+# citation. A full cape simulates well at about 15-17 mm edges (refine for delivery, not for the sim); the collision
+# distance should be of the order of the 2-3 mm thickness added at export.
+CLOTH_SIM_RULE = {"edgeMm": [15.0, 17.0], "collisionDistanceMm": [1.0, 6.0], "exportThicknessMm": [2.0, 3.0]}
+
+
+def cloth_sim_mesh_check(obj, mod):
+    """simMesh: the sim mesh's mean world edge length, whether it is one open sheet, and the collision distances
+    against CLOTH_SIM_RULE, with warnings - never a refusal."""
+    me = obj.data
+    mw = obj.matrix_world
+    co = [mw @ v.co for v in me.vertices]
+    lens = [(co[a] - co[b]).length for a, b in (e.vertices for e in me.edges)]
+    parent = list(range(len(co)))
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+    for e in me.edges:
+        a, b = find(e.vertices[0]), find(e.vertices[1])
+        if a != b:
+            parent[a] = b
+    used = {v for e in me.edges for v in e.vertices}
+    comps = len({find(i) for i in used})
+    faces_per_edge = {}
+    for poly in me.polygons:
+        for ek in poly.edge_keys:
+            faces_per_edge[ek] = faces_per_edge.get(ek, 0) + 1
+    open_edges = sum(1 for n in faces_per_edge.values() if n == 1)
+    mean = sum(lens) / len(lens) if lens else 0.0
+    cs = mod.collision_settings
+    dist, self_dist = float(cs.distance_min), float(cs.self_distance_min)
+    rule = CLOTH_SIM_RULE
+    single = comps == 1 and open_edges > 0
+    warn = []
+    lo, hi = rule["edgeMm"]
+    if lens and mean * 1000.0 < lo:
+        warn.append("mean edge %.1f mm is finer than the %g-%g mm a full cape simulates at - slower for no better "
+                    "drape; simulate coarser and refine for delivery, not for the sim" % (mean * 1000.0, lo, hi))
+    elif lens and mean * 1000.0 > hi:
+        warn.append("mean edge %.1f mm is coarser than the %g-%g mm a full cape simulates at - folds finer than about "
+                    "two edges cannot form" % (mean * 1000.0, lo, hi))
+    if comps != 1:
+        warn.append("the sim mesh is %d separate pieces, not one sheet - sew or join panels before the sim" % comps)
+    elif open_edges == 0 and not mod.settings.use_pressure:
+        warn.append("the sim mesh is a closed shell with no open edge - a solidified sheet simulates both walls; "
+                    "simulate the single sheet and add thickness at export (Solidify about %g-%g mm)"
+                    % tuple(rule["exportThicknessMm"]))
+    clo, chi = rule["collisionDistanceMm"]
+    pairs = [("collision_settings.distance_min", dist)]
+    if cs.use_self_collision:
+        pairs.append(("collision_settings.self_distance_min", self_dist))
+    for label, d in pairs:
+        if not clo <= d * 1000.0 <= chi:
+            warn.append("%s is %.1f mm, not of the order of the %g-%g mm export thickness (%g-%g mm)"
+                        % (label, d * 1000.0, rule["exportThicknessMm"][0], rule["exportThicknessMm"][1], clo, chi))
+    return {"meanEdge": round(mean, 6), "meanEdgeMm": round(mean * 1000.0, 3), "edges": len(lens),
+            "pieces": comps, "openEdges": open_edges, "singleSheet": single,
+            "collisionDistance": round(dist, 6), "selfCollisionDistance": round(self_dist, 6),
+            "warnings": warn, "rule": dict(rule, note="starting values to confirm by measurement, none is a citation")}
+_SETTLE_KEYS = {"frames", "goalByHeight", "slack", "colliders", "pushOut", "settleSpeed"}
+
+
+def _settle_goal(obj, rows, tail):
+    """A vertex group MifSettleGoal on obj: each vertex's weight from goalByHeight [[z, weight], ...] at its world z,
+    linear between rows and held at the ends. Weights 0-1, above 0 - a free vertex collapses a flared drape."""
+    if not isinstance(rows, (list, tuple)) or not rows or not all(isinstance(r, (list, tuple)) and len(r) == 2
+                                                                  for r in rows):
+        raise MifOpError("settle.goalByHeight is [[z (world), weight], ...]. %s" % tail)
+    pts = sorted((float(z), float(w)) for z, w in rows)
+    if not all(math.isfinite(z) and math.isfinite(w) and 0.0 < w <= 1.0 for z, w in pts):
+        raise MifOpError("settle.goalByHeight weights are above 0 up to 1 - a weight of 0 leaves the cloth free there, "
+                         "and a free drape collapses a flared skirt onto the legs. %s" % tail)
+    if "MifSettleGoal" in obj.vertex_groups:
+        raise MifOpError("'%s' already has a vertex group MifSettleGoal. %s" % (obj.name, tail))
+
+    def at(z):
+        if z <= pts[0][0]:
+            return pts[0][1]
+        for (z0, w0), (z1, w1) in zip(pts, pts[1:]):
+            if z <= z1:
+                return w0 + (w1 - w0) * (z - z0) / ((z1 - z0) or 1.0)
+        return pts[-1][1]
+    g = obj.vertex_groups.new(name="MifSettleGoal")
+    mw = obj.matrix_world
+    ws = []
+    for v in obj.data.vertices:
+        w = at((mw @ v.co).z)
+        g.add([v.index], w, "REPLACE")
+        ws.append(w)
+    return g, (min(ws), max(ws))
+
+
 def op_add_cloth(params):
+    """Add a cloth simulation; with settle, step it to rest against colliders and write the shape back in one call.
+
+    The object needs enough subdivisions to drape at all. preset COTTON | DENIM | LEATHER | RUBBER | SILK reads the
+    running build's presets/cloth file and sets it field by field (FLEECE and CANVAS are MifBridge's own starting
+    points); explicit keys override it and the reply lists the values in effect. bending, bendingDamping, bendingModel
+    (ANGULAR | LINEAR), bendingGroup and bendingMax set the bending springs - what decides whether a hood stands;
+    pressureGroup and pressureFactor scale pressure by region.
+
+    SETTLE (2026-12-02; FOUND building a stylized character's skirt and coat: soft vertical folds came from a pinned
+    settle, raw Python each time): settle {frames (default 40), goalByHeight [[z, weight], ...], slack, colliders,
+    pushOut, settleSpeed}. goalByHeight gives every vertex a goal weight by its world height (linear between rows, held
+    past the ends; each above 0 up to 1 - strong at a waist, weaker toward a hem, never free) in a group MifSettleGoal
+    used as the pin group (pinStiffness applies); slack (0-0.3) is extra length - the cloth's shrink_min set to -slack,
+    so 0.045 lets it hang 4.5% longer; colliders are meshes given a COLLISION modifier for the run (one they already had
+    is kept; one added is removed after). The cloth is moved to the top of the stack and stepped (cloth_settle, up to
+    frames, result MESH): the settled shape is written into the mesh - its attributes, UVs and groups kept - the cloth
+    modifier removed and the rest of the stack back as it was. pushOut (metres) then runs push_out_of against each
+    collider to that clearance. Reply settle: framesStepped, stoppedBecause, maxMove, meanMove, hemDrift (mean move of
+    the boundary vertices in the lowest tenth of the height), goalWeights {min, max}, pushed per collider. Refused,
+    nothing added: settle with pinGroup (the goal is the pin group), a collider that is not a mesh or is the cloth,
+    frames outside 1-2000, slack outside 0-0.3, a mesh with shape keys.
+
+    """
+    # Checked here as well as in the core: a misspelt key must be refused before settle steps the simulation.
+    reject_unknown(params, _CLOTH_KEYS, "add_cloth", _CLOTH_NOTES)
+    settle = params.get("settle")
+    if settle is None:
+        return _add_cloth_core(params)
+    tail = "NOTHING was added."
+    if not isinstance(settle, dict) or set(settle) - _SETTLE_KEYS:
+        raise MifOpError("settle is {frames, goalByHeight, slack, colliders, pushOut, settleSpeed}, got %r. %s"
+                         % (settle, tail))
+    if params.get("pinGroup") is not None and settle.get("goalByHeight") is not None:
+        raise MifOpError("settle.goalByHeight makes the pin group - pass it or pinGroup, not both. %s" % tail)
+    obj = get_object(take(params, "object", "name", required=True), want_mesh=True)
+    if obj.data.shape_keys is not None:
+        raise MifOpError("'%s' has shape keys - settle writes the mesh itself. Apply or remove them first. %s"
+                         % (obj.name, tail))
+    frames = settle.get("frames", 40)
+    slack = settle.get("slack", 0.0)
+    push = settle.get("pushOut")
+    if isinstance(frames, bool) or not isinstance(frames, int) or not 1 <= frames <= 2000:
+        raise MifOpError("settle.frames is a whole number 1-2000. %s" % tail)
+    if isinstance(slack, bool) or not isinstance(slack, (int, float)) or not 0.0 <= slack <= 0.3:
+        raise MifOpError("settle.slack is 0-0.3 (a share of extra length). %s" % tail)
+    if push is not None and (isinstance(push, bool) or not isinstance(push, (int, float)) or not push > 0):
+        raise MifOpError("settle.pushOut is a clearance in metres above 0. %s" % tail)
+    cols = settle.get("colliders") or []
+    if not isinstance(cols, (list, tuple)) or not all(isinstance(c, str) for c in cols):
+        raise MifOpError("settle.colliders is a list of mesh object names. %s" % tail)
+    col_objs = []
+    for c in cols:
+        co = get_object(c, want_mesh=True)
+        if co.name == obj.name:
+            raise MifOpError("'%s' is the cloth - it cannot collide with itself as a collider. %s" % (c, tail))
+        col_objs.append(co)
+    mw = obj.matrix_world
+    rest = [mw @ v.co for v in obj.data.vertices]
+    group, wrange = (None, None)
+    core = dict((k, v) for k, v in params.items() if k != "settle")
+    if settle.get("goalByHeight") is not None:
+        group, wrange = _settle_goal(obj, settle["goalByHeight"], tail)
+        core["pinGroup"] = group.name
+    added_cols = []
+    try:
+        out = _add_cloth_core(core)
+        mod = next(m for m in obj.modifiers if m.type == "CLOTH")
+        if slack:
+            mod.settings.shrink_min = -float(slack)
+        from .ops_gnzones import _move_modifier   # noqa: PLC0415
+        _move_modifier(obj, mod.name, 0)
+        for co in col_objs:
+            if not any(m.type == "COLLISION" for m in co.modifiers):
+                added_cols.append((co, co.modifiers.new(name="MifSettleCollision", type="COLLISION").name))
+        from .ops_settle import op_cloth_settle   # noqa: PLC0415
+        sp = {"object": obj.name, "maxFrames": frames, "result": "MESH", "writeAtEnd": True}
+        if settle.get("settleSpeed") is not None:
+            sp["settleSpeed"] = settle["settleSpeed"]
+        res = op_cloth_settle(sp)
+        if not res.get("written"):
+            raise MifOpError("the settle did not write a shape: the cloth stopped on %s (peak speed %s m/s) - lower "
+                             "frames or raise the goal weights. The mesh is unchanged. %s"
+                             % (res.get("stoppedBecause"), res.get("peakSpeed"), tail))
+    except Exception:
+        for m in [m for m in obj.modifiers if m.type == "CLOTH"]:
+            obj.modifiers.remove(m)
+        if group is not None and group.name in obj.vertex_groups:
+            obj.vertex_groups.remove(group)
+        raise
+    finally:
+        for co, nm in added_cols:
+            m = co.modifiers.get(nm)
+            if m is not None:
+                co.modifiers.remove(m)
+    if group is not None and group.name in obj.vertex_groups:
+        obj.vertex_groups.remove(group)
+    pushed = []
+    if push is not None:
+        from .ops_mesh import op_push_out_of   # noqa: PLC0415
+        for co in col_objs:
+            try:
+                pr = op_push_out_of({"object": obj.name, "collider": co.name, "offset": float(push)})
+                pushed.append({"collider": co.name, "verticesMoved": pr.get("verticesMoved", pr.get("moved")),
+                               "remainingPenetration": pr.get("remainingPenetration")})
+            except MifOpError as exc:
+                pushed.append({"collider": co.name, "skipped": str(exc)[:300]})
+    now = [mw @ v.co for v in obj.data.vertices]
+    moves = [(a - b).length for a, b in zip(now, rest)]
+    zs = [p.z for p in rest]
+    lo = min(zs) + 0.1 * (max(zs) - min(zs)) if zs else 0.0
+    bound = set()
+    counts = {}
+    for e in obj.data.edges:
+        counts[e.key] = 0
+    for p in obj.data.polygons:
+        for k in p.edge_keys:
+            counts[k] = counts.get(k, 0) + 1
+    for k, c in counts.items():
+        if c == 1:
+            bound.update(k)
+    hem = [moves[i] for i in bound if rest[i].z <= lo]
+    out["settle"] = {"framesStepped": res.get("framesStepped"), "stoppedBecause": res.get("stoppedBecause"),
+                     "maxMove": round(max(moves), 6) if moves else 0.0,
+                     "meanMove": round(sum(moves) / len(moves), 6) if moves else 0.0,
+                     "hemDrift": round(sum(hem) / len(hem), 6) if hem else None, "slack": slack,
+                     "goalWeights": {"min": round(wrange[0], 4), "max": round(wrange[1], 4)} if wrange else None,
+                     "colliders": [c.name for c in col_objs], "collisionAdded": [c.name for c, _n in added_cols],
+                     "pushed": pushed, "clothRemoved": not any(m.type == "CLOTH" for m in obj.modifiers),
+                     "modifiers": [m.name for m in obj.modifiers]}
+    return out
+
+
+def _add_cloth_core(params):
     """Add a cloth simulation. The object needs enough subdivisions to drape at all.
+
+    SIM-MESH CHECKS (2026-12-02, spec "Extend bl_add_cloth: sim-mesh checks in the reply"): simMesh reports the sim
+    mesh's mean world edge length, its pieces and open edges (singleSheet: one piece with an open edge) and the
+    collision distances, with warnings - never a refusal - against STARTING VALUES TO CONFIRM BY MEASUREMENT: about
+    15-17 mm edges for a full cape (refine for delivery, not for the sim), one sheet (a closed shell warns unless
+    pressure is on), and collision distances of the order of the 2-3 mm thickness added at export (1-6 mm).
 
     preset COTTON | DENIM | LEATHER | RUBBER | SILK reads the running build's presets/cloth file and sets it field by
     field (FLEECE and CANVAS are MifBridge's own starting points); explicit keys override it and the reply lists the
     values in effect. bending, bendingDamping, bendingModel (ANGULAR | LINEAR), bendingGroup and bendingMax set the
     bending springs - what decides whether a hood stands; pressureGroup and pressureFactor scale pressure by region.
     """
-    reject_unknown(params, _CLOTH_KEYS, "add_cloth", {
-        # THE RESPONSE'S NAME SENT BACK IN (second seat, mailbox id 30). The reply says gravityWeight because the value
-        # weights the scene's gravity, and physics_info reports the scene's own gravity VECTOR as `gravity`.
-        "gravityWeight": "spelt gravity on the way in - a weight on the scene's gravity, which the response reports as "
-                         "gravityWeight to keep it apart from physics_info's gravity vector",
-    })
+    reject_unknown(params, _CLOTH_KEYS, "add_cloth", _CLOTH_NOTES)
     obj = get_object(take(params, "object", "name", required=True), want_mesh=True)
     if len(obj.data.vertices) < 16:
         raise MifOpError("'%s' has %d vertices, which cannot drape - cloth deforms the mesh it is "
@@ -869,6 +1104,7 @@ def op_add_cloth(params):
                                                             float(st.uniform_pressure_force)))
     if st.use_pressure or pressure_group is not None or bend["pressureFactor"] is not None:
         extra["pressureLayersNote"] = _PRESSURE_LAYERS_NOTE
+    extra["simMesh"] = cloth_sim_mesh_check(obj, mod)
     return {"object": obj.name, "modifier": mod.name, "quality": int(st.quality), **extra,
             "mass": round(float(st.mass), 6), "vertices": len(obj.data.vertices),
             "gravityWeight": round(float(st.effector_weights.gravity), 6),
@@ -1144,9 +1380,12 @@ def op_add_dynamic_paint(params):
     temp_override the way create_force_field runs forcefield_toggle.
 
     A CANVAS ARRIVES WITH ONE SURFACE, named "Surface", created by that operator. This configures
-    that first surface rather than adding more: a canvas with several surfaces is a real thing and a
-    second op's job, and quietly adding one here would make the count depend on how many times the
-    caller had called this.
+    that first surface rather than adding more, so the count never depends on how often it was called.
+    A SECOND AND LATER SURFACE (2026-12-02): addSurface (a name) on an object whose canvas exists adds
+    one, makes it the active one and configures it with the surface keys; activeSurface (a name) makes
+    an existing surface the active one - the surface set_modifier's canvas_surface writes - and the
+    surface keys configure it. Every canvas reply lists every surface under surfaces. type may be
+    left out with either (it can only be CANVAS). See _dp_canvas_surfaces.
 
     surface_type IS A DYNAMIC ENUM. Its members depend on the surface FORMAT - on a fresh VERTEX
     surface this Blender offers only PAINT - so it is validated against `enum_items` at the moment of
@@ -1158,14 +1397,15 @@ def op_add_dynamic_paint(params):
     reject_unknown(params, _DP_KEYS, "add_dynamic_paint", {
         "bake": "nothing is baked here - dynamic paint is stepped forward like any sim. Call "
                 "bake_physics when the setup is right.",
-        "surfaces": "a canvas arrives with exactly ONE surface and this configures that one. "
-                    "Several surfaces on a canvas is a real setup and is a separate op's job; "
-                    "adding one here would make the count depend on how often you called this.",
-        "surface": "see 'surfaces'. The response reports the surface's real name.",
+        "surfaces": "a canvas arrives with exactly ONE surface; addSurface (a name) adds another to a canvas that exists, "
+                    "and every reply lists them all under surfaces.",
+        "surface": "spelt activeSurface (make a surface that exists the active one) or addSurface (add one).",
         "uiType": "setting ui_type alone does NOTHING - it leaves canvas_settings as None, so the "
                   "modifier looks configured and has no settings at all. Pass type instead, which "
                   "runs the operator that actually creates them.",
     })
+    if params.get("addSurface") is not None or params.get("activeSurface") is not None:
+        return _dp_canvas_surfaces(params)
     kind = str(take(params, "type", required=True, kind=str)).upper()
     if kind not in _DP_BY_TYPE:
         raise MifOpError("dynamic paint type must be CANVAS or BRUSH, got '%s'. NOTHING was "
@@ -1290,10 +1530,9 @@ def op_add_dynamic_paint(params):
                     "useDissolve": bool(surf.use_dissolve),
                     "dissolveSpeed": int(surf.dissolve_speed),
                     "surfaceCount": len(settings.canvas_surfaces),
-                    "surfaceNote": "a canvas arrives with ONE surface and this configures that one. "
-                                   "Several surfaces on a canvas is a real setup and is not built "
-                                   "here, so the count above does not depend on how often you "
-                                   "called this."})
+                    "surfaces": _dp_surface_rows(settings),
+                    "surfaceNote": "a canvas arrives with ONE surface and this configures that one. A second "
+                                   "(a wetmap beside a displace) is addSurface on the canvas that exists."})
     else:
         if psource is not None:
             _enum(settings, "paint_source", psource, "paintSource")
@@ -1317,6 +1556,107 @@ def op_add_dynamic_paint(params):
     out["bakeNote"] = ("nothing is baked - dynamic paint is stepped forward like any sim, so call "
                        "bake_physics when the setup is right.")
     return out
+
+
+def _dp_surface_rows(canvas):
+    """Every surface of a dynamic paint canvas, read back, the active one marked."""
+    act = canvas.canvas_surfaces.active
+    return [{"name": sf.name, "surfaceType": sf.surface_type, "surfaceFormat": sf.surface_format,
+             "frameStart": int(sf.frame_start), "frameEnd": int(sf.frame_end), "useDissolve": bool(sf.use_dissolve),
+             "isActive": act is not None and sf.name == act.name} for sf in canvas.canvas_surfaces]
+
+
+def _dp_canvas_surfaces(params):
+    """add_dynamic_paint {addSurface | activeSurface}: a canvas's second and later surfaces.
+
+    FOUND 2026-11-29 extending set_modifier to the active canvas surface, BUILT 2026-12-02: a canvas with a wetmap and a
+    displace needs two surfaces, and only the first (made by type_toggle) was reachable - the op refused a canvas that
+    exists. addSurface adds a surface by name (Blender's dpaint.surface_slot_add, which makes it the active one) and
+    configures it with the surface keys; activeSurface makes a surface that exists the active one, which is the one
+    set_modifier's canvas_surface writes, and the surface keys then configure it. surfaces lists every one.
+    """
+    tail = "NOTHING was changed."
+    kind = str(take(params, "type", default="CANVAS", kind=str)).upper()
+    if kind != "CANVAS":
+        raise MifOpError("addSurface and activeSurface belong to a dynamic paint CANVAS, not a %s. %s" % (kind, tail))
+    brush = sorted(k for k in params if k in _DP_BY_TYPE["BRUSH"])
+    if brush:
+        raise MifOpError("%s belong%s to a dynamic paint BRUSH, not a canvas surface. %s"
+                         % (", ".join(brush), "s" if len(brush) == 1 else "", tail))
+    add = take(params, "addSurface", default=None, kind=str)
+    act = take(params, "activeSurface", default=None, kind=str)
+    if add is not None and act is not None:
+        raise MifOpError("addSurface makes the new surface the active one; pass addSurface or activeSurface, not "
+                         "both. %s" % tail)
+    obj = get_object(take(params, "object", "name", required=True), want_mesh=True)
+    mod = next((m for m in obj.modifiers if m.type == "DYNAMIC_PAINT" and m.canvas_settings is not None), None)
+    if mod is None:
+        raise MifOpError("'%s' has no dynamic paint canvas - make one first with add_dynamic_paint {type: CANVAS}, "
+                         "which brings its first surface. %s" % (obj.name, tail))
+    canvas = mod.canvas_settings
+    names = [sf.name for sf in canvas.canvas_surfaces]
+    if add is not None:
+        add = add.strip()
+        if not add:
+            raise MifOpError("addSurface is the new surface's name and is empty. %s" % tail)
+        if add in names:
+            raise MifOpError("'%s' already has a surface named '%s' (it has %s). %s"
+                             % (obj.name, add, ", ".join(names), tail))
+    elif act not in names:
+        raise MifOpError("'%s' has no surface named '%s'; it has %s. %s" % (obj.name, act, ", ".join(names), tail))
+    stype = take(params, "surfaceType", default=None, kind=str)
+    sformat = take(params, "surfaceFormat", default=None, kind=str)
+    fstart = take_int(params, "frameStart", default=None)
+    fend = take_int(params, "frameEnd", default=None)
+    dissolve = take_bool(params, "useDissolve", default=None) if "useDissolve" in params else None
+    dspeed = take_int(params, "dissolveSpeed", default=None)
+
+    before_active = canvas.canvas_surfaces.active_index
+    if add is not None:
+        try:
+            with bpy.context.temp_override(object=obj, active_object=obj, selected_objects=[obj]):
+                bpy.ops.dpaint.surface_slot_add()
+        except Exception as exc:                   # noqa: BLE001
+            raise MifOpError("could not add a surface to '%s' (%s). %s" % (obj.name, exc, tail))
+        if len(canvas.canvas_surfaces) != len(names) + 1:
+            raise MifOpError("dpaint.surface_slot_add reported no error and added no surface to '%s'. %s"
+                             % (obj.name, tail))
+        surf = canvas.canvas_surfaces.active
+        surf.name = add
+    else:
+        canvas.canvas_surfaces.active_index = names.index(act)
+        surf = canvas.canvas_surfaces.active
+
+    def _undo():
+        if add is not None:
+            with bpy.context.temp_override(object=obj, active_object=obj, selected_objects=[obj]):
+                bpy.ops.dpaint.surface_slot_remove()
+        canvas.canvas_surfaces.active_index = before_active
+
+    for attr, value, label in (("surface_format", sformat, "surfaceFormat"), ("surface_type", stype, "surfaceType")):
+        # FORMAT BEFORE TYPE, and Blender answers for the members - surface_type is a dynamic enum (see the op).
+        if value is None:
+            continue
+        got = str(value).upper()
+        try:
+            setattr(surf, attr, got)
+        except (TypeError, ValueError) as exc:
+            _undo()
+            raise MifOpError("%s %r was refused by Blender on this surface (%s). %s%s"
+                             % (label, value, exc, "The added surface was removed. " if add else "", tail))
+    if fstart is not None:
+        surf.frame_start = int(fstart)
+    if fend is not None:
+        surf.frame_end = int(fend)
+    if dissolve is not None:
+        surf.use_dissolve = dissolve
+    if dspeed is not None:
+        surf.dissolve_speed = int(dspeed)
+    return {"object": obj.name, "modifier": mod.name, "paintType": "CANVAS",
+            "surface": surf.name, "surfaceAdded": add is not None,
+            "activeSurface": canvas.canvas_surfaces.active.name if canvas.canvas_surfaces.active else None,
+            "surfaceCount": len(canvas.canvas_surfaces), "surfaces": _dp_surface_rows(canvas),
+            "bakeNote": "nothing is baked - each surface keeps its own cache; bake_physics bakes them all."}
 
 
 def _material_volume_linked(obj):
@@ -1567,7 +1907,140 @@ def _joint_row(obj):
             "enabled": bool(rbc.enabled), "disableCollisions": bool(rbc.disable_collisions),
             "useBreaking": bool(rbc.use_breaking), "breakingThreshold": round(float(rbc.breaking_threshold), 6),
             "overrideSolverIterations": bool(rbc.use_override_solver_iterations),
-            "solverIterations": int(rbc.solver_iterations)}
+            "solverIterations": int(rbc.solver_iterations), **_joint_axes_row(rbc)}
+
+
+# WHICH LIMIT AND SPRING AXES EACH JOINT TYPE HAS, as Blender's own Rigid Body Constraint panel draws them
+# (properties_physics_rigidbody_constraint.py, the same on 3.6 and 5.3): a HINGE limits its angular Z, a SLIDER its
+# linear X, a PISTON both X; GENERIC and GENERIC_SPRING all six; only GENERIC_SPRING has springs. A key on an axis the
+# type does not read is stored by Blender and solves nothing, so it is refused here.
+_JOINT_LIMIT_AXES = {
+    "HINGE": {("angular", "z")}, "SLIDER": {("linear", "x")}, "PISTON": {("linear", "x"), ("angular", "x")},
+    "GENERIC": {(k, a) for k in ("linear", "angular") for a in "xyz"},
+    "GENERIC_SPRING": {(k, a) for k in ("linear", "angular") for a in "xyz"},
+}
+_JOINT_SPRING_AXES = {"GENERIC_SPRING": {(k, a) for k in ("linear", "angular") for a in "xyz"}}
+
+
+def _axis_attr(kind, axis, stem):
+    """limit_lin_x / use_spring_ang_y / spring_stiffness_x ... - Blender's names for one axis of one setting."""
+    if stem in ("use_limit", "limit"):
+        return "%s_%s_%s" % (stem, "lin" if kind == "linear" else "ang", axis)
+    return "%s_%s" % (stem, axis) if kind == "linear" else "%s_ang_%s" % (stem, axis)
+
+
+def _joint_axes(params, tail):
+    """limits / springs parsed -> (attrs {rna attr: value}, limit axes used, spring axes used). Writes nothing.
+
+    FOUND 2026-11-29 building ragdoll_from_armature, BUILT 2026-12-02: the op made GENERIC and GENERIC_SPRING joints
+    with no way to set their limits or springs, so a joint made through it turned freely.
+      limits  {linear: {x: [lo, hi] | false}, angular: {...}}   [lo, hi] turns the axis's limit on (angular in
+              radians); false turns it off
+      springs {linear: {x: {stiffness, damping} | false}, angular: {...}, type: SPRING1 | SPRING2}
+    """
+    attrs, lim_used, spr_used = {}, set(), set()
+    rbc = bpy.types.RigidBodyConstraint.bl_rna.properties
+
+    def _kinds(raw, key):
+        if not isinstance(raw, dict):
+            raise MifOpError("%s must be {linear: {x, y, z}, angular: {x, y, z}}, got %r. %s" % (key, raw, tail))
+        bad = sorted(k for k in raw if k not in ("linear", "angular") and not (key == "springs" and k == "type"))
+        if bad:
+            raise MifOpError("%s takes linear and angular%s, not %s. %s"
+                             % (key, " (and type)" if key == "springs" else "", ", ".join(bad), tail))
+        for kind in ("linear", "angular"):
+            axes = raw.get(kind)
+            if axes is None:
+                continue
+            if not isinstance(axes, dict) or not axes or any(a not in ("x", "y", "z") for a in axes):
+                raise MifOpError("%s.%s must be a dict keyed x, y or z, got %r. %s" % (key, kind, axes, tail))
+            for axis, val in axes.items():
+                yield kind, axis, val
+
+    raw = params.get("limits")
+    if raw is not None:
+        for kind, axis, val in _kinds(raw, "limits"):
+            lim_used.add((kind, axis))
+            if val is False:
+                attrs[_axis_attr(kind, axis, "use_limit")] = False
+                continue
+            if not isinstance(val, (list, tuple)) or len(val) != 2:
+                raise MifOpError("limits.%s.%s must be [lower, upper] or false, got %r. %s" % (kind, axis, val, tail))
+            lo, hi = finite_floats(val, "limits.%s.%s" % (kind, axis))
+            if lo > hi:
+                raise MifOpError("limits.%s.%s lower %g is above upper %g. %s" % (kind, axis, lo, hi, tail))
+            for v, end in ((lo, "lower"), (hi, "upper")):
+                prop = rbc["%s_%s" % (_axis_attr(kind, axis, "limit"), end)]
+                if not prop.hard_min <= v <= prop.hard_max:
+                    raise MifOpError("limits.%s.%s %s %g is outside Blender's %g..%g%s. %s"
+                                     % (kind, axis, end, v, prop.hard_min, prop.hard_max,
+                                        " (radians)" if kind == "angular" else "", tail))
+            attrs[_axis_attr(kind, axis, "use_limit")] = True
+            attrs["%s_lower" % _axis_attr(kind, axis, "limit")] = lo
+            attrs["%s_upper" % _axis_attr(kind, axis, "limit")] = hi
+    raw = params.get("springs")
+    if raw is not None:
+        for kind, axis, val in _kinds(raw, "springs"):
+            spr_used.add((kind, axis))
+            if val is False:
+                attrs[_axis_attr(kind, axis, "use_spring")] = False
+                continue
+            if not isinstance(val, dict) or not val or any(k not in ("stiffness", "damping") for k in val):
+                raise MifOpError("springs.%s.%s must be {stiffness, damping} or false, got %r. %s"
+                                 % (kind, axis, val, tail))
+            attrs[_axis_attr(kind, axis, "use_spring")] = True
+            for k in ("stiffness", "damping"):
+                if val.get(k) is None:
+                    continue
+                v = finite_floats([val[k]], "springs.%s.%s.%s" % (kind, axis, k))[0]
+                attr = _axis_attr(kind, axis, "spring_" + k)
+                if not rbc[attr].hard_min <= v <= rbc[attr].hard_max:
+                    raise MifOpError("springs.%s.%s.%s %g is outside Blender's %g..%g. %s"
+                                     % (kind, axis, k, v, rbc[attr].hard_min, rbc[attr].hard_max, tail))
+                attrs[attr] = v
+        if raw.get("type") is not None:
+            st = str(raw["type"]).upper()
+            valid = [i.identifier for i in rbc["spring_type"].enum_items]
+            if st not in valid:
+                raise MifOpError("springs.type must be one of %s on this Blender, got '%s'. %s"
+                                 % (", ".join(valid), raw["type"], tail))
+            attrs["spring_type"] = st
+    return attrs, lim_used, spr_used
+
+
+def _joint_axes_fit(jtype, lim_used, spr_used, who, tail):
+    """Refuse a limit or spring axis the joint type does not solve."""
+    lim_ok = _JOINT_LIMIT_AXES.get(jtype, set())
+    spr_ok = _JOINT_SPRING_AXES.get(jtype, set())
+    bad = (["limits.%s.%s" % k for k in sorted(lim_used - lim_ok)]
+           + ["springs.%s.%s" % k for k in sorted(spr_used - spr_ok)])
+    if bad:
+        have = ", ".join(["limits.%s.%s" % k for k in sorted(lim_ok)] + ["springs.%s.%s" % k for k in sorted(spr_ok)])
+        raise MifOpError("%s is a %s joint, which does not solve %s (it reads %s). %s"
+                         % (who, jtype, ", ".join(bad), have or "no limits or springs", tail))
+
+
+def _joint_axes_row(rbc):
+    """limits and springs read off a joint, for the axes its type solves (an empty type reports neither)."""
+    out = {}
+    lim = _JOINT_LIMIT_AXES.get(rbc.type)
+    if lim:
+        out["limits"] = {}
+        for kind, axis in sorted(lim):
+            a = _axis_attr(kind, axis, "limit")
+            out["limits"].setdefault(kind, {})[axis] = {
+                "on": bool(getattr(rbc, _axis_attr(kind, axis, "use_limit"))),
+                "lower": round(float(getattr(rbc, a + "_lower")), 6),
+                "upper": round(float(getattr(rbc, a + "_upper")), 6)}
+    spr = _JOINT_SPRING_AXES.get(rbc.type)
+    if spr:
+        out["springs"] = {"type": rbc.spring_type}
+        for kind, axis in sorted(spr):
+            out["springs"].setdefault(kind, {})[axis] = {
+                "on": bool(getattr(rbc, _axis_attr(kind, axis, "use_spring"))),
+                "stiffness": round(float(getattr(rbc, _axis_attr(kind, axis, "spring_stiffness"))), 6),
+                "damping": round(float(getattr(rbc, _axis_attr(kind, axis, "spring_damping"))), 6)}
+    return out
 
 
 def _joint_settings(params, tail):
@@ -1615,11 +2088,11 @@ def _update_joints(params, sc, rbw):
     """add_rigid_body_constraint {update: true}: write settings on joints that exist, named or by collection."""
     tail = "NOTHING was changed."
     allowed = {"update", "names", "collection", "breakingThreshold", "useBreaking", "enabled", "solverIterations",
-               "disableCollisions"}
+               "disableCollisions", "limits", "springs"}
     extra = sorted(k for k in params if k not in allowed)
     if extra:
         raise MifOpError("update edits joints that exist and writes breakingThreshold, useBreaking, enabled, "
-                         "solverIterations and disableCollisions; %s %s for making joints. %s"
+                         "solverIterations, disableCollisions, limits and springs; %s %s for making joints. %s"
                          % (", ".join(extra), "is" if len(extra) == 1 else "are", tail))
     names = params.get("names")
     cname = take(params, "collection", default=None, kind=str)
@@ -1645,9 +2118,13 @@ def _update_joints(params, sc, rbw):
     if not joints:
         raise MifOpError("collection '%s' holds no rigid body joint. %s" % (cname, tail))
     settings = _joint_settings(params, tail)
+    axis_attrs, lim_used, spr_used = _joint_axes(params, tail)
+    for o in joints:
+        _joint_axes_fit(o.rigid_body_constraint.type, lim_used, spr_used, "'%s'" % o.name, tail)
+    settings.update(axis_attrs)
     if not settings:
         raise MifOpError("update was given nothing to write - pass breakingThreshold, useBreaking, enabled, "
-                         "solverIterations or disableCollisions. %s" % tail)
+                         "solverIterations, disableCollisions, limits or springs. %s" % tail)
     before = {o.name: _joint_row(o) for o in joints}
     for o in joints:
         for attr, val in settings.items():
@@ -1657,7 +2134,8 @@ def _update_joints(params, sc, rbw):
         row = _joint_row(o)
         row["before"] = {k: before[o.name][k] for k in ("enabled", "disableCollisions", "useBreaking",
                                                         "breakingThreshold", "overrideSolverIterations",
-                                                        "solverIterations")}
+                                                        "solverIterations", "limits", "springs")
+                         if k in before[o.name]}
         rows.append(row)
     return {"updated": True, "joints": rows, "count": len(rows),
             "skipped": [{"object": n, "why": "not a rigid body joint"} for n in notj] or None,
@@ -1720,6 +2198,12 @@ def op_add_rigid_body_constraint(params):
       breakingThreshold (float)   sets use_breaking AND the number together; useBreaking (bool) sets the flag alone
       solverIterations (int)      the joint's own solver iterations (turns the override on; 0 turns it off)
       enabled (bool)
+      limits {linear: {x: [lo, hi] | false, ...}, angular: {...}}   per-axis limits, angular in radians; false
+                                  turns an axis off. GENERIC / GENERIC_SPRING all six axes, HINGE angular z,
+                                  SLIDER linear x, PISTON linear and angular x - another axis is refused
+      springs {linear: {x: {stiffness, damping} | false}, angular: {...}, type: SPRING1 | SPRING2}
+                                  GENERIC_SPRING only. Both on making and on update, read back as limits / springs.
+                                  (2026-12-02, found 2026-11-29: a joint made here turned freely.)
       update (bool), names [..]   edit existing joints instead of making them
     """
     reject_unknown(params, _RBC_KEYS, "add_rigid_body_constraint", {
@@ -1845,6 +2329,9 @@ def op_add_rigid_body_constraint(params):
         except MifOpError as exc:
             raise MifOpError("%s NOTHING was created." % exc)
     settings = _joint_settings(params, "NOTHING was created.")
+    axis_attrs, lim_used, spr_used = _joint_axes(params, "NOTHING was created.")
+    _joint_axes_fit(wanted_type, lim_used, spr_used, "type", "NOTHING was created.")
+    settings.update(axis_attrs)
     wanted = str(take(params, "name", default="Joint", kind=str))
     cname = take(params, "collection", default=None, kind=str)
     dest, make_coll = _joint_collection(sc, cname, "NOTHING was created.")
@@ -1922,6 +2409,7 @@ def op_add_rigid_body_constraint(params):
             "breakingThreshold": round(float(rbc.breaking_threshold), 6),
             "overrideSolverIterations": bool(rbc.use_override_solver_iterations),
             "solverIterations": int(rbc.solver_iterations),
+            **_joint_axes_row(rbc),
             "collection": dest.name, "collectionCreated": make_coll,
             "worldJointCount": len(rbw.constraints.objects),
             "pivotNote": "the constraint object's ORIGIN is the pivot - a HINGE swings about it, so "
@@ -4128,7 +4616,7 @@ def _private_memory_bytes():
         k32.K32GetProcessMemoryInfo.restype = wintypes.BOOL
         if k32.K32GetProcessMemoryInfo(k32.GetCurrentProcess(), ctypes.byref(pmc), pmc.cb):
             return int(pmc.PrivateUsage), "privateBytes"
-    except Exception:                                                         # noqa: BLE001
+    except Exception:  # noqa: BLE001 - probe: not Windows, or the call failed - the next source is tried
         pass                     # not Windows, or the call failed: the next source below
     try:
         with open("/proc/self/status") as fh:

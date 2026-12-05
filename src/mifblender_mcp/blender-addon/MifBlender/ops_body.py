@@ -29,7 +29,7 @@ import bpy
 import numpy as np
 from mathutils import Matrix
 
-from .ops_common import (MifOpError, finite_float, get_object, reject_unknown, rnd, take, take_bool, take_float,
+from .ops_common import (set_data_colorspace, MifOpError, finite_float, get_object, reject_unknown, rnd, take, take_bool, take_float,
                          take_int)
 
 TAIL = "NOTHING was created."
@@ -1377,6 +1377,15 @@ def _create_rig(lm, body_name):
     """The preset's skeleton - root, pelvis, three spine bones, neck, head and clavicle to ball per side - through
     create_armature."""
     from .ops_create import op_create_armature   # noqa: PLC0415
+    r = op_create_armature({"name": "SK_" + body_name, "bones": preset_bone_rows(lm)})
+    obj = bpy.data.objects[r["name"]]
+    obj.data.bones["root"].use_deform = False
+    return {"name": obj.name, "bones": len(obj.data.bones)}
+
+
+def preset_bone_rows(lm):
+    """The preset skeleton's bones [{name, head, tail, parent, connect}] from landmarks (left +X, front -Y, up +Z, the
+    floor at 0): what build_body createArmature and fit_armature fromMesh both make."""
     g = {k: np.asarray(v, float) for k, v in lm.items() if v is not None and k != "NECK"}
     nk = np.asarray(lm["NECK"], float)
     h_sh = g["SH"][2]
@@ -1408,10 +1417,7 @@ def _create_rig(lm, body_name):
                   dict(name="calf_" + s, head=f(g["KN"]), tail=f(g["AN"]), parent="thigh_" + s, connect=True),
                   dict(name="foot_" + s, head=f(g["AN"]), tail=f(g["BALL"]), parent="calf_" + s, connect=True),
                   dict(name="ball_" + s, head=f(g["BALL"]), tail=f(g["TOE"]), parent="foot_" + s, connect=True)]
-    r = op_create_armature({"name": "SK_" + body_name, "bones": bones})
-    obj = bpy.data.objects[r["name"]]
-    obj.data.bones["root"].use_deform = False
-    return {"name": obj.name, "bones": len(obj.data.bones)}
+    return bones
 
 
 # ---- refine_hands ------------------------------------------------------------------------------------------------------
@@ -1440,7 +1446,7 @@ def _rh_relief_map(path, green, size=2048):
     """Height from a tangent-space normal map (Frankot-Chellappa), in texels at size, band-passed to what a 2-3 mm mesh can hold."""
     img = bpy.data.images.load(path, check_existing=False)
     try:
-        img.colorspace_settings.name = "Non-Color"
+        set_data_colorspace(img.colorspace_settings)
         if img.size[0] != size or img.size[1] != size:
             img.scale(size, size)
         px = np.zeros(size * size * 4, np.float32)

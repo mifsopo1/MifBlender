@@ -36,7 +36,7 @@ from mathutils import Matrix, Vector
 
 from .ops_anim import _fcurves
 from .ops_audio import _all_strips, _fps, _seq_scene, _span, _top_strips, _workspace
-from .ops_common import (remove_objects, MifOpError, assign_id_name, editor_override, finite_floats, finite_int, reject_unknown, rna_properties, rnd,
+from .ops_common import (colorspace_set, remove_objects, MifOpError, assign_id_name, editor_override, finite_floats, finite_int, reject_unknown, rna_properties, rnd,
                          sequencer_scene_guard, take, take_bool, take_float, take_int, write_rna_property)
 
 _ADDED = "NOTHING was added."
@@ -1230,6 +1230,8 @@ def op_list_strips(params):
     if ed is not None:
         out["channels"] = _channel_rows(ed)
     out.update(_sequencer_state())
+    from .ops_common import empty_listing        # noqa: PLC0415 - the list ops' empty-result rule
+    out.update(empty_listing("strips", len(rows), len(rows)))
     return out
 
 
@@ -1273,8 +1275,8 @@ def op_set_sequencer(params):
             raise MifOpError("channels takes {\"<n>\": {name, mute, lock}}, got %r. %s" % (chans, tail))
         for key, row in chans.items():
             try:
-                n = int(key)
-            except (TypeError, ValueError):
+                n = finite_int(key, "channels key")
+            except MifOpError:
                 raise MifOpError("channels key %r is not a channel number. %s" % (key, tail)) from None
             if not (1 <= n <= 128):
                 raise MifOpError("channel %d is outside 1-128. %s" % (n, tail))
@@ -1320,11 +1322,41 @@ def op_set_sequencer(params):
         ws.sequencer_scene = target
     if sync is not None:
         ws.use_scene_time_sync = sync
+    # READ BACK (2026-12-04, op audit): every value written, read again and compared - the rows below always showed
+    # the state, and now the reply also says whether it is what was asked (a channel name over 63 bytes is cut).
+    sent, differs = 0, []
+    ed = sc.sequence_editor
+    for n, row in writes:
+        for k, v in row.items():
+            sent += 1
+            if getattr(ed.channels[n], k) != v:
+                differs.append("channels[%d].%s" % (n, k))
+    for key, val in cache.items():
+        sent += 1
+        if getattr(ed, "use_cache_" + key) != val:
+            differs.append("cache.%s" % key)
+    for key, val, attr in (("proxyStorage", storage, "proxy_storage"), ("proxyDir", pdir, "proxy_dir")):
+        if val is not None:
+            sent += 1
+            if getattr(ed, attr) != val:
+                differs.append(key)
+    if target is not None:
+        sent += 1
+        if ws.sequencer_scene != target:
+            differs.append("sequencerScene")
+    if sync is not None:
+        sent += 1
+        if bool(ws.use_scene_time_sync) != sync:
+            differs.append("sceneTimeSync")
     out = {"scene": sc.name}
     if sc.sequence_editor is not None:
         out["channels"] = _channel_rows(sc.sequence_editor)
         out.update(_cache_rows(sc.sequence_editor))
     out.update(_sequencer_state())
+    out["readBack"] = {"values": sent, "matches": not differs, "differs": differs or None}
+    if differs:
+        out["warnings"] = ["%s read back different from what was sent - the rows above show what Blender kept"
+                           % ", ".join(differs)]
     return out
 
 
@@ -1508,7 +1540,7 @@ def op_load_clip(params):
         assign_id_name(clip, name, bpy.data.movieclips)   # 3.6 renames the OTHER clip on a clash
     if cs is not None:
         try:
-            clip.colorspace_settings.name = cs
+            colorspace_set(clip.colorspace_settings, cs)
         except TypeError as exc:
             bpy.data.movieclips.remove(clip)
             raise MifOpError("colorspace %r was refused by this clip (%s). %s" % (cs, exc, _ADDED))
@@ -1547,7 +1579,8 @@ def op_list_clip(params):
             s["tracksTruncated"] = True
         objs.append(dict({"name": o.name, "isCamera": bool(o.is_camera), "keyframes": [o.keyframe_a, o.keyframe_b],
                           "reconstruction": _recon(o)}, **s))
-    return {"clip": _clip_row(clip), "objects": objs,
+    from .ops_common import empty_listing        # noqa: PLC0415 - the list ops' empty-result rule
+    return {"clip": _clip_row(clip), "objects": objs, **empty_listing("tracking objects", len(objs), len(objs)),
             "camera": rna_properties(tr.camera), "settings": rna_properties(tr.settings),
             "stabilization": rna_properties(tr.stabilization, skip=frozenset({"tracks", "rotation_tracks"})),
             "stabilizationResidual": _stab_residual(clip)}
@@ -2352,13 +2385,13 @@ def op_orient_clip(params):
 # setup_tracking_scene, set_viewport_background and rebuild_proxy.
 
 _TRACK_ACTIONS = ("CLEAR_PATH", "REFINE", "LOCK", "UNLOCK", "JOIN", "AVERAGE", "COPY_SETTINGS", "FILTER_SPIKES",
-                  "PLANE", "TO_MESH", "TO_EMPTIES", "DELETE")
+                  "PLANE", "TO_MESH", "TO_EMPTIES", "DELETE", "REMOVE_OBJECT", "RENAME_OBJECT")
 _EDIT_TRACK_KEYS = ("clip", "object", "action", "tracks", "frame", "clearMode", "backwards", "keepOriginal", "source",
                     "threshold", "name", "image", "opacity", "autoKeying")
 _ACTION_KEYS = {"CLEAR_PATH": {"frame", "clearMode"}, "REFINE": {"frame", "backwards"}, "LOCK": set(), "UNLOCK": set(),
                 "JOIN": set(), "AVERAGE": {"keepOriginal"}, "COPY_SETTINGS": {"source"}, "FILTER_SPIKES": {"threshold"},
                 "PLANE": {"frame", "name", "image", "opacity", "autoKeying"}, "TO_MESH": {"name"}, "TO_EMPTIES": set(),
-                "DELETE": set()}
+                "DELETE": set(), "REMOVE_OBJECT": set(), "RENAME_OBJECT": {"name"}}
 # THE SETTINGS ONE TRACK HANDS ANOTHER: what Blender's track_settings_to_track copies (5.0 bl_operators/clip.py :981),
 # done natively - its pattern and search areas excepted, which are marker data.
 _COPY_TRACK_PROPS = ("motion_model", "pattern_match", "use_brute", "use_normalization", "use_mask", "use_red_channel",
@@ -2411,7 +2444,10 @@ def op_edit_clip_tracks(params):
                                 deletes every track shorter than 10 frames); PLANE {name, frame, image, opacity,
                                 autoKeying} - a plane track from exactly 4 tracks with markers at frame; TO_MESH {name}
                                 - a vertex per solved track (Blender's bundles_to_mesh); TO_EMPTIES - an empty per
-                                track with a Follow Track constraint (track_to_empty); DELETE
+                                track with a Follow Track constraint (track_to_empty); DELETE;
+                                REMOVE_OBJECT / RENAME_OBJECT {name} - the tracking OBJECT named by object (not the
+                                camera's), removed or renamed; no tracks (2026-12-02, found 2026-11-29: track_clip makes
+                                one from markers and nothing removed it)
       tracks (list)             the track names it acts on (FILTER_SPIKES: default every track)
 
     Reply: before and after track counts, what the action made or changed (marker counts, the joined or averaged
@@ -2428,6 +2464,8 @@ def op_edit_clip_tracks(params):
              and k not in _ACTION_KEYS[action]]
     if extra:
         raise MifOpError("%s does not take %s. %s" % (action, ", ".join(extra), tail))
+    if action in ("REMOVE_OBJECT", "RENAME_OBJECT"):
+        return _edit_tracking_object(clip, obj, action, params, tail)
     first, last = _clip_frames(clip)
     raw = params.get("tracks")
     if raw is None and action not in ("FILTER_SPIKES",):
@@ -2566,6 +2604,39 @@ def op_edit_clip_tracks(params):
             out["constraints"] = {n: [c.type for c in bpy.data.objects[n].constraints] for n in made}
     out["tracksAfter"] = len(obj.tracks)
     out.update(_tracks_summary(clip, obj))
+    return out
+
+
+def _edit_tracking_object(clip, obj, action, params, tail):
+    """edit_clip_tracks REMOVE_OBJECT / RENAME_OBJECT: a tracking object (MovieTrackingObjects.remove, its name).
+
+    The camera's object is refused for both - Blender's own tracking_object_remove refuses it, and every op here reads
+    the camera's object by default. object must be named: the default would be the camera's."""
+    if params.get("object") is None:
+        raise MifOpError("%s acts on the tracking object named by object - name it (the default is the camera's, which "
+                         "stays). Objects: %s. %s" % (action, ", ".join(o.name for o in clip.tracking.objects), tail))
+    if params.get("tracks") is not None:
+        raise MifOpError("%s acts on a whole tracking object and takes no tracks. %s" % (action, tail))
+    if obj.is_camera:
+        raise MifOpError("'%s' is the clip's camera tracking object, which Blender keeps (its own Remove refuses it). "
+                         "%s" % (obj.name, tail))
+    tr = clip.tracking
+    before = [o.name for o in tr.objects]
+    out = {"clip": clip.name, "action": action, "object": obj.name, "objectsBefore": before}
+    if action == "RENAME_OBJECT":
+        new = str(take(params, "name", required=True, kind=str)).strip()
+        if not new:
+            raise MifOpError("name is the tracking object's new name and is empty. %s" % tail)
+        if new != obj.name and tr.objects.get(new) is not None:
+            raise MifOpError("clip '%s' already has a tracking object '%s'. %s" % (clip.name, new, tail))
+        obj.name = new
+        out["renamedTo"] = obj.name
+    else:
+        out["tracksRemoved"] = len(obj.tracks)
+        if tr.objects.active == obj:
+            tr.objects.active = next(o for o in tr.objects if o.is_camera)
+        tr.objects.remove(obj)
+    out["objects"] = [o.name for o in tr.objects]
     return out
 
 

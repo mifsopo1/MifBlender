@@ -8,6 +8,7 @@ seconds.
 """
 from __future__ import annotations
 
+import colorsys
 import datetime
 import math
 import os
@@ -438,7 +439,7 @@ def op_set_sun_position(params):
 
 # --------------------------------------------------------------------------------------------- render_viewport
 
-_RV_KEYS = ("filePath", "folder", "frameStart", "frameEnd", "camera", "shading", "colorType", "resolutionX",
+_RV_KEYS = ("filePath", "folder", "frameStart", "frameEnd", "frameStep", "camera", "shading", "colorType", "resolutionX",
             "resolutionY", "percentage", "overlays", "silhouette")
 
 
@@ -453,8 +454,13 @@ def op_render_viewport(params):
     params:
       filePath (str)        a still (PNG); or
       folder (str) + frameStart / frameEnd   a frame range, one PNG per frame (frame_####.png)
+      frameStep (int)       with folder: every Nth frame of the range, from frameStart (default 1); the reply's
+                            framesRendered lists the frame numbers written
       camera (str)          default the scene camera
-      shading (str)         SOLID (default) | WIREFRAME (Workbench) - the UI route uses the viewport's own shading
+      shading (str)         SOLID (default) | WIREFRAME - the UI route uses the viewport's own shading; headless draws
+                            WIREFRAME's edges with a temporary Wireframe modifier on each visible mesh (a Workbench
+                            render has no wire overlay), removed after
+    A frame of one flat colour is listed in blankFrames, and when every frame is, the call is refused.
       colorType (str)       MATERIAL (default) | OBJECT | SINGLE | TEXTURE | VERTEX | RANDOM
       resolutionX, resolutionY, percentage   default the scene's
       overlays (bool)       UI route: draw overlays (bones, outlines) - default false. Headless has no overlays to draw:
@@ -479,7 +485,7 @@ def op_render_viewport(params):
     if cam is None:
         raise MifOpError("there is no scene camera - pass camera. %s" % tail)
     if still is not None:
-        for k in ("frameStart", "frameEnd"):
+        for k in ("frameStart", "frameEnd", "frameStep"):
             if params.get(k) is not None:
                 raise MifOpError("%s goes with folder (a range). %s" % (k, tail))
         path = os.path.abspath(bpy.path.abspath(still))
@@ -493,7 +499,11 @@ def op_render_viewport(params):
         end = take_int(params, "frameEnd", default=sc.frame_end)
         if end < start or end - start > 10000:
             raise MifOpError("frameEnd must be at or after frameStart, within 10000 frames. %s" % tail)
-        frames = list(range(start, end + 1))
+        # EVERY NTH FRAME (1.5.2, FOUND in a user's error report: frameStep sent 3 times), counted from frameStart
+        step = take_int(params, "frameStep", default=1)
+        if step < 1:
+            raise MifOpError("frameStep must be 1 or more, got %d. %s" % (step, tail))
+        frames = list(range(start, end + 1, step))
         paths = [os.path.join(d, "frame_%04d.png" % f) for f in frames]
     sil = silhouette_plan(params.get("silhouette"), tail)
     if sil is not None and (params.get("shading") is not None or params.get("colorType") is not None
@@ -523,6 +533,8 @@ def op_render_viewport(params):
     t0 = time.time()
     written = []
     sil_undo, sil_reply = [], None
+    temp_wire = []
+    written_frames = []
     try:
         sc.camera = cam
         if params.get("resolutionX") is not None:
@@ -541,8 +553,12 @@ def op_render_viewport(params):
                 disp.color_type = ctype
             except TypeError as exc:
                 raise MifOpError("colorType %r: %s. %s" % (ctype, exc, tail))
-            if shading == "WIREFRAME" and hasattr(disp, "type"):
-                disp.type = "WIREFRAME"
+            # A WORKBENCH RENDER DRAWS NO WIREFRAME (FOUND 2026-12-01). Setting the scene shading's type to WIREFRAME
+            # and rendering wrote a frame of plain background (pixel std 0.41 of 255) and reported it written: wires
+            # are an overlay, and a final render has no overlays. So the edges are made real for the render: a
+            # temporary Wireframe modifier on every visible mesh, solid-shaded, removed again in the finally below.
+            if shading == "WIREFRAME":
+                temp_wire = _rv_add_wire(sc)
         if sil is not None:
             sil_reply = silhouette_apply(sc, sil, sil_undo)
         for f, p in zip(frames, paths):
@@ -562,8 +578,10 @@ def op_render_viewport(params):
                 bpy.ops.render.render(write_still=True)
             if os.path.isfile(p) and os.path.getmtime(p) >= t0 - 1:
                 written.append(p)
+                written_frames.append(f)
     finally:
         sil_failed = review_restore(sil_undo)
+        _rv_remove_wire(temp_wire)
         if route == "workbench" and "shading" in saved:
             disp = sc.display.shading
             disp.light, disp.color_type = saved["shading"][0], saved["shading"][1]
@@ -576,6 +594,9 @@ def op_render_viewport(params):
         r.image_settings.file_format = saved["fmt"]
         sc.frame_set(saved["frame"])
     secs = time.time() - t0
+    looks = [(p, _rv_is_blank(p)) for p in written]
+    blank = [p for p, flat in looks if flat]
+    unreadable = [p for p, flat in looks if flat is None]
     out = {"route": route, "routeNote": ("Viewport Render in this session's 3D View" if route == "viewport" else
                                          "headless: a Workbench render with solid shading stands in for the viewport"
                                          if bpy.app.background else
@@ -583,6 +604,11 @@ def op_render_viewport(params):
                                          "shading stands in for the viewport. Open a 3D View for the viewport route"),
            "frames": len(frames), "framesWritten": len(written), "files": written[:20], "camera": cam.name,
            "seconds": round(secs, 3), "secondsPerFrame": round(secs / max(len(frames), 1), 4)}
+    if folder is not None:
+        out["frameStep"] = step
+        out["framesRendered"] = written_frames[:500]
+        if len(written_frames) > 500:
+            out["framesRenderedNote"] = "the first 500 of %d frames written" % len(written_frames)
     if route != "viewport" and params.get("overlays"):
         out["overlaysNote"] = ("overlays were not drawn: headless has no viewport, and the Workbench render that stands in "
                                "for it has no overlays. A session with a 3D View draws them.")
@@ -590,6 +616,23 @@ def op_render_viewport(params):
         out["warning"] = "%d of %d frames reached disk" % (len(written), len(frames))
     if sil_reply is not None:
         out["silhouette"] = dict(sil_reply, sceneRestored=sil_failed == 0)
+    if temp_wire or shading == "WIREFRAME" and route == "workbench":
+        out["wireframe"] = {"meshes": len(temp_wire), "note": "edges drawn by a temporary Wireframe modifier on each "
+                            "visible mesh (a Workbench render has no wire overlay); the modifiers are removed"}
+    # AN EMPTY RESULT MUST FAIL: a frame of one flat colour is reported, and all of them blank is a refusal, with the
+    # files left on disk for a look. The wireframe defect above passed its suite because it only counted files.
+    if blank and len(blank) == len(written):
+        raise MifOpError("every frame written is one flat colour (%d of %d: %s) - the camera sees nothing, or nothing in "
+                         "its view draws on this route. The files are on disk." % (len(blank), len(written), blank[0]))
+    if blank:
+        out["blankFrames"] = blank[:20]
+        msg = "%d of %d frames are one flat colour" % (len(blank), len(written))
+        out["warning"] = out["warning"] + "; " + msg if out.get("warning") else msg
+    if unreadable:
+        out["unreadableFrames"] = unreadable[:20]
+        msg = "%d of %d frames written would not load back, so they were not checked for a blank" % (len(unreadable),
+                                                                                                     len(written))
+        out["warning"] = out["warning"] + "; " + msg if out.get("warning") else msg
     return out
 
 
@@ -599,7 +642,16 @@ def op_render_viewport(params):
 # for form, and a final judged under a stage that does not tint it. Every one of them changes the scene for one render
 # and puts it back: review_apply returns the undo steps, review_restore runs them newest first.
 
-STILL_MODES = ("final", "clay", "wire", "clay+wire")
+STILL_MODES = ("final", "clay", "wire", "clay+wire", "normals", "flat", "materialId", "objectId", "uvChecker")
+# THE DEBUG MODES (1.5.2, FOUND in the op audit: three scripts rendered normals, flat shading and material or object ID
+# by hand). Each is an override for this render only, put back by the same undo list as the review modes.
+DEBUG_MODES = ("normals", "flat", "materialId", "objectId", "uvChecker")
+# the unlit ones: an emission per pixel, so lights, the world and soloLight change nothing in them
+_UNLIT_MODES = ("normals", "materialId", "objectId", "uvChecker")
+# a mode's name with case, spaces, _ - and + dropped -> the mode
+_MODE_NAMES = {m.lower().replace("+", ""): m for m in STILL_MODES}
+_MODE_NAMES.update({"normal": "normals", "material": "materialId", "object": "objectId", "uv": "uvChecker",
+                    "uvgrid": "uvChecker", "checker": "uvChecker"})
 REVIEW_KEYS = ("mode", "clayColor", "wireColor", "wirePx", "silhouette", "preview", "soloLight", "castCheck")
 _TMP = "MifReview_"
 _WIRE_PROP = "mif_review_wire"
@@ -652,14 +704,15 @@ def silhouette_plan(raw, tail):
 
 def review_plan(params, sc, tail="NOTHING was rendered."):
     """render_still's review keys, every check and no write -> a plan dict (empty when the call asks for none)."""
-    mode = str(take(params, "mode", default="final", kind=str)).strip().lower().replace(" ", "")
-    mode = {"clay_wire": "clay+wire", "claywire": "clay+wire", "clay-wire": "clay+wire"}.get(mode, mode)
-    if mode not in STILL_MODES:
+    raw_mode = str(take(params, "mode", default="final", kind=str))
+    mode = _MODE_NAMES.get(re.sub(r"[\s_+\-]", "", raw_mode.lower()))
+    if mode is None:
         raise MifOpError("mode is one of %s, got %r. %s" % (", ".join(STILL_MODES), params.get("mode"), tail))
     for key in ("clayColor", "wireColor", "wirePx"):
-        if params.get(key) is not None and mode == "final":
-            raise MifOpError("%s shapes the clay and wire modes and mode is final, so it would change nothing. %s"
-                             % (key, tail))
+        shaped = ("clay", "wire", "clay+wire", "flat") if key == "clayColor" else ("wire", "clay+wire")
+        if params.get(key) is not None and mode not in shaped:
+            raise MifOpError("%s shapes the %s modes and mode is %s, so it would change nothing. %s"
+                             % (key, " and ".join(shaped), mode, tail))
     if params.get("clayColor") is not None and mode == "wire":
         raise MifOpError("clayColor colours the clay, and mode wire draws no clay - use clay+wire. %s" % tail)
     if params.get("wireColor") is not None and mode == "clay":
@@ -676,6 +729,9 @@ def review_plan(params, sc, tail="NOTHING was rendered."):
         raise MifOpError("silhouette draws every object one flat colour, so mode %s would not show - pass one. %s"
                          % (mode, tail))
     preview = take_bool(params, "preview", default=False)
+    if preview and mode in DEBUG_MODES:
+        raise MifOpError("preview takes Bevel and AO nodes out of the materials, and mode %s replaces every material "
+                         "for this render, so it would change nothing. %s" % (mode, tail))
     solo = None
     if params.get("soloLight") is not None:
         solo = bpy.data.objects.get(str(take(params, "soloLight", kind=str)))
@@ -688,6 +744,9 @@ def review_plan(params, sc, tail="NOTHING was rendered."):
                              % (solo.name, tail))
         if sil is not None:
             raise MifOpError("a silhouette is unlit, so soloLight would change nothing. %s" % tail)
+        if mode in _UNLIT_MODES:
+            raise MifOpError("mode %s is unlit (an emission per pixel), so soloLight would change nothing. %s"
+                             % (mode, tail))
     cast = params.get("castCheck")
     if cast is not None and not isinstance(cast, (bool, dict)):
         raise MifOpError("castCheck is true or {threshold}, got %r. %s" % (cast, tail))
@@ -967,10 +1026,177 @@ def solo_apply(sc, solo, undo):
                         "and put back after. A mesh with an emissive material still emits."}
 
 
+def _palette(n):
+    """n distinct colours, the golden-ratio walk round the hue circle: [(r, g, b)] in 0-1."""
+    return [tuple(round(c, 4) for c in colorsys.hsv_to_rgb((0.11 + i * 0.618034) % 1.0, 0.75 if i % 2 else 0.9,
+                                                           0.95 if i % 3 else 0.75)) for i in range(n)]
+
+
+def _raw_view(sc, undo, view):
+    """Colour management that leaves an emission's value in the file: the view transform `view` (Raw, else Standard),
+    no look, exposure 0, gamma 1, no dither, the compositor and sequencer off. -> the view transform written."""
+    vs = sc.view_settings
+    chosen = view
+    try:
+        _set(undo, vs, "view_transform", view)
+    except TypeError:                     # an OCIO config without this view: Standard
+        chosen = "Standard"
+        _set(undo, vs, "view_transform", chosen)
+    _set(undo, vs, "look", "None")
+    _set(undo, vs, "exposure", 0.0)
+    _set(undo, vs, "gamma", 1.0)
+    if hasattr(sc.render, "dither_intensity"):
+        _set(undo, sc.render, "dither_intensity", 0.0)
+    for attr in ("use_compositing", "use_sequencer"):
+        if hasattr(sc.render, attr):
+            _set(undo, sc.render, attr, False)
+    return chosen
+
+
+def _override(sc, undo, mat):
+    for vl in sc.view_layers:
+        _set(undo, vl, "material_override", mat)
+
+
+def _pixel(rgb):
+    return [int(round(max(0.0, min(1.0, c)) * 255)) for c in rgb]
+
+
+def _debug_mode(sc, plan, undo):
+    """render_still's debug modes, every write in undo:
+      normals     each pixel 0.5 * world-space shading normal + 0.5, Raw view (a normal map's encoding)
+      flat        clay lit with the faces' true normals: smoothing and normal maps off, the facets shown
+      materialId  each material one flat colour (its slots swapped for a temporary emission), Raw view
+      objectId    each object one flat colour (Object Info colour into an emission override), Raw view
+      uvChecker   a generated colour grid through the render UV map, unlit, Standard view"""
+    mode = plan["mode"]
+    out = {"mode": mode}
+    if mode == "flat":
+        mat, nt, mout = _new_material(undo, "Flat")
+        bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
+        bsdf.inputs["Base Color"].default_value = plan["clay"] + (1.0,)
+        bsdf.inputs["Roughness"].default_value = 0.6
+        geo = nt.nodes.new("ShaderNodeNewGeometry")
+        nt.links.new(geo.outputs["True Normal"], bsdf.inputs["Normal"])
+        nt.links.new(bsdf.outputs[0], mout.inputs["Surface"])
+        _override(sc, undo, mat)
+        out.update(overrideMaterial=mat.name, clayColor=list(plan["clay"]),
+                   modeNote="lit clay with each face's true normal: smooth shading and normal maps do not apply")
+        return out
+    if mode == "normals":
+        mat, nt, mout = _new_material(undo, "Normals")
+        geo = nt.nodes.new("ShaderNodeNewGeometry")
+        ma = nt.nodes.new("ShaderNodeVectorMath")
+        ma.operation = "MULTIPLY_ADD"
+        ma.inputs[1].default_value = (0.5, 0.5, 0.5)
+        ma.inputs[2].default_value = (0.5, 0.5, 0.5)
+        nt.links.new(geo.outputs["Normal"], ma.inputs[0])
+        em = nt.nodes.new("ShaderNodeEmission")
+        em.inputs["Strength"].default_value = 1.0
+        nt.links.new(ma.outputs[0], em.inputs["Color"])
+        nt.links.new(em.outputs[0], mout.inputs["Surface"])
+        _override(sc, undo, mat)
+        out.update(overrideMaterial=mat.name, viewTransform=_raw_view(sc, undo, "Raw"), normalSpace="world",
+                   encoding="rgb = 0.5 * normal + 0.5 (the shading normal, smoothing included, normal maps not)")
+        return out
+    if mode == "objectId":
+        objs = sorted(_render_visible_meshes(sc, ("MESH", "CURVE", "SURFACE", "META", "FONT", "CURVES",
+                                                  "POINTCLOUD")), key=lambda o: o.name)
+        mat, nt, mout = _new_material(undo, "ObjectId")
+        info = nt.nodes.new("ShaderNodeObjectInfo")
+        em = nt.nodes.new("ShaderNodeEmission")
+        em.inputs["Strength"].default_value = 1.0
+        nt.links.new(info.outputs["Color"], em.inputs["Color"])
+        nt.links.new(em.outputs[0], mout.inputs["Surface"])
+        _override(sc, undo, mat)
+        ids = {}
+        for o, col in zip(objs, _palette(len(objs))):
+            _set(undo, o, "color", tuple(col) + (1.0,))
+            ids[o.name] = {"rgb": list(col), "pixel": _pixel(col)}
+        out.update(overrideMaterial=mat.name, viewTransform=_raw_view(sc, undo, "Raw"), objects=len(ids),
+                   ids=ids, idsNote="pixel is the 0-255 value an object's own pixels hold (Raw view, no dither); "
+                   "edges blend two colours")
+        return out
+    if mode == "materialId":
+        objs = _render_visible_meshes(sc, ("MESH", "CURVE", "SURFACE", "META", "FONT"))
+        slots, bare = [], []
+        for o in objs:
+            filled = [sl for sl in o.material_slots if sl.material is not None]
+            if not filled:
+                bare.append(o.name)
+            slots += [(sl, sl.material) for sl in filled]
+        mats = sorted({m.name: m for _sl, m in slots}.values(), key=lambda m: m.name)
+        temp, ids = {}, {}
+        for m, col in zip(mats, _palette(len(mats))):
+            tm, nt, mout = _new_material(undo, "Id_" + m.name[:40])
+            nt.links.new(_emission(nt, col).outputs[0], mout.inputs["Surface"])
+            temp[m.name] = tm
+            ids[m.name] = {"rgb": list(col), "pixel": _pixel(col)}
+        for vl in sc.view_layers:
+            if vl.material_override is not None:
+                _set(undo, vl, "material_override", None)
+        for sl, m in slots:
+            _set(undo, sl, "material", temp[m.name])
+        out.update(viewTransform=_raw_view(sc, undo, "Raw"), materials=len(ids), ids=ids,
+                   objectsWithoutMaterial=bare[:50] or None,
+                   idsNote="each material's slots held a temporary emission of its colour for this render; pixel is "
+                   "the 0-255 value (Raw view, no dither). An object with no material renders Blender's default grey")
+        return out
+    # uvChecker
+    img = bpy.data.images.new(_TMP + "UVChecker", 1024, 1024)
+    undo.append(lambda i=img: bpy.data.images.remove(i))
+    img.generated_type = "COLOR_GRID"
+    mat, nt, mout = _new_material(undo, "UVChecker")
+    tex = nt.nodes.new("ShaderNodeTexImage")
+    tex.image = img
+    em = nt.nodes.new("ShaderNodeEmission")
+    em.inputs["Strength"].default_value = 1.0
+    nt.links.new(tex.outputs["Color"], em.inputs["Color"])
+    nt.links.new(em.outputs[0], mout.inputs["Surface"])
+    _override(sc, undo, mat)
+    no_uv = [o.name for o in _render_visible_meshes(sc) if not o.data.uv_layers]
+    out.update(overrideMaterial=mat.name, viewTransform=_raw_view(sc, undo, "Standard"), image=img.name,
+               objectsWithoutUv=no_uv[:50] or None,
+               modeNote="Blender's colour grid (1024 px) through each mesh's render UV map, unlit; a mesh with no UV "
+               "map samples one corner of it")
+    return out
+
+
+# THE SCENE READ BACK (1.5.2): what render_still's overrides touch, read before and after so the reply can say the
+# scene is as it was - not that the undo list ran.
+def scene_fingerprint(sc):
+    vs, r = sc.view_settings, sc.render
+    fp = {"engine": r.engine, "camera": sc.camera.name if sc.camera else None,
+          "world": sc.world.name if sc.world else None,
+          "viewTransform": vs.view_transform, "look": vs.look, "exposure": round(vs.exposure, 6),
+          "gamma": round(vs.gamma, 6), "filmTransparent": bool(r.film_transparent),
+          "dither": round(getattr(r, "dither_intensity", 0.0), 6),
+          "useCompositing": getattr(r, "use_compositing", None), "useSequencer": getattr(r, "use_sequencer", None),
+          "shading": [sc.display.shading.light, sc.display.shading.color_type],
+          "materialOverride": {vl.name: vl.material_override.name if vl.material_override else None
+                               for vl in sc.view_layers},
+          "markers": {m.name: m.camera.name if getattr(m, "camera", None) else None for m in sc.timeline_markers},
+          # Render Result and Viewer Node are images a render makes, not ones the override left behind
+          "counts": [len(bpy.data.materials),
+                     sum(1 for i in bpy.data.images if i.type not in ("RENDER_RESULT", "COMPOSITING")),
+                     len(bpy.data.objects), len(bpy.data.worlds), len(bpy.data.collections)]}
+    for o in sc.objects:
+        fp["obj:" + o.name] = [tuple(round(c, 5) for c in o.color), bool(o.hide_render),
+                               [sl.material.name if sl.material else None for sl in o.material_slots]]
+    return fp
+
+
+def fingerprint_diff(a, b):
+    """["key: before -> after"] for every entry that differs."""
+    return ["%s: %r -> %r" % (k, a.get(k), b.get(k)) for k in sorted(set(a) | set(b)) if a.get(k) != b.get(k)]
+
+
 def review_apply(sc, plan, undo):
     """Apply a review_plan's writes for one render -> the reply block (None when the plan asks for nothing)."""
     out = {}
-    if plan["mode"] != "final":
+    if plan["mode"] in DEBUG_MODES:
+        out.update(_debug_mode(sc, plan, undo))
+    elif plan["mode"] != "final":
         out.update(_clay_wire(sc, plan, undo))
     if plan["silhouette"] is not None:
         out.update(silhouette_apply(sc, plan["silhouette"], undo))
@@ -1952,6 +2178,56 @@ def op_highlight_point(params):
     out["note"] = ("the mirror direction: a rough surface spreads the highlight around it. render_still soloLight renders "
                    "this light alone to see it.")
     return out
+
+
+def _rv_add_wire(sc):
+    """A temporary Wireframe modifier on every visible mesh, at a width of 0.2% of the visible meshes' extent."""
+    from mathutils import Vector
+    obs = [o for o in sc.objects if o.type == "MESH" and o.visible_get()]
+    if not obs:
+        return []
+    lo = Vector((1e30, 1e30, 1e30))
+    hi = Vector((-1e30, -1e30, -1e30))
+    for o in obs:
+        for c in o.bound_box:
+            w = o.matrix_world @ Vector(c)
+            lo = Vector(map(min, lo, w))
+            hi = Vector(map(max, hi, w))
+    width = max((hi - lo).length * 0.002, 1e-5)
+    made = []
+    for o in obs:
+        m = o.modifiers.new("_mif_rv_wire", "WIREFRAME")
+        m.thickness = width / max(max(abs(s) for s in o.matrix_world.to_scale()), 1e-9)
+        m.use_replace = True
+        m.use_even_offset = False
+        made.append((o, m.name))
+    return made
+
+
+def _rv_remove_wire(made):
+    for o, name in made:
+        m = o.modifiers.get(name)
+        if m is not None:
+            o.modifiers.remove(m)
+
+
+def _rv_is_blank(path):
+    """True when a written frame is one flat colour (pixel std under 1/255). Up to ~4096 pixels are sampled, every
+    pixel of a small frame (a fixed stride of 97 left an 8x8 frame one sample, whose std is always 0). None when the
+    frame will not load: it was counted as not blank, so a written file nothing could read passed as a good frame."""
+    try:
+        import numpy as np
+        img = bpy.data.images.load(path, check_existing=False)
+    except Exception:                                                        # noqa: BLE001 - reported by the caller
+        return None
+    try:
+        px = np.empty(len(img.pixels), dtype=np.float32)
+        img.pixels.foreach_get(px)
+        rgb = px.reshape(-1, 4)[:, :3]
+        rgb = rgb[::max(1, len(rgb) // 4096)]
+        return bool(rgb.size) and float(rgb.std()) < 1.0 / 255.0
+    finally:
+        bpy.data.images.remove(img)
 
 
 OPS = {

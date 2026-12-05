@@ -26,12 +26,13 @@ pass a value and have the object left alone afterwards is wrong about what a key
 object really is left holding the last value written. That is stated rather than hidden, because
 "my object moved" is otherwise a confusing side effect.
 """
+import contextlib
 import math
 import re
 
 import bpy
 
-from .ops_common import (MifOpError, simulation_guard, assign_id_name, check_axis_dict, exclude_rows, finite_float, finite_floats, finite_int, 
+from .ops_common import (fast_key, MifOpError, simulation_guard, assign_id_name, check_axis_dict, exclude_rows, finite_float, finite_floats, finite_int, 
                          get_object, limit_rows, reject_unknown, require_editable, rnd, select_only, 
                          selection_restore, selection_snapshot, take, take_bool, take_float, take_int)
 
@@ -50,7 +51,7 @@ _KEY_KEYS = {
 }
 _RANGE_KEYS = {"start", "end", "fps", "current", "frameStart", "frameEnd",
                "fpsBase", "frameStep", "previewStart", "previewEnd", "usePreviewRange", "syncMode", "allowSimulation",
-               "fitToStrips"}
+               "fitToStrips", "fitToKeys", "objects", "timeRemap"}
 _LIST_KEYS = {"object", "name", "target"}
 # A SEPARATE SET, and the reason is a defect this made within the minute: _LIST_KEYS is shared by
 # list_keyframes and list_animation_data, so adding the three bounds to it handed all three to
@@ -739,14 +740,85 @@ def _fit_to_strips(sc, params, fit):
     return out
 
 
+def _fit_to_keys(params, fit):
+    """fitToKeys SCENE | PREVIEW (2026-12-02): the scene (or preview) range set to the first and last key over the
+    named objects' curves - the object's, its data's and its shape keys' active actions, the holders list_keyframes
+    reads. A key between frames widens the range to the whole frames around it (floor / ceil). Returns params with the
+    pair filled in, so the range goes through the same checks and writes as one given by hand - fitToStrips' twin."""
+    which = str(fit).upper() if isinstance(fit, str) else ("SCENE" if fit is True else None)
+    if which not in ("SCENE", "PREVIEW"):
+        raise MifOpError("fitToKeys is SCENE or PREVIEW (true means SCENE), got %r. NOTHING was changed." % (fit,))
+    if params.get("fitToStrips") is not None:
+        raise MifOpError("fitToKeys and fitToStrips each set a range from something - pass one. NOTHING was changed.")
+    keys = ("start", "end", "frameStart", "frameEnd") if which == "SCENE" else ("previewStart", "previewEnd")
+    clash = [k for k in keys if params.get(k) is not None]
+    if clash:
+        raise MifOpError("fitToKeys %s sets the %s range from the keys - %s would fight it. NOTHING was changed."
+                         % (which, which.lower(), ", ".join(clash)))
+    names = params.get("objects")
+    if not isinstance(names, list) or not names or any(not isinstance(n, str) or not n for n in names):
+        raise MifOpError("fitToKeys needs objects, a non-empty list of object names whose keys set the range. NOTHING "
+                         "was changed.")
+    lo = hi = None
+    bare = []
+    for n in names:
+        obj = get_object(n)
+        frames = [kp.co[0] for _label, holder in _anim_holders(obj) for fc in _fcurves(holder)
+                  for kp in fc.keyframe_points]
+        if not frames:
+            bare.append(obj.name)
+            continue
+        lo = min(frames) if lo is None else min(lo, min(frames))
+        hi = max(frames) if hi is None else max(hi, max(frames))
+    if lo is None:
+        raise MifOpError("none of %s has a key (its own, its data's or its shape keys' action), so there is no range "
+                         "to fit to. NOTHING was changed." % ", ".join(names[:20]))
+    out = {k: v for k, v in params.items() if k not in ("fitToKeys", "objects")}
+    pair = (int(math.floor(lo + 1e-6)), int(math.ceil(hi - 1e-6)))
+    if which == "SCENE":
+        out["start"], out["end"] = pair
+    else:
+        out["previewStart"], out["previewEnd"] = pair
+    return out, {"fitToKeys": which, "keyRange": [round(lo, 4), round(hi, 4)], "range": list(pair),
+                 "objectsWithoutKeys": bare or None}
+
+
+def _time_remap(params):
+    """timeRemap {old, new} (2026-12-02): Blender's Time Stretching pair, render.frame_map_old / frame_map_new, each
+    1-900 (the build's RNA bounds). Read and checked before anything is written; None when not given."""
+    raw = params.get("timeRemap")
+    if raw is None:
+        return None
+    if not isinstance(raw, dict) or set(raw) != {"old", "new"}:
+        raise MifOpError("timeRemap is {old, new} - Blender's Time Stretching pair (frames of the original animation, "
+                         "frames it is stretched to), got %r. NOTHING was changed." % (raw,))
+    out = []
+    for k in ("old", "new"):
+        prop = bpy.types.RenderSettings.bl_rna.properties["frame_map_" + k]
+        v = finite_float(raw[k], "timeRemap." + k)
+        if v != int(v) or not prop.hard_min <= v <= prop.hard_max:
+            raise MifOpError("timeRemap.%s is a whole number of frames %d-%d, got %r. NOTHING was changed."
+                             % (k, prop.hard_min, prop.hard_max, raw[k]))
+        out.append(int(v))
+    return out
+
+
 def op_set_frame_range(params):
     """Scene frame range, fps and current frame. Reports what the scene ACTUALLY holds. fitToStrips SCENE | PREVIEW
-    sets the scene or preview range to the sequencer's strips (see _fit_to_strips)."""
+    sets the scene or preview range to the sequencer's strips (see _fit_to_strips); fitToKeys SCENE | PREVIEW with
+    objects to their keys (see _fit_to_keys); timeRemap {old, new} writes Time Stretching (see _time_remap)."""
     reject_unknown(params, _RANGE_KEYS, "set_frame_range")
     sc = bpy.context.scene
+    fit_keys_reply = None
+    if params.get("fitToKeys") is not None:
+        params, fit_keys_reply = _fit_to_keys(params, params.get("fitToKeys"))
+    elif params.get("objects") is not None:
+        raise MifOpError("objects names whose keys fitToKeys fits the range to - pass fitToKeys too. NOTHING was "
+                         "changed.")
     fit = params.get("fitToStrips")
     if fit is not None:
         params = _fit_to_strips(sc, params, fit)
+    remap = _time_remap(params)
     before = {"start": sc.frame_start, "end": sc.frame_end, "fps": sc.render.fps,
               "current": sc.frame_current}
     start = take_float(params, "start", "frameStart", default=None)
@@ -877,6 +949,8 @@ def op_set_frame_range(params):
         sc.use_preview_range = use_preview
     if sync is not None:
         sc.sync_mode = sync
+    if remap is not None:
+        sc.render.frame_map_old, sc.render.frame_map_new = remap
 
     if want_cur is not None:
         sc.frame_set(want_cur)
@@ -903,6 +977,18 @@ def op_set_frame_range(params):
                    "why": "Blender clamped this against the other end of its pair as it was "
                           "assigned. The value asked for is NOT what the scene holds."}
                for k, v in asked_frames.items() if stored_frames[k] != v}
+    # TIME STRETCHING, read back whenever it is not 1:1. Blender evaluates the animation at frame * old / new (MEASURED
+    # 2026-12-02 on 3.6.23 and 5.3.0: old 100, new 200 put a key line 0..1000 over 0..1000 at 25 on frame 50), so the
+    # range renders the animation's frames start * old / new .. end * old / new.
+    remap_reply = {}
+    m_old, m_new = int(sc.render.frame_map_old), int(sc.render.frame_map_new)
+    if remap is not None or m_old != m_new:
+        ratio = float(m_old) / float(m_new)
+        remap_reply = {"timeRemap": {"old": m_old, "new": m_new, "speed": round(ratio, 6),
+                                     "playsAnimationFrames": [round(sc.frame_start * ratio, 4),
+                                                              round(sc.frame_end * ratio, 4)],
+                                     "note": "every animation is evaluated at frame * old / new, in the viewport and "
+                                             "the render - old > new plays faster, old < new slower."}}
     sync_reply = {}
     if sync is not None:
         sync_reply = {"syncMode": sc.sync_mode, "syncModeBefore": sync_before,
@@ -922,7 +1008,8 @@ def op_set_frame_range(params):
             # WHAT A RENDER USES: frame_start..frame_end, whether or not a preview range is on - see the PREVIEW RANGE
             # comment above for the measurement. It reported the preview pair while one was on until 2026-09-28; the
             # pair is in previewStart / previewEnd, and usePreviewRange says whether playback uses it.
-            "rendersFrames": [sc.frame_start, sc.frame_end]}, **sync_reply, **sim_reply)
+            "rendersFrames": [sc.frame_start, sc.frame_end]}, **sync_reply, **sim_reply, **remap_reply,
+            **(fit_keys_reply or {}))
 
 
 # WHICH HOLDERS `target` SELECTS, and a refusal for a word this addon does not know.
@@ -1011,12 +1098,16 @@ def op_list_keyframes(params):
     # THE EXCLUSION IS ON THE dataPath, which is what names a channel - "pose.bones[\"DEF_spine\"].location"
     # or "key_blocks[...].value". A rig's deform channels are most of an action and almost never the ones
     # being asked about, the same argument as nameExcludes on list_vertex_groups.
+    paths = [r["dataPath"] for r in out]
     out = exclude_rows(out, params, name_of=lambda r: r.get("dataPath", ""))
     matched_curves = len(out)
     # keyframeTotal counts every key on every curve that MATCHED, never on the rows returned and never on the
     # trimmed samples inside them - it is the size of the answer the caller did not ask for in full.
     total_keys = sum(r.get("keyframeCount", len(r.get("keyframes") or [])) for r in out)
     out, extra = limit_rows(out, params, "curve(s)")
+    from .ops_common import empty_listing        # noqa: PLC0415 - the list ops' empty-result rule
+    extra.update(empty_listing("action fcurves", matched_curves, len(paths), present=paths,
+                               filters={"nameExcludes": params.get("nameExcludes")}))
     return dict({"object": obj.name, "curves": out, "curveCount": matched_curves,
             "keyframeTotal": total_keys,
             # SAYS WHAT IT DID NOT LOOK AT. This walks animation_data.action only, so an object
@@ -1176,14 +1267,15 @@ def op_list_animation_data(params):
     if "shape_keys" in wants and _shape_key_block(obj) is not None:
         rows.append(_anim_summary("shape_keys", _shape_key_block(obj)))
     routes = sorted({r for row in rows for r in row.get("animatedBy", [])})
-    return {
+    from .ops_common import empty_listing        # noqa: PLC0415 - the list ops' empty-result rule
+    return dict({
         "object": obj.name,
         "sources": rows,
         "animatedBy": routes,
         "isAnimated": bool(routes),
         "invalidDrivers": sum(1 for row in rows for d in row.get("drivers", [])
                               if not d.get("isValid", True)),
-    }
+    }, **empty_listing("animation routes", len(routes), 0))
 
 
 def op_delete_keyframe(params):
@@ -2308,6 +2400,9 @@ def op_list_actions(params):
     rows = exclude_rows(rows, params)
     matched = len(rows)
     rows, extra = limit_rows(rows, params, "action(s)")
+    from .ops_common import empty_listing        # noqa: PLC0415 - the list ops' empty-result rule
+    extra.update(empty_listing("actions", matched, len(bpy.data.actions), present=bpy.data.actions.keys(),
+                               filters={"nameContains": sub, "nameExcludes": params.get("nameExcludes")}))
     return dict({
         "count": matched,
         "actions": rows,
@@ -2571,6 +2666,163 @@ def _sample_bones(obj, frames):
     return out
 
 
+def _bake_subjects(params):
+    """object | objects [names] | collection (its objects, nested collections included) -> ([objects], many)."""
+    one = take(params, "object", "name", default=None, kind=str)
+    names = params.get("objects")
+    coll = take(params, "collection", default=None, kind=str)
+    if sum(x is not None for x in (one, names, coll)) != 1:
+        raise MifOpError("pass object (one), objects (a list of names) or collection (its objects). NOTHING was baked.")
+    if one is not None:
+        return [get_object(one)], False
+    if names is not None:
+        if not isinstance(names, list) or not names or any(not isinstance(n, str) or not n for n in names):
+            raise MifOpError("objects is a non-empty list of object names. NOTHING was baked.")
+        if len(set(names)) != len(names):
+            raise MifOpError("objects names an object twice. NOTHING was baked.")
+        objs = [get_object(n) for n in names]
+    else:
+        c = bpy.data.collections.get(coll)
+        if c is None:
+            raise MifOpError("no collection '%s'. NOTHING was baked." % coll)
+        in_layer = {o.name for o in bpy.context.view_layer.objects}   # built once: a membership test per object is a scan each
+        objs = [o for o in c.all_objects if o.name in in_layer]
+        if not objs:
+            raise MifOpError("collection '%s' holds no object in this view layer. NOTHING was baked." % coll)
+    if len(objs) > _BAKE_MANY_CAP:
+        raise MifOpError("%d objects is over %d in one bake. NOTHING was baked." % (len(objs), _BAKE_MANY_CAP))
+    for o in objs:
+        require_editable(o, "bake")
+    return objs, True
+
+
+# design choice: one bake call keys up to this many objects (a 300-piece pile fits, a whole city does not)
+_BAKE_MANY_CAP = 2000
+
+
+def _sample_many(objs, f0, f1, probes):
+    """One pass over f0..f1 in order, every object's evaluated world matrix (and every pose bone's) read at the probe
+    frames. In order, not jumping between probes: an unbaked rigid body world only steps a frame at a time, so a jump
+    reads a pile that has not fallen yet."""
+    sc = bpy.context.scene
+    want = set(probes)
+    world = {o.name: [] for o in objs}
+    bones = {o.name: [] for o in objs if o.type == "ARMATURE" and o.pose is not None}
+    for f in range(f0, f1 + 1):
+        sc.frame_set(f)
+        if f not in want:
+            continue
+        dg = bpy.context.evaluated_depsgraph_get()
+        for o in objs:
+            ev = o.evaluated_get(dg)
+            mw = ev.matrix_world
+            world[o.name].append((mw.to_translation().copy(), mw.to_quaternion().copy()))
+            if o.name in bones:
+                row = {}
+                for pb in ev.pose.bones:
+                    m = ev.matrix_world @ pb.matrix
+                    row[pb.name] = (m.to_translation().copy(), m.to_quaternion().copy())
+                bones[o.name].append(row)
+    return world, bones
+
+
+def _max_errors(before, after):
+    pos = rot = 0.0
+    for (lb, qb), (la, qa) in zip(before, after):
+        pos = max(pos, (la - lb).length)
+        try:
+            rot = max(rot, qb.rotation_difference(qa).angle)
+        except (AttributeError, ValueError):
+            pass
+    return pos, rot
+
+
+def _bake_many(objs, params, f0, f1, step, visual, clear_constraints, clear_parents, remove_rigid, probes, sim_reply):
+    """bake_to_keyframes over many objects (2026-12-02): ONE nla.bake over the range for all of them - not one call per
+    object, which was 300 calls for a 300-piece rigid body pile - each object measured before and after the way the
+    single bake measures one, a row per object with its motionPreserved."""
+    from .ops_physics import _ctx_override   # noqa: PLC0415
+    sc = bpy.context.scene
+    limit = take_int(params, "listLimit", default=100)
+    if limit < 1:
+        raise MifOpError("listLimit is 1 or more, got %d. NOTHING was baked." % limit)
+    armatures = [o for o in objs if o.type == "ARMATURE" and o.pose is not None]
+    started_on = sc.frame_current
+    try:
+        before, bones_before = _sample_many(objs, f0, f1, probes)
+    finally:
+        sc.frame_set(started_on)
+    had = {o.name: (len(o.constraints), getattr(o, "rigid_body", None) is not None, o.parent.name if o.parent else None)
+           for o in objs}
+    snap = selection_snapshot()
+    try:
+        select_only(objs)
+        try:
+            # only_selected OFF when an armature is among them, as for one armature: on, BakeAction takes its objects
+            # from the selected pose bones; off, from the selected objects - every one of these, each armature's bones
+            bpy.ops.nla.bake(frame_start=f0, frame_end=f1, step=step, only_selected=not armatures,
+                             visual_keying=visual, clear_constraints=clear_constraints, clear_parents=clear_parents,
+                             bake_types={"OBJECT", "POSE"} if armatures else {"OBJECT"})
+        except RuntimeError as exc:
+            raise MifOpError("Blender's bake refused: %s. NOTHING was baked." % exc)
+    finally:
+        selection_restore(snap)
+    rb_errors = {}
+    if remove_rigid:
+        for o in objs:
+            if had[o.name][1]:
+                try:
+                    with _ctx_override(o):
+                        bpy.ops.rigidbody.object_remove()
+                except RuntimeError as exc:
+                    rb_errors[o.name] = str(exc)
+    try:
+        after, bones_after = _sample_many(objs, f0, f1, probes)
+    finally:
+        sc.frame_set(started_on)
+    rows, total = [], 0
+    for o in objs:
+        keys = sum(len(fc.keyframe_points) for fc in _fcurves(o))
+        total += keys
+        pos, rot = _max_errors(before[o.name], after[o.name])
+        bpos = brot = 0.0
+        for rb, ra in zip(bones_before.get(o.name, ()), bones_after.get(o.name, ())):
+            for n, pair in rb.items():
+                if n in ra:
+                    p2, r2 = _max_errors([pair], [ra[n]])
+                    bpos, brot = max(bpos, p2), max(brot, r2)
+        rigid_after = getattr(o, "rigid_body", None) is not None
+        row = {"object": o.name, "keyframeTotal": keys, "maxPositionError": round(float(pos), 6),
+               "maxRotationErrorRadians": round(float(rot), 6),
+               "motionPreserved": keys > 0 and max(pos, rot, bpos, brot) < 1e-3,
+               "hadConstraints": had[o.name][0], "constraintsAfter": len(o.constraints),
+               "hadRigidBody": had[o.name][1], "rigidBodyAfter": rigid_after,
+               "hadParent": had[o.name][2], "parentAfter": o.parent.name if o.parent else None}
+        if o.name in bones_before:
+            row.update({"maxBonePositionError": round(float(bpos), 6),
+                        "maxBoneRotationErrorRadians": round(float(brot), 6)})
+        if remove_rigid and had[o.name][1] and rigid_after:
+            row["removeRigidBodyWarning"] = "its rigid body is still there" + (
+                ": %s" % rb_errors[o.name] if o.name in rb_errors else "")
+        rows.append(row)
+    unkeyed = [r["object"] for r in rows if not r["keyframeTotal"]]
+    if total == 0:
+        raise MifOpError("the bake produced NO keyframes on any of the %d objects. Nothing was captured - check the frame "
+                         "range and that they actually move." % len(objs))
+    lost = [r["object"] for r in rows if not r["motionPreserved"]]
+    out = {"objectCount": len(objs), "frameStart": f0, "frameEnd": f1, "step": step, "visualKeying": visual,
+           "keyframeTotal": total, "probeFrames": probes, "bakePasses": 1,
+           "allMotionPreserved": not lost, "motionLost": lost[:limit] or None, "objectsWithoutKeys": unkeyed[:limit] or None,
+           "worstPositionError": max(r["maxPositionError"] for r in rows),
+           "worstRotationErrorRadians": max(r["maxRotationErrorRadians"] for r in rows),
+           "objects": rows[:limit], "listed": min(limit, len(rows)),
+           "bakeTypes": ["OBJECT", "POSE"] if armatures else ["OBJECT"],
+           "sampleNote": ("measured in one pass over the range in frame order, before and after, so an unbaked "
+                          "simulation is stepped the way it plays.")}
+    out.update(sim_reply)
+    return out
+
+
 def op_bake_to_keyframes(params):
     """Bake evaluated motion into real keyframes, and PROVE the motion survived.
 
@@ -2581,7 +2833,8 @@ def op_bake_to_keyframes(params):
     object, because an exporter writes keyframes and a constraint is not one.
 
     params:
-      object (str, required)
+      object (str)                  one object - or objects [names] / collection (2026-12-02): many objects in ONE
+                                    bake pass, a row per object (see _bake_many)
       frameStart / frameEnd (int)   defaults to the scene range
       step (int)                    default 1
       visualKeying (bool)           default TRUE. Off, the bake records the object's OWN transform
@@ -2608,9 +2861,11 @@ def op_bake_to_keyframes(params):
     and lost the movement shows up as a large error rather than as a success.
     """
     reject_unknown(params, {"object", "name", "frameStart", "frameEnd", "step", "visualKeying",
-                            "clearConstraints", "clearParents", "removeRigidBody", "allowSimulation"},
+                            "clearConstraints", "clearParents", "removeRigidBody", "allowSimulation",
+                            "objects", "collection", "listLimit"},
                    "bake_to_keyframes")
-    obj = get_object(take(params, "object", "name", required=True))
+    objs, many = _bake_subjects(params)
+    obj = objs[0]
     sc = bpy.context.scene
     f0 = finite_int(take_float(params, "frameStart", default=sc.frame_start), "frameStart")
     f1 = finite_int(take_float(params, "frameEnd", default=sc.frame_end), "frameEnd")
@@ -2636,6 +2891,9 @@ def op_bake_to_keyframes(params):
     span = f1 - f0
     probes = sorted({f0 + int(round(span * t / 6.0)) for t in range(7)}) if span else [f0]
     started_on = sc.frame_current
+    if many:
+        return _bake_many(objs, params, f0, f1, step, visual, clear_constraints, clear_parents, remove_rigid, probes,
+                          sim_reply)
     is_armature = obj.type == "ARMATURE" and obj.pose is not None
     try:
         before = _sample_world(obj, probes)
@@ -2818,6 +3076,10 @@ def op_list_markers(params):
     bound = [r for r in rows if r["camera"]]
     matched = len(rows)
     rows, extra = limit_rows(rows, params, "marker(s)")
+    from .ops_common import empty_listing        # noqa: PLC0415 - the list ops' empty-result rule
+    extra.update(empty_listing("timeline markers", matched, len(sc.timeline_markers),
+                               present=[m.name for m in sc.timeline_markers],
+                               filters={"nameExcludes": params.get("nameExcludes")}))
     return dict({
         "count": matched,
         "markers": rows,
@@ -3713,13 +3975,16 @@ def op_move_keyframes(params):
     for fc, kp in ordered:
         f0 = kp.co[0]
         f1 = new_frame(f0)
-        delta = f1 - f0
         kp.co[0] = f1
         # HANDLES ARE ABSOLUTE FRAME COORDINATES. Moving only co leaves them behind and reshapes
         # the curve silently - the interpolation still reads BEZIER and the motion is different.
+        # MAPPED BY THE KEY'S OWN RULE (2026-12-02): each handle frame goes through new_frame, not the key's delta.
+        # Under offset the two are the same; under scale the delta kept every handle's length in frames, so a
+        # Bezier scaled x2 was not the same motion stretched (found 2026-11-29 against the scene form, which maps
+        # each handle with its key). An ALIGNED pair stays collinear: both x offsets scale by the same factor.
         try:
-            kp.handle_left[0] += delta
-            kp.handle_right[0] += delta
+            kp.handle_left[0] = new_frame(kp.handle_left[0])
+            kp.handle_right[0] = new_frame(kp.handle_right[0])
         except (AttributeError, TypeError):
             pass
     for fc in curves:
@@ -3748,6 +4013,7 @@ def op_move_keyframes(params):
         # matched nothing would look like if it were not refused above.
         "framesChanged": before != after,
         "handlesMoved": True,
+        "handleRule": "each handle frame mapped by the same rule as its key",
     }
 
 
@@ -3933,6 +4199,8 @@ def op_set_nla_track(params):
         raise MifOpError("'%s' has no NLA tracks. add_nla_strip makes one - it takes a `track` name "
                          "and creates it if absent. NOTHING was changed." % obj.name)
 
+    if params.get("track") == "*":
+        return _nla_every_track(obj, tracks, params)
     want = take(params, "track", required=True, kind=str)
     track = None
     for tr in tracks:
@@ -3992,6 +4260,37 @@ def op_set_nla_track(params):
                  if after["mute"] else None),
     }
 
+
+def _nla_every_track(obj, tracks, params):
+    """set_nla_track with track "*": mute, lock or un-solo EVERY track (a user's report, 2026-12-03: 21 calls sent "*"
+    with mute and were refused, "no NLA track named '*'", though the description says "*" means all). Solo true and
+    rename are refused: solo is exclusive, so soloing every track solos one, and one name cannot go on every track."""
+    if params.get("rename") is not None:
+        raise MifOpError("rename needs one track: \"*\" is every track and one name cannot go on all of them. NOTHING "
+                         "was changed.")
+    want = {k: take_bool(params, k, default=True) for k in ("mute", "lock", "solo") if params.get(k) is not None}
+    if want.get("solo") is True:
+        raise MifOpError("solo is exclusive - Blender keeps one soloed track - so track \"*\" with solo:true has no "
+                         "meaning. Name the track to solo, or send solo:false to clear solo on every track. NOTHING "
+                         "was changed.")
+    if not want:
+        raise MifOpError("nothing to do - pass mute, lock or solo:false with track \"*\". NOTHING was changed.")
+    rows = []
+    for tr in tracks:
+        before = {"mute": bool(tr.mute), "isSolo": bool(tr.is_solo), "lock": bool(tr.lock)}
+        if "mute" in want:
+            tr.mute = want["mute"]
+        if "lock" in want:
+            tr.lock = want["lock"]
+        if "solo" in want:
+            tr.is_solo = False
+        after = {"mute": bool(tr.mute), "isSolo": bool(tr.is_solo), "lock": bool(tr.lock)}
+        rows.append({"track": tr.name, "after": after,
+                     "changedFields": sorted(k for k in before if before[k] != after[k])})
+    return {"ok": True, "object": obj.name, "track": "*", "tracks": rows, "trackCount": len(rows),
+            "changed": sum(1 for r in rows if r["changedFields"]),
+            "soloedTrack": next((tr.name for tr in tracks if tr.is_solo), None)}
+
 # =============================================================================================================
 # COPYING KEYS AND CLEANING CURVES (2026-10-04, spec "Blender: poses and keys")
 # =============================================================================================================
@@ -4015,7 +4314,7 @@ def _key_snap(kp):
 
 def _key_put(fc, snap, shift=0.0, value=lambda v: v):
     """Insert a snapped key moved by `shift` frames with its value (and handles' values) through `value`."""
-    kp = fc.keyframe_points.insert(snap["co"][0] + shift, value(snap["co"][1]), options={"FAST"})
+    kp = fast_key(fc.keyframe_points, snap["co"][0] + shift, value(snap["co"][1]))
     for a in _KEY_ATTRS:
         if a in snap:
             try:
@@ -4145,7 +4444,58 @@ _FLIP_NEGATE = {"location": (0,), "rotation_euler": (1, 2), "rotation_quaternion
 
 
 _COPYKEYS_KEYS = {"object", "name", "dataPaths", "bones", "all", "index", "fromRange", "to", "toDataPath", "toObject",
-                  "repeat", "period", "merge", "valueScale", "valueOffset", "pivot", "flip", "nameRule"}
+                  "repeat", "period", "merge", "valueScale", "valueOffset", "pivot", "flip", "nameRule", "toAction"}
+
+
+@contextlib.contextmanager
+def _bound_action(holder, act):
+    """holder plays act for the length of the block, and its own action (and slot) is put back after - so the curve
+    helpers, which find and make curves through the holder's bound action, write into act. act None: nothing changes."""
+    if act is None:
+        yield
+        return
+    ad = holder.animation_data_create()
+    prev, prev_slot = ad.action, getattr(ad, "action_slot", None)
+    ad.action = act
+    try:
+        yield
+    finally:
+        ad.action = prev
+        if prev is not None and prev_slot is not None and getattr(ad, "action_slot", None) != prev_slot:
+            try:
+                ad.action_slot = prev_slot
+            except (TypeError, RuntimeError, ValueError):
+                pass
+
+
+def _copy_target_action(params, rows, src_label):
+    """toAction: the action the copied keys go into (made when missing, with a fake user so a save keeps it) and the one
+    holder it is bound to while they are written. Refused before anything is written: a destination over two holders
+    (an action animates one datablock), a holder in NLA tweak mode. Returns (holder, action, created) or Nones."""
+    name = take(params, "toAction", default=None, kind=str)
+    if name is None:
+        return None, None, False
+    if not name.strip():
+        raise MifOpError("toAction is an action name, got an empty one. NOTHING was copied.")
+    holders = {r[1].as_pointer(): r[1] for r in rows}
+    if len(holders) != 1:
+        raise MifOpError("toAction names ONE action, and the selection writes onto %d datablocks (the object, its data "
+                         "or its shape keys) - an action animates one; narrow it with dataPaths. NOTHING was copied."
+                         % len(holders))
+    holder = next(iter(holders.values()))
+    ad = holder.animation_data
+    if ad is not None and getattr(ad, "use_tweak_mode", False):
+        raise MifOpError("'%s' is in NLA tweak mode, so its action cannot be swapped for the copy - leave tweak mode "
+                         "(nla_tweak_mode EXIT) first. NOTHING was copied." % holder.name)
+    act = bpy.data.actions.get(name)
+    created = act is None
+    if act is not None and act.library is not None:
+        raise MifOpError("action '%s' is linked from a library and cannot take keys. NOTHING was copied." % name)
+    if created:
+        act = bpy.data.actions.new(name=name)
+        act.use_fake_user = True
+    return holder, act, created
+
 
 
 def op_copy_keyframes(params):
@@ -4285,36 +4635,41 @@ def op_copy_keyframes(params):
         samples = [(f, fn(fc.evaluate(f))) for f in frames + mids]
         checks.append(samples)
 
+    # toAction (2026-12-02): the keys land in another (or a new) action, the source and the holder's own action left
+    # as they were - so a walk and its flipped copy can both be kept. Resolved here, after every refusal above.
+    t_holder, t_act, t_made = _copy_target_action(params, rows, None)
+    t_before = t_holder.animation_data.action if t_holder is not None and t_holder.animation_data else None
     sc_frames = []
     created, written = [], []
-    for (p, dholder, dpath_i, didx_i, negate), samples in zip(rows, checks):
-        label, _holder, fc, keys = p
-        group = _bone_of_path(dpath_i) or (fc.group.name if fc.group else "")
-        dfc, made = _ensure_curve(dholder, dpath_i, didx_i, group)
-        if made:
-            created.append(_curve_label(dfc))
-        fn = value_fn(keys[0]["co"][1], fc.array_index in negate)
-        spans = [(shift0 + r * period + first, shift0 + r * period + last) for r in range(repeat)]
-        if merge == "OVER_ALL":
-            for kp in list(dfc.keyframe_points)[::-1]:
-                dfc.keyframe_points.remove(kp, fast=True)
-        elif merge in ("OVER_RANGE", "OVER_RANGE_ALL"):
-            if merge == "OVER_RANGE":
-                a = min(k["co"][0] for k in keys) + shift0
-                b = max(k["co"][0] for k in keys) + shift0 + (repeat - 1) * period
-            else:
-                a, b = spans[0][0], spans[-1][1]
-            for kp in list(dfc.keyframe_points)[::-1]:
-                if a - 1e-6 <= kp.co[0] <= b + 1e-6:
+    with _bound_action(t_holder, t_act):
+        for (p, dholder, dpath_i, didx_i, negate), samples in zip(rows, checks):
+            label, _holder, fc, keys = p
+            group = _bone_of_path(dpath_i) or (fc.group.name if fc.group else "")
+            dfc, made = _ensure_curve(dholder, dpath_i, didx_i, group)
+            if made:
+                created.append(_curve_label(dfc))
+            fn = value_fn(keys[0]["co"][1], fc.array_index in negate)
+            spans = [(shift0 + r * period + first, shift0 + r * period + last) for r in range(repeat)]
+            if merge == "OVER_ALL":
+                for kp in list(dfc.keyframe_points)[::-1]:
                     dfc.keyframe_points.remove(kp, fast=True)
-        n = 0
-        for r in range(repeat):
-            for k in keys:
-                _key_put(dfc, k, shift0 + r * period, fn)
-                n += 1
-        dfc.update()
-        sc_frames.extend(s for sp in spans for s in sp)
-        written.append((dfc, samples, n, fc))
+            elif merge in ("OVER_RANGE", "OVER_RANGE_ALL"):
+                if merge == "OVER_RANGE":
+                    a = min(k["co"][0] for k in keys) + shift0
+                    b = max(k["co"][0] for k in keys) + shift0 + (repeat - 1) * period
+                else:
+                    a, b = spans[0][0], spans[-1][1]
+                for kp in list(dfc.keyframe_points)[::-1]:
+                    if a - 1e-6 <= kp.co[0] <= b + 1e-6:
+                        dfc.keyframe_points.remove(kp, fast=True)
+            n = 0
+            for r in range(repeat):
+                for k in keys:
+                    _key_put(dfc, k, shift0 + r * period, fn)
+                    n += 1
+            dfc.update()
+            sc_frames.extend(s for sp in spans for s in sp)
+            written.append((dfc, samples, n, fc))
 
     diff, sampled = 0.0, 0
     out_rows = []
@@ -4334,6 +4689,13 @@ def op_copy_keyframes(params):
            "pivot": pivot if not isinstance(pivot, str) else "FIRST_KEY", "flip": flip,
            "createdCurves": created[:100] or None,
            "check": {"sampled": sampled, "maxDifference": round(diff, 6)}}
+    if t_act is not None:
+        after = t_holder.animation_data.action if t_holder.animation_data else None
+        out["toAction"] = {"name": t_act.name, "created": t_made, "fakeUser": bool(t_act.use_fake_user),
+                           "boundTo": t_holder.name, "curves": len(written),
+                           # READ BACK: the holder plays what it played before the call
+                           "holderActionKept": after == t_before,
+                           "holderAction": after.name if after is not None else None}
     if not_flipped:
         out["notFlipped"] = not_flipped[:50]
         out["notFlippedNote"] = "these curves are not a bone's, so they were copied without a side swap or sign change."

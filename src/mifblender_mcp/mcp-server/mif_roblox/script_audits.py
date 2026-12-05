@@ -594,6 +594,40 @@ def _handlers_of(sc, names):
     return out
 
 
+def debounced(sc, f):
+    """Whether a handler function has a debounce: an if whose condition reads a name (or table) the handler assigns
+    and did not declare local itself (nor take as a parameter), or a read of a clock (os.clock, tick, time) or an
+    attribute. rbx_leak_audit and rbx_hazard_audit share it."""
+    a, b = _body(sc, f)
+    # a local made inside the handler starts fresh on every call, so it cannot hold a debounce (local h = ...; if h)
+    fresh = set(_params(sc, f))
+    for i in range(a, b):
+        if sc.is_(i, "local", "kw"):
+            j = i + 1
+            if sc.is_(j, "function", "kw"):
+                j += 1
+            while sc.t(j) is not None and sc.toks[j].kind == "name":
+                fresh.add(sc.toks[j].text)
+                if not sc.is_(j + 1, ",", "op"):
+                    break
+                j += 2
+    assigned = {sc.toks[i - 1].text for i in range(a, b) if sc.is_(i, "=", "op") and sc.t(i - 1) is not None
+                and sc.t(i - 1).kind == "name"} - fresh
+    assigned |= {sc.toks[i].text for i in range(a, b) if sc.t(i) is not None and sc.toks[i].kind == "name"
+                 and sc.is_(i + 1, "[", "op") and sc.is_(sc.match_paren(i + 1) + 1, "=", "op")}
+    if any(sc.toks[i].text in ("clock", "tick", "time", "GetAttribute") for i in range(a, b)):
+        return True
+    cond = set()
+    for i in range(a, b):
+        if sc.is_(i, "if", "kw"):
+            j = i
+            while j < b and not sc.is_(j, "then", "kw"):
+                if sc.toks[j].kind == "name":
+                    cond.add(sc.toks[j].text)
+                j += 1
+    return bool(assigned & cond)
+
+
 def leak_audit(sources):
     scripts, bad = _scripts(sources)
     findings = []
@@ -671,21 +705,7 @@ def leak_audit(sources):
             if not chain.endswith("Touched"):
                 continue
             for f in fns:
-                a, b = _body(sc, f)
-                assigned = {sc.toks[i - 1].text for i in range(a, b) if sc.is_(i, "=", "op") and sc.t(i - 1) is not None
-                            and sc.t(i - 1).kind == "name"}
-                assigned |= {sc.toks[i].text for i in range(a, b) if sc.t(i) is not None and sc.toks[i].kind == "name"
-                             and sc.is_(i + 1, "[", "op") and sc.is_(sc.match_paren(i + 1) + 1, "=", "op")}
-                timed = any(sc.toks[i].text in ("clock", "tick", "time", "GetAttribute") for i in range(a, b))
-                cond = set()
-                for i in range(a, b):
-                    if sc.is_(i, "if", "kw"):
-                        j = i
-                        while j < b and not sc.is_(j, "then", "kw"):
-                            if sc.toks[j].kind == "name":
-                                cond.add(sc.toks[j].text)
-                            j += 1
-                if not (assigned & cond) and not timed:
+                if not debounced(sc, f):
                     findings.append(_finding(sc, "touched-no-debounce", k, "a Touched handler with no debounce runs "
                                              "for every part of every limb that touches, many times a second",
                                              "keep a per-player cooldown (a table of os.clock times, or an attribute) "

@@ -287,6 +287,19 @@ def _drop_source(r):
     return n > 0
 
 
+def writes_since(t=None):
+    """{count, from, outcomeUnknown}: the writes this process sent and Studio answered (the record's entries) after epoch
+    seconds t, or since the record started when t is None or before it. Read by rbx_status (bridgeWritesSince) and
+    rbx_close. An entry dropped for size still counts in dropped, which is added when t is before the oldest kept."""
+    with _LOCK:
+        start = _STATE["started"]
+        rows = [r for r in _ENTRIES if t is None or r["t"] > t]
+        dropped = _STATE["dropped"] if (t is None or (_ENTRIES and t < _ENTRIES[0]["t"])) else 0
+    return {"count": len(rows) + dropped, "from": _iso(t if t is not None and t >= start else start),
+            "fromRecordStart": t is None or t < start,
+            "outcomeUnknown": sum(1 for r in rows if r.get("state") == "outcomeUnknown")}
+
+
 def clear():
     """Forget the record (an offline suite's fresh start)."""
     with _LOCK:

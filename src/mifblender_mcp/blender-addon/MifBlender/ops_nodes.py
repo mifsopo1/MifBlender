@@ -32,8 +32,8 @@ import os
 import bpy
 
 from .ops_common import (MifOpError, check_axis_dict, exclude_rows, finite_float, finite_floats, finite_int, 
-                         get_object, limit_rows, reject_unknown, rnd, take, take_bool, take_float, take_int,
-                         write_rna_property)
+                         get_object, limit_rows, refuse_outside_write_roots, reject_unknown, rnd, take, take_bool,
+                         take_float, take_int, write_rna_property)
 
 
 _CREATE_KEYS = {"name", "type", "withGroupIO", "tool"}
@@ -186,14 +186,33 @@ def op_create_node_group(params):
         gin.location = (-400, 0)
         gout.location = (400, 0)
         made = [gin.name, gout.name]
-    return {"group": tree.name, "type": kind, "nodes": made,
+    # READ BACK (2026-12-04, op audit): the group found again by its name in bpy.data.node_groups, its type, the two
+    # Geometry sockets and the two nodes asked for, and a tool's flags - each read off the tree, not echoed.
+    iface = _iface_items(tree)
+    found = bpy.data.node_groups.get(tree.name)
+    back = {"inNodeGroups": found is tree, "type": tree.bl_idname,
+            "geometrySockets": sorted(r["inOut"] for r in iface if r["socketType"] == "NodeSocketGeometry"),
+            "nodes": sorted(n.name for n in tree.nodes if n.name in made)}
+    want_geo = ["INPUT", "OUTPUT"] if made else []
+    problems = [k for k, ok in (("inNodeGroups", back["inNodeGroups"]), ("type", back["type"] == kind),
+                                ("geometrySockets", back["geometrySockets"] == want_geo),
+                                ("nodes", back["nodes"] == sorted(made))) if not ok]
+    if tool is not None:
+        back["isTool"] = bool(getattr(tree, "is_tool", False))
+        if not back["isTool"]:
+            problems.append("isTool")
+    back["matches"] = not problems
+    if problems:
+        raise MifOpError("create_node_group made '%s' and read back %s different from what it built: %s. The group "
+                         "WAS created." % (tree.name, ", ".join(problems), back))
+    return {"group": tree.name, "type": kind, "nodes": made, "readBack": back,
             # Blender renames on collision rather than failing, so a caller retrying a timed-out
             # create gets "Foo.001" while believing it holds "Foo" - and assign_node_group by the
             # name it asked for then finds the WRONG group, or none.
             "requestedName": name,
             "nameWasSuffixed": tree.name != name,
-            "interface": _iface_items(tree),
-            "nodeCount": len(tree.nodes),
+            "interface": _iface_items(tree),        # called again, not `iface`: gen_readback_map derives the
+            "nodeCount": len(tree.nodes),           # readBack:false map from this call
             "tool": ({"modes": tool[0], "types": tool[1],
                       "operator": getattr(tree, "node_tool_idname", None) or None} if tool is not None else None),
             "apiNote": ("group sockets live in tree.interface from Blender 4.0 and in "
@@ -2542,7 +2561,7 @@ def _restore_node_props(node, snap):
     for key in order:
         try:
             setattr(node, key, snap[key])
-        except Exception:                                           # noqa: BLE001
+        except Exception:  # noqa: BLE001 - a rollback never raises - see the docstring
             pass
 
 
@@ -2740,6 +2759,9 @@ def op_list_node_groups(params):
     rows = exclude_rows(rows, params)
     matched = len(rows)
     rows, extra = limit_rows(rows, params, "node group(s)")
+    from .ops_common import empty_listing        # noqa: PLC0415 - the list ops' empty-result rule
+    extra.update(empty_listing("node groups", matched, len(bpy.data.node_groups), present=bpy.data.node_groups.keys(),
+                               filters={"type": want, "nameExcludes": params.get("nameExcludes")}))
     return dict({"groups": rows, "count": matched,
             "filteredBy": want or None,
             "totalInFile": len(bpy.data.node_groups)}, **extra)
@@ -2846,6 +2868,9 @@ def op_list_group_nodes(params):
     if links_truncated:
         out["linksTruncated"] = True
         out["linksReturned"] = len(links)
+    from .ops_common import empty_listing        # noqa: PLC0415 - the list ops' empty-result rule
+    extra.update(empty_listing("nodes", matched_nodes, len(tree.nodes), present=tree.nodes.keys(),
+                               filters={"nameExcludes": params.get("nameExcludes")}))
     return dict(out, **extra)
 
 
@@ -3305,7 +3330,8 @@ def op_assign_node_group(params):
                            "no error. Link something to the Group Output.")}
 
 
-_COMPOSITING_KEYS = {"enabled", "useCompositing", "useSequencer", "withDefaultNodes", "device", "precision"}
+_COMPOSITING_KEYS = {"enabled", "useCompositing", "useSequencer", "withDefaultNodes", "device", "precision", "effects",
+                     "activeEffect"}
 _COMPINFO_KEYS = {"viewLayer", "limit", "nameExcludes"}
 
 # THE RESERVED TREE NAME. The scene's compositor is scene.node_tree, which is NOT in
@@ -3437,6 +3463,88 @@ COMPOSITOR_ATTR_NEW = "compositing_node_group"      # 5.0+
 COMPOSITOR_ATTR_OLD = "node_tree"                   # <= 4.4
 
 
+def compositor_effect_rows(sc):
+    """5.3's scene.compositor_effects in stack order: [{name, group, render, preview, active}]."""
+    return [{"name": e.name, "group": e.node_group.name if e.node_group is not None else None,
+             "render": bool(e.enable_for_render), "preview": bool(e.enable_for_preview), "active": bool(e.is_active)}
+            for e in sc.compositor_effects]
+
+
+def _plan_effects(sc, raw, active):
+    """The effects stack asked for, checked whole before anything is written: [(name, group, render, preview)] and
+    the index of the active one. Refused by name on a build with no stack (5.3 brought scene.compositor_effects)."""
+    tail = "NOTHING was changed."
+    if not hasattr(sc, "compositor_effects"):
+        raise MifOpError("effects is Blender 5.3's compositor effects stack (scene.compositor_effects), which Blender %s "
+                         "does not have - below 5.3 the compositor is one tree, set it with the node ops on tree '%s'. %s"
+                         % (bpy.app.version_string, SCENE_COMPOSITOR, tail))
+    if not isinstance(raw, list):
+        raise MifOpError("effects is the whole stack in order, a list of {group, name, render, preview}; got %r. %s"
+                         % (type(raw).__name__, tail))
+    plan, names = [], []
+    for k, row in enumerate(raw):
+        if isinstance(row, str):
+            row = {"group": row}
+        if not isinstance(row, dict):
+            raise MifOpError("effects[%d] is {group, name, render, preview} or a group name, got %r. %s"
+                             % (k, row, tail))
+        extra = sorted(set(row) - {"group", "name", "render", "preview"})
+        if extra:
+            raise MifOpError("effects[%d] has unknown key(s) %s; it takes group, name, render, preview. %s"
+                             % (k, extra, tail))
+        gname = row.get("group")
+        g = bpy.data.node_groups.get(gname) if isinstance(gname, str) else None
+        if g is None or g.bl_idname != "CompositorNodeTree":
+            have = sorted(x.name for x in bpy.data.node_groups if x.bl_idname == "CompositorNodeTree")
+            raise MifOpError("effects[%d] group %r is %s; an effect runs a compositor node group (this file has: %s). %s"
+                             % (k, gname, "not a node group in this file" if g is None else "a %s" % g.bl_idname,
+                                ", ".join(have) or "none", tail))
+        name = row.get("name") or g.name
+        if not isinstance(name, str):
+            raise MifOpError("effects[%d] name is a string, got %r. %s" % (k, name, tail))
+        if name in names:
+            raise MifOpError("effects names '%s' twice; each effect needs its own name. %s" % (name, tail))
+        names.append(name)
+        flags = []
+        for key in ("render", "preview"):
+            v = row.get(key, True)
+            if not isinstance(v, bool):
+                raise MifOpError("effects[%d] %s is true or false, got %r. %s" % (k, key, v, tail))
+            flags.append(v)
+        plan.append((name, g, flags[0], flags[1]))
+    act = None
+    if active is not None:
+        if isinstance(active, bool) or not isinstance(active, (int, str)):
+            raise MifOpError("activeEffect is an effect's name or its index in the stack, got %r. %s" % (active, tail))
+        act = active if isinstance(active, int) else (names.index(active) if active in names else -1)
+        if not 0 <= act < len(plan):
+            raise MifOpError("activeEffect %r is not in the stack (%s). %s" % (active, ", ".join(names) or "empty",
+                                                                             tail))
+    return plan, act
+
+
+def _write_effects(sc, plan, act):
+    """The stack replaced by the plan in order, then read back; the active effect is what compositing_node_group
+    reports (measured on 5.3.0: setting that attribute makes one effect)."""
+    ce = sc.compositor_effects
+    ce.clear()
+    for name, g, render, preview in plan:
+        e = ce.new(name)
+        e.node_group = g
+        e.enable_for_render = render
+        e.enable_for_preview = preview
+    if act is not None and len(ce):
+        ce.active = ce[act]
+    got = compositor_effect_rows(sc)
+    want = [(n, g.name, r, p) for n, g, r, p in plan]
+    if [(x["name"], x["group"], x["render"], x["preview"]) for x in got] != want:
+        raise MifOpError("the effects stack reads back %s, asked %s. The stack WAS replaced."
+                         % ([(x["name"], x["group"], x["render"], x["preview"]) for x in got], want))
+    if act is not None and not got[act]["active"]:
+        raise MifOpError("effect '%s' was made active and reads back inactive. The stack WAS replaced." % got[act]["name"])
+    return got
+
+
 def compositor_era(scene=None):
     """('new'|'old', attribute name) for this build - which compositor API is present."""
     sc = scene or bpy.context.scene
@@ -3512,6 +3620,17 @@ def op_set_compositing(params):
       device (str)              CPU | GPU - render.compositor_device, where the compositor runs (4.2 and later)
       precision (str)           AUTO | FULL - render.compositor_precision: AUTO lets the GPU compositor use half floats
                                 for previews, FULL keeps 32-bit everywhere (4.2 and later)
+      effects (list)            5.3 and later: the WHOLE effects stack (scene.compositor_effects) in run order, each
+                                {group (a compositor node group), name (default the group's), render, preview (both
+                                default true)} or a bare group name; [] empties it. It replaces the stack and is read
+                                back. Refused by name below 5.3.
+      activeEffect (str|int)    which of those effects is active (the one compositing_node_group reports and the
+                                node ops reach as tree 'scene:compositor'), by name or index
+    2026-12-02: 5.3 warns that Scene.compositing_node_group goes in 6.0 and runs scene.compositor_effects - a stack of
+    node groups, each enabled for render and preview. Measured on 5.3.0: two effects (x0.5, then +0.25) rendered a
+    0.4938 grey to 0.4969, swapped to 0.3719, the second off for render to 0.2469. The reply carries effects (the stack
+    read back, [{name, group, render, preview, active}]) on 5.3+, and compositor_info reads it too. With effects passed
+    no default Compositing group is made.
     """
     reject_unknown(params, _COMPOSITING_KEYS, "set_compositing")
     sc = bpy.context.scene
@@ -3545,6 +3664,12 @@ def op_set_compositing(params):
         if val not in items:
             raise MifOpError("%s is one of %s, got %r. NOTHING was changed." % (key, ", ".join(items), raw))
         render_plan.append((key, rattr, val))
+    effects_plan = None
+    if params.get("effects") is not None or params.get("activeEffect") is not None:
+        if params.get("effects") is None:
+            raise MifOpError("activeEffect picks one of the effects passed with it; pass effects (the whole stack). "
+                             "NOTHING was changed.")
+        effects_plan = _plan_effects(sc, params.get("effects"), params.get("activeEffect"))
     before = {"useNodes": bool(sc.use_nodes),
               "useCompositing": bool(sc.render.use_compositing),
               "useSequencer": bool(sc.render.use_sequencer)}
@@ -3580,8 +3705,11 @@ def op_set_compositing(params):
         setattr(sc.render, rattr, val)
 
     added = []
+    effects = None
+    if effects_plan is not None:
+        effects = _write_effects(sc, *effects_plan)
     tree = getattr(sc, attr, None)
-    if enabled and era == "new" and tree is None:
+    if enabled and era == "new" and tree is None and effects_plan is None:
         # ON 5.0 THE TREE IS A REAL NODE GROUP and has to be created and assigned; there is no
         # embedded tree for use_nodes to bring into being. Verified headless: assigning a
         # bpy.data.node_groups.new(name, "CompositorNodeTree") is the whole of it.
@@ -3641,6 +3769,8 @@ def op_set_compositing(params):
     return {
         "compositorDevice": getattr(sc.render, "compositor_device", None),
         "compositorPrecision": getattr(sc.render, "compositor_precision", None),
+        "effects": effects if effects is not None else (compositor_effect_rows(sc)
+                                                        if hasattr(sc, "compositor_effects") else None),
         "useNodesFixed": use_nodes_fixed or None,
         "useNodesNote": ("scene.use_nodes stays on in Blender 5.0 and later; the compositor is off because "
                          "render.use_compositing is off, which is the switch the render reads.") if use_nodes_fixed else None,
@@ -3708,6 +3838,9 @@ def op_compositor_info(params):
     era, _attr = compositor_era(sc)
     out["compositorApi"] = ("scene.compositing_node_group (Blender 5.0+)" if era == "new"
                             else "scene.node_tree (Blender <= 4.4)")
+    if hasattr(sc, "compositor_effects"):
+        # 2026-12-02: 5.3's effects stack, each effect's group run in order - read back whole, not just the active one
+        out["effects"] = compositor_effect_rows(sc)
     tree = compositor_tree(sc)
     if tree is None:
         blockers.append(
@@ -3971,6 +4104,27 @@ def _bpc_put_back(tree, removed_links, made_socket):
             pass
 
 
+def _file_output_node(b, file_path, file_format, label):
+    """A File Output node writing to file_path (folder and name) in file_format (None: the node's default), on either
+    API - directory + file_name + one file_output_items entry from 5.0, base_path before. Shared by
+    build_pass_composite and compositor_recipe."""
+    node = b.node("CompositorNodeOutputFile", label)
+    if "file_output_items" in node.bl_rna.properties:
+        node.directory = os.path.dirname(file_path) or "//"
+        node.file_name = os.path.basename(file_path) or "composite"
+        if not len(node.file_output_items):
+            node.file_output_items.new("RGBA", "Image")
+    else:
+        node.base_path = file_path
+    if file_format:
+        # 5.0+ files a File Output under media type MULTI_LAYER_IMAGE, whose only format is a multilayer EXR;
+        # a single-image format needs media type IMAGE first (measured 5.0.1, 5.2.2)
+        if "media_type" in node.format.bl_rna.properties and file_format != "OPEN_EXR_MULTILAYER":
+            node.format.media_type = "IMAGE"
+        node.format.file_format = file_format
+    return node
+
+
 def op_build_pass_composite(params):
     """Rebuild the image from its light passes in the scene compositor - 20 or more links per pass by hand before this.
 
@@ -4182,20 +4336,7 @@ def op_build_pass_composite(params):
             target_node, replaced = b.node("CompositorNodeViewer"), []
             target = target_node.inputs["Image"]
         else:
-            target_node, replaced = b.node("CompositorNodeOutputFile", "Pass composite"), []
-            if "file_output_items" in target_node.bl_rna.properties:
-                target_node.directory = os.path.dirname(file_path) or "//"
-                target_node.file_name = os.path.basename(file_path) or "composite"
-                if not len(target_node.file_output_items):
-                    target_node.file_output_items.new("RGBA", "Image")
-            else:
-                target_node.base_path = file_path
-            if file_format:
-                # 5.0+ files a File Output under media type MULTI_LAYER_IMAGE, whose only format is a multilayer EXR;
-                # a single-image format needs media type IMAGE first (measured 5.0.1, 5.2.2)
-                if "media_type" in target_node.format.bl_rna.properties and file_format != "OPEN_EXR_MULTILAYER":
-                    target_node.format.media_type = "IMAGE"
-                target_node.format.file_format = file_format
+            target_node, replaced = _file_output_node(b, file_path, file_format, "Pass composite"), []
             target = next(s for s in target_node.inputs if s.enabled)
         lk = b.link(result, target)
         if not lk.is_valid:
@@ -4226,6 +4367,426 @@ def op_build_pass_composite(params):
             "nodesMade": [n.name for n in b.nodes], "linksMade": b.links, "linkCount": len(b.links),
             "note": ("the sum equals the Combined pass up to noise; compare the two before trusting a grade. A 5.x "
                      "compositor runs on the GPU - headless without one it does not execute.")}
+
+# ===========================================================================
+# compositor_recipe - a named compositor chain with a measured result (2026-12-04)
+# ===========================================================================
+# MEASURED 2026-12-04 on 4.2.17 and 5.0.1 headless (scratchpad probe, lane bl152b-comp): an Invert between Render Layers
+# and the output moved a 32 x 32 Cycles frame's mean from 0.16 to 0.77 on both builds, so a 5.0 compositor DOES run
+# without a window there. A Viewer node is NOT executed by a render without a UI - 'Viewer Node' stayed 256 x 256 of
+# zeros on 4.2.17 and did not exist on 5.0.1 after two renders - so the measurement reads the rendered frame, which is
+# also what the file on disk holds. Node inputs found by the same probe: from 5.0 Denoise, Glare, Color Balance and
+# Lens Distortion take their settings as input sockets (menus by their UI names, 'Fog Glow', 'Accurate'); before 5.0
+# as node properties, with Distortion and Dispersion already sockets.
+_RECIPE_KEYS = {"recipe", "measure", "measureResolution", "measureSamples"}
+_RECIPES = {
+    "denoise": {"prefilter", "hdr"},
+    "glare": {"type", "quality", "threshold"},
+    "grade": {"lift", "gamma", "gain", "lut"},
+    "lensDistortion": {"distortion", "dispersion", "fit", "jitter"},
+    "fileOutput": {"filePath", "fileFormat"},
+}
+_GLARE_TYPES = ("FOG_GLOW", "STREAKS", "GHOSTS", "SIMPLE_STAR", "BLOOM")
+_QUALITIES = ("HIGH", "MEDIUM", "LOW")
+_PREFILTERS = ("NONE", "FAST", "ACCURATE")
+
+
+def _ui_name(ident):
+    """An enum identifier as a 5.0 menu socket's item name: FOG_GLOW -> 'Fog Glow'."""
+    return ident.replace("_", " ").title()
+
+
+def _set_in(node, ident, value):
+    """An input socket by identifier (or one of a tuple of them, first found), set and read back; a menu read back by
+    its item name. Lens Distortion's distortion input is 'Distort' on 3.6.23 and 'Distortion' from 4.2."""
+    idents = ident if isinstance(ident, tuple) else (ident,)
+    sock = next((i for k in idents for i in node.inputs if i.identifier == k), None)
+    if sock is None:
+        raise MifOpError("%s has no input '%s' on Blender %s" % (node.bl_idname, ident, bpy.app.version_string))
+    try:
+        sock.default_value = value
+    except (TypeError, ValueError) as exc:
+        raise MifOpError("%s input '%s' refused %r: %s" % (node.name, ident, value, exc))
+    got = sock.default_value
+    if isinstance(value, str) and got != value:
+        raise MifOpError("%s input '%s' set to %r reads back %r" % (node.name, ident, value, got))
+    return got
+
+
+def _read_cube(path, tail):
+    """A 1D .cube LUT as (r, g, b) point lists in 0-1, at most 33 points a channel. A 3D LUT is refused: the compositor
+    has no 3D lookup node, and an RGB Curves node is one curve a channel."""
+    full = os.path.abspath(bpy.path.abspath(path))
+    if not os.path.isfile(full):
+        raise MifOpError("grade.lut: no file at %s. %s" % (full, tail))
+    size, lo, hi, rows = None, 0.0, 1.0, []
+    with open(full, "r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            parts = line.split("#", 1)[0].split()
+            if not parts or parts[0] == "TITLE":
+                continue
+            key = parts[0].upper()
+            if key == "LUT_3D_SIZE":
+                raise MifOpError("grade.lut %s is a 3D LUT; Blender's compositor has no 3D lookup node, and RGB Curves "
+                                 "takes one curve a channel, so only a 1D .cube (LUT_1D_SIZE) can be applied. %s"
+                                 % (os.path.basename(full), tail))
+            if key == "LUT_1D_SIZE":
+                size = int(parts[1])
+            elif key == "DOMAIN_MIN":
+                lo = float(parts[1])
+            elif key == "DOMAIN_MAX":
+                hi = float(parts[1])
+            else:
+                try:
+                    rows.append([float(v) for v in parts[:3]])
+                except ValueError:
+                    raise MifOpError("grade.lut %s has a line that is neither a keyword nor three numbers: %r. %s"
+                                     % (os.path.basename(full), line.strip()[:60], tail))
+    if size is None or size < 2 or len(rows) != size or any(len(r) != 3 for r in rows) or hi <= lo:
+        raise MifOpError("grade.lut %s is not a 1D .cube: LUT_1D_SIZE %s with %d rows (DOMAIN %g-%g). %s"
+                         % (os.path.basename(full), size, len(rows), lo, hi, tail))
+    step = max((size - 1) / 32.0, 1.0)
+    picks = sorted({min(int(round(k * step)), size - 1) for k in range(int((size - 1) / step) + 1)} | {size - 1})
+    return full, [[(k / float(size - 1), rows[k][c]) for k in picks] for c in range(3)]
+
+
+def _recipe_plan(raw, tail):
+    """[(name, settings)] in chain order, every key checked before anything is built."""
+    items = raw if isinstance(raw, list) else [raw]
+    if raw is None or not items:
+        raise MifOpError("recipe is one of %s, or a list of them run in order (an item may be {recipe, ...its "
+                         "settings}). %s" % (", ".join(_RECIPES), tail))
+    plan = []
+    for k, item in enumerate(items):
+        row = {"recipe": item} if isinstance(item, str) else item
+        if not isinstance(row, dict) or not isinstance(row.get("recipe"), str):
+            raise MifOpError("recipe[%d] is a recipe name or {recipe, ...settings}, got %r. %s" % (k, item, tail))
+        name = next((r for r in _RECIPES if r.lower() == row["recipe"].lower()), None)
+        if name is None:
+            raise MifOpError("recipe[%d] %r is not one of %s. %s" % (k, row["recipe"], ", ".join(_RECIPES), tail))
+        extra = sorted(set(row) - {"recipe"} - _RECIPES[name])
+        if extra:
+            raise MifOpError("recipe %s takes %s; got unknown %s. %s"
+                             % (name, ", ".join(sorted(_RECIPES[name])), ", ".join(extra), tail))
+        cfg = {}
+        if name == "denoise":
+            cfg["prefilter"] = str(take(row, "prefilter", default="ACCURATE", kind=str)).upper()
+            if cfg["prefilter"] not in _PREFILTERS:
+                raise MifOpError("denoise.prefilter is %s. %s" % (", ".join(_PREFILTERS), tail))
+            cfg["hdr"] = take_bool(row, "hdr", default=True)
+        elif name == "glare":
+            cfg["type"] = str(take(row, "type", default="FOG_GLOW", kind=str)).upper()
+            if cfg["type"] not in _GLARE_TYPES:
+                raise MifOpError("glare.type is %s. %s" % (", ".join(_GLARE_TYPES), tail))
+            cfg["quality"] = str(take(row, "quality", default="HIGH", kind=str)).upper()
+            if cfg["quality"] not in _QUALITIES:
+                raise MifOpError("glare.quality is %s. %s" % (", ".join(_QUALITIES), tail))
+            cfg["threshold"] = take_float(row, "threshold", default=1.0)
+            if not 0.0 <= cfg["threshold"] <= 1000.0:
+                raise MifOpError("glare.threshold is 0-1000, not %r. %s" % (cfg["threshold"], tail))
+        elif name == "grade":
+            for key in ("lift", "gamma", "gain"):
+                val = row.get(key, [1.0, 1.0, 1.0])
+                if not isinstance(val, (list, tuple)) or len(val) not in (3, 4):
+                    raise MifOpError("grade.%s is [r, g, b] (1 is neutral), got %r. %s" % (key, val, tail))
+                cfg[key] = tuple(finite_floats(list(val)[:3], "grade." + key))
+                if any(not 0.0 <= v <= 2.0 for v in cfg[key]):
+                    raise MifOpError("grade.%s values are 0-2 (1 is neutral), got %s. %s" % (key, list(cfg[key]), tail))
+            lut = take(row, "lut", default=None, kind=str)
+            cfg["lut"] = _read_cube(lut, tail) if lut else None
+        elif name == "lensDistortion":
+            cfg["distortion"] = take_float(row, "distortion", default=0.05)
+            cfg["dispersion"] = take_float(row, "dispersion", default=0.0)
+            if not -0.999 <= cfg["distortion"] <= 1.0 or not 0.0 <= cfg["dispersion"] <= 1.0:
+                raise MifOpError("lensDistortion.distortion is -0.999-1 and dispersion 0-1, got %r and %r. %s"
+                                 % (cfg["distortion"], cfg["dispersion"], tail))
+            cfg["fit"] = take_bool(row, "fit", default=False)
+            cfg["jitter"] = take_bool(row, "jitter", default=False)
+        else:
+            path = take(row, "filePath", default=None, kind=str)
+            if not path:
+                raise MifOpError("fileOutput needs filePath - the folder and name the node writes each frame to. %s"
+                                 % tail)
+            full = os.path.abspath(bpy.path.abspath(path))
+            refuse_outside_write_roots(full, "built")
+            fmt = take(row, "fileFormat", default=None, kind=str)
+            if fmt is not None:
+                formats = [i.identifier for i in
+                           bpy.types.ImageFormatSettings.bl_rna.properties["file_format"].enum_items]
+                if fmt.upper() not in formats:
+                    raise MifOpError("fileOutput.fileFormat %r is not one of %s. %s" % (fmt, ", ".join(formats), tail))
+                fmt = fmt.upper()
+            cfg["filePath"], cfg["fileFormat"] = path, fmt
+        plan.append((name, cfg))
+    return plan
+
+
+def _recipe_node(b, era, name, cfg, src, rl, den_data):
+    """One recipe's nodes, fed from src -> (output socket, settings read back)."""
+    new = era == "new"
+    if name == "denoise":
+        n = b.node("CompositorNodeDenoise", "Recipe denoise")
+        if new:
+            got = {"prefilter": _set_in(n, "Prefilter", _ui_name(cfg["prefilter"])), "hdr": _set_in(n, "HDR", cfg["hdr"])}
+        else:
+            n.prefilter, n.use_hdr = cfg["prefilter"], cfg["hdr"]
+            got = {"prefilter": n.prefilter, "hdr": bool(n.use_hdr)}
+        b.link(src, n.inputs["Image"])
+        if den_data and rl is not None:
+            for sock_name, inp in (("Denoising Albedo", "Albedo"), ("Denoising Normal", "Normal")):
+                out = _bpc_socket(rl, (sock_name,))
+                if out is not None:
+                    b.link(out, n.inputs[inp])
+        got["albedoNormal"] = bool(den_data and rl is not None)
+        return n.outputs["Image"], got
+    if name == "glare":
+        n = b.node("CompositorNodeGlare", "Recipe glare")
+        if new:
+            got = {"type": _set_in(n, "Type", _ui_name(cfg["type"])),
+                   "quality": _set_in(n, "Quality", _ui_name(cfg["quality"])),
+                   "threshold": round(_set_in(n, "Highlights Threshold", cfg["threshold"]), 4)}
+        else:
+            items = [e.identifier for e in n.bl_rna.properties["glare_type"].enum_items]
+            if cfg["type"] not in items:
+                raise MifOpError("glare.type %s is not on Blender %s (it has %s)"
+                                 % (cfg["type"], bpy.app.version_string, ", ".join(items)))
+            n.glare_type, n.quality = cfg["type"], cfg["quality"]
+            # 4.4 IS BETWEEN THE TWO (measured 2026-12-05 on 4.4.0): type and quality are still properties, but the
+            # threshold is an input socket (identifier 'Highlights Threshold', shown as Threshold), and the old `threshold` property is left behind doing nothing - it reads
+            # back 0.0 while the socket keeps its default 1.0, so a glare asked for 0.2 changed nothing in the frame.
+            if any(i.identifier == "Highlights Threshold" for i in n.inputs):
+                thr = _set_in(n, "Highlights Threshold", cfg["threshold"])
+            else:
+                n.threshold = cfg["threshold"]
+                thr = n.threshold
+            got = {"type": n.glare_type, "quality": n.quality, "threshold": round(thr, 4)}
+        b.link(src, n.inputs["Image"])
+        return n.outputs["Image"], got
+    if name == "grade":
+        n = b.node("CompositorNodeColorBalance", "Recipe grade")
+        if new:
+            _set_in(n, "Type", "Lift/Gamma/Gain")
+            got = {k: [round(v, 4) for v in tuple(_set_in(n, "Color " + k.title(), cfg[k] + (1.0,)))[:3]]
+                   for k in ("lift", "gamma", "gain")}
+        else:
+            n.correction_method = "LIFT_GAMMA_GAIN"
+            for k in ("lift", "gamma", "gain"):
+                setattr(n, k, cfg[k])
+            got = {k: [round(v, 4) for v in tuple(getattr(n, k))[:3]] for k in ("lift", "gamma", "gain")}
+        b.link(src, n.inputs["Image"])
+        out = n.outputs["Image"]
+        if cfg["lut"] is not None:
+            path, chans = cfg["lut"]
+            c = b.node("CompositorNodeCurveRGB", "Recipe LUT")
+            mapping = c.mapping
+            # curves[0..2] are R, G, B and curves[3] the combined C curve, left straight
+            for k, pts in enumerate(chans):
+                curve = mapping.curves[k]
+                while len(curve.points) > 2:
+                    curve.points.remove(curve.points[-1])
+                curve.points[0].location = pts[0]
+                curve.points[1].location = pts[-1]
+                for x, y in pts[1:-1]:
+                    curve.points.new(x, y)
+            mapping.update()
+            b.link(out, c.inputs["Image"])
+            out = c.outputs["Image"]
+            got["lut"] = {"file": path, "points": [len(mapping.curves[k].points) for k in range(3)]}
+        return out, got
+    if name == "lensDistortion":
+        n = b.node("CompositorNodeLensdist", "Recipe lens distortion")
+        got = {"distortion": round(_set_in(n, ("Distortion", "Distort"), cfg["distortion"]), 4),
+               "dispersion": round(_set_in(n, "Dispersion", cfg["dispersion"]), 4)}
+        if new:
+            got["fit"], got["jitter"] = bool(_set_in(n, "Fit", cfg["fit"])), bool(_set_in(n, "Jitter", cfg["jitter"]))
+        else:
+            n.use_fit, n.use_jitter = cfg["fit"], cfg["jitter"]
+            got["fit"], got["jitter"] = bool(n.use_fit), bool(n.use_jitter)
+        b.link(src, n.inputs["Image"])
+        return n.outputs["Image"], got
+    n = _file_output_node(b, cfg["filePath"], cfg["fileFormat"], "Recipe file output")
+    lk = b.link(src, next(s for s in n.inputs if s.enabled))
+    if not lk.is_valid:
+        raise MifOpError("Blender marked the link into %s invalid" % n.name)
+    got = {"filePath": cfg["filePath"], "fileFormat": n.format.file_format, "node": n.name}
+    return None, got
+
+
+def _frame_stats(path):
+    """mean (of RGB), max and per-channel means of a rendered file."""
+    from .ops_renderplus import _load, _pixels
+    img = _load(path, "NOTHING was measured.")
+    try:
+        px = _pixels(img)
+    finally:
+        bpy.data.images.remove(img)
+    rgb = px[..., :3]
+    return {"mean": round(float(rgb.mean()), 5), "max": round(float(rgb.max()), 5),
+            "meanRGB": [round(float(rgb[..., k].mean()), 5) for k in range(3)], "size": [px.shape[1], px.shape[0]]}
+
+
+def _measure_recipe(tree, src, last_out, target, file_nodes, width, samples):
+    """One frame rendered without the chain (src linked straight to the output) and one with it, each read back off
+    the rendered file. File Output nodes are muted for both so the measurement writes nothing of the caller's."""
+    import tempfile
+    from .ops_render import _samples_in_use, op_render_still
+    sc = bpy.context.scene
+    r = sc.render
+    h = max(int(round(width * r.resolution_y / float(max(r.resolution_x, 1)))), 4)
+    call = {"resolutionX": width, "resolutionY": h, "percentage": 100}
+    if _samples_in_use(sc)[0] is not None:
+        call["samples"] = samples
+    muted = [(n, n.mute) for n in file_nodes]
+    out = {}
+    try:
+        for n, _was in muted:
+            n.mute = True
+        for label in ("without", "with"):
+            if label == "without":
+                for lk in list(target.links):
+                    tree.links.remove(lk)
+                tree.links.new(src, target)
+            path = os.path.join(tempfile.gettempdir(), "mif_recipe_%s_%d" % (label, os.getpid()))
+            res = op_render_still(dict(call, filePath=path))
+            written = res.get("filePath")
+            try:
+                out[label] = _frame_stats(written)
+            finally:
+                if written and os.path.isfile(written):
+                    os.remove(written)
+            if label == "without":
+                for lk in list(target.links):
+                    tree.links.remove(lk)
+                tree.links.new(last_out, target)
+    finally:
+        for n, was in muted:
+            n.mute = was
+        if not any(lk.from_socket == last_out for lk in target.links):
+            for lk in list(target.links):
+                tree.links.remove(lk)
+            tree.links.new(last_out, target)
+    out["meanDelta"] = round(out["with"]["mean"] - out["without"]["mean"], 5)
+    out["maxDelta"] = round(out["with"]["max"] - out["without"]["max"], 5)
+    out["channelDelta"] = [round(a - b, 5) for a, b in zip(out["with"]["meanRGB"], out["without"]["meanRGB"])]
+    out["changed"] = (abs(out["meanDelta"]) > 1e-4 or abs(out["maxDelta"]) > 1e-4
+                      or any(abs(d) > 1e-4 for d in out["channelDelta"]))
+    out["read"] = ("the rendered frame (the compositor's output, as written), %d x %d - a Viewer node is not executed "
+                   "by a render without a UI" % (width, h))
+    return out
+
+
+def op_compositor_recipe(params):
+    """A named compositor chain on the scene compositor, both switches set, and the frame it makes measured.
+
+    THE CHAIN goes between what feeds the output (the Composite node; the Group Output's Image from 5.0) and the
+    output, in the order given; fileOutput branches a File Output node off the chain at its place instead. When the
+    scene has no compositor tree, or render.use_compositing is off, set_compositing is called first (its default
+    Render Layers -> output pair). Every node made comes back; on a failure they are removed and the output relinked.
+
+    params:
+      recipe (str | list)   denoise | glare | grade | lensDistortion | fileOutput, or a list run in order; an item may
+                            be {recipe, ...settings}:
+                              denoise        prefilter NONE | FAST | ACCURATE (default), hdr (default true); Albedo
+                                             and Normal wired when the view layer stores denoising data
+                              glare          type FOG_GLOW (default) | STREAKS | GHOSTS | SIMPLE_STAR | BLOOM,
+                                             quality HIGH (default) | MEDIUM | LOW, threshold (default 1)
+                              grade          lift, gamma, gain [r, g, b] (1 neutral, 0-2), lut (a 1D .cube file,
+                                             applied as an RGB Curves node, at most 33 points a channel; a 3D LUT is
+                                             refused - the compositor has no 3D lookup node)
+                              lensDistortion distortion (-0.999-1, default 0.05), dispersion (0-1), fit, jitter
+                              fileOutput     filePath (required), fileFormat
+      measure (bool)        render one small frame without the chain and one with it and read both back (default
+                            true; needs a scene camera)
+      measureResolution     the measured frame's width in pixels (default 96, 16-1024; height by the scene's aspect)
+      measureSamples        samples for the measured frames (default 8)
+    Reply: recipes [{recipe, settings read back}], nodesMade, linksMade, compositingSwitched (set_compositing's reply
+    when it was called), measured {without {mean, max, meanRGB}, with {...}, meanDelta, maxDelta, channelDelta,
+    changed}, readBack {outputFedBy, useCompositing, settings per recipe, matches}, and a warning when the chain changed
+    nothing measurable.
+    """
+    reject_unknown(params, _RECIPE_KEYS, "compositor_recipe")
+    tail = "NOTHING was built."
+    sc = bpy.context.scene
+    plan = _recipe_plan(params.get("recipe"), tail)
+    measure = take_bool(params, "measure", default=True)
+    width = take_int(params, "measureResolution", default=96)
+    if not 16 <= width <= 1024:
+        raise MifOpError("measureResolution is 16-1024, not %d. %s" % (width, tail))
+    samples = take_int(params, "measureSamples", default=8)
+    if not 1 <= samples <= 4096:
+        raise MifOpError("measureSamples is 1-4096, not %d. %s" % (samples, tail))
+    switched = None
+    if compositor_tree(sc) is None or not sc.render.use_compositing:
+        switched = op_set_compositing({})
+    tree = _scene_tree()
+    era, _attr = compositor_era(sc)
+    terminals, _note = _terminals(tree)
+    out_node = next((n for n in tree.nodes if n.bl_idname in terminals and n.bl_idname != "CompositorNodeViewer"
+                     and any(i.name == "Image" and i.is_linked for i in n.inputs)), None)
+    if out_node is None:
+        raise MifOpError("the scene compositor '%s' has no %s with its Image fed, so there is no chain to put a recipe "
+                         "in - compositor_info names what is missing. %s"
+                         % (tree.name, "Group Output" if era == "new" else "Composite node", tail))
+    target = next(i for i in out_node.inputs if i.name == "Image" and i.is_linked)
+    first = target.links[0]
+    src = first.from_socket
+    src_desc = "%s.%s" % (first.from_node.name, src.name)
+    rl = next((n for n in tree.nodes if n.bl_idname == "CompositorNodeRLayers"
+               and n.layer == bpy.context.view_layer.name), None)
+    vl = sc.view_layers.get(rl.layer) if rl is not None else bpy.context.view_layer
+    den_data = bool(getattr(getattr(vl, "cycles", None), "denoising_store_passes", False))
+
+    b = _Builder(tree, era)
+    b.x = out_node.location.x - 40 * (len(plan) + 1)
+    rows, file_nodes = [], []
+    cur = src
+    try:
+        for name, cfg in plan:
+            nxt, got = _recipe_node(b, era, name, cfg, cur, rl, den_data)
+            if nxt is None:
+                file_nodes.append(b.nodes[-1])
+            else:
+                cur = nxt
+            rows.append({"recipe": name, "settings": got})
+        if cur is not src:
+            tree.links.remove(first)
+            lk = b.link(cur, target)
+            if not lk.is_valid:
+                raise MifOpError("Blender marked the link into %s.Image invalid" % out_node.name)
+    except Exception as exc:  # noqa: BLE001 - anything Blender raises mid-build takes the half-built chain out again
+        b.undo()
+        if not target.is_linked:
+            tree.links.new(src, target)
+        msg = str(exc) if isinstance(exc, MifOpError) else "%s: %s" % (type(exc).__name__, exc)
+        raise MifOpError("%s. The nodes this call had added were removed and %s feeds %s again - %s"
+                         % (msg.rstrip("."), src_desc, out_node.name, tail))
+    fed_by = [lk.from_node.name for lk in target.links]
+    out = {"scene": sc.name, "tree": tree.name, "addressAs": SCENE_COMPOSITOR,
+           "compositorApi": "scene.compositing_node_group" if era == "new" else "scene.node_tree",
+           "recipes": rows, "chainFrom": src_desc, "outputNode": out_node.name, "outputFedBy": fed_by,
+           "nodesMade": [n.name for n in b.nodes], "linksMade": b.links,
+           "compositingSwitched": switched, "useCompositing": bool(sc.render.use_compositing)}
+    # readBack: the output node's feed and each recipe's settings, read again off the tree after the build.
+    want_feed = [cur.node.name] if cur is not src else fed_by
+    out["readBack"] = {"outputFedBy": fed_by, "useCompositing": out["useCompositing"],
+                       "settings": {r["recipe"]: r["settings"] for r in rows}, "matches": fed_by == want_feed}
+    if cur is not src and fed_by != [cur.node.name]:
+        raise MifOpError("the chain was built and %s reads back fed by %s, not by %s. The nodes ARE in the tree."
+                         % (out_node.name, fed_by, cur.node.name))
+    if not measure:
+        out["measured"] = None
+        out["measureNote"] = "measure false - nothing was rendered"
+    elif sc.camera is None:
+        out["measured"] = None
+        out["measureNote"] = "the scene has no camera, so no frame was rendered to measure"
+    else:
+        out["measured"] = _measure_recipe(tree, src, cur, target, file_nodes, width, samples)
+        if not out["measured"]["changed"] and cur is not src:
+            out["warning"] = ("the chain changed nothing measurable in a %d px frame (mean %.5f both ways) - a glare "
+                              "threshold above the brightest pixel, or a neutral grade, does this"
+                              % (width, out["measured"]["with"]["mean"]))
+    return out
+
 
 # ===========================================================================
 # RUN A NODE TOOL (2026-10-06)
@@ -4855,6 +5416,7 @@ OPS = {
     "set_compositing": op_set_compositing,
     "compositor_info": op_compositor_info,
     "build_pass_composite": op_build_pass_composite,
+    "compositor_recipe": op_compositor_recipe,
     "create_node_group": op_create_node_group,
     "add_group_node": op_add_group_node,
     "link_group_nodes": op_link_group_nodes,

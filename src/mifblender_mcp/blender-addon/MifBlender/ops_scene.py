@@ -64,12 +64,21 @@ def op_ping(params):
         "generativeAllowed": _gen.generative_allowed(),
         # the change cap in force for this file (cap.py): how many things one call may change before it previews
         "changeCap": _cap.change_cap(),
+        # the preference "Mention MifBridge where it does the next step": the free server reads it before an
+        # alsoInMifBridge field (server.py _also_in_mifbridge); no preferences at all means the default, on
+        "hints": bool(getattr(prefs, "mention_mifbridge", True)) if prefs is not None else True,
         "ops": _server.op_names(),
     }
     # HOW THIS LISTENER AUTHENTICATES (1.4, token_store.py), never the token: per-install, custom, none, argument or the
     # headless default
     from . import _server as _live
     out["tokenSource"] = getattr(_live, "token_source", None) if _live is not None else None
+    # WHO ELSE IS CONNECTED (2026-12-02): open client connections and how many have not shown a token yet. A background
+    # Blender serves them all, one request at a time (server._serve_multiplexed), so a count here is never a lock-out.
+    if _live is not None:
+        out["connections"] = {"open": int(getattr(_live, "_clients", 0)),
+                              "notAuthenticated": int(getattr(_live, "_pending_auth", 0)),
+                              "cap": _server.MAX_CLIENTS, "multiplexed": True}
     # the ops separate add-ons registered (extensions.py): the api version, and each provider's ops - which are in
     # "ops" above too, dispatched like any built-in
     from . import extensions as _ext
@@ -132,9 +141,15 @@ def op_call_log(params):
     FILE instead - every Blender that wrote it, and the sessions before a restart - and lists `unfinished`: calls whose
     start has no end, which is a call another Blender is still inside or the one it died in. The calls this op is itself
     part of are left out of both: they have no end yet only because they are the one reading.
+
+    writesOnly:true keeps the calls that changed the scene (memory only). Such a row carries `write`, `verified` when the
+    reply said whether it read back, and `undoToHere` - what undo {toCall: seq} would take back now.
     """
-    reject_unknown(params, {"limit", "disk"}, "call_log")
+    reject_unknown(params, {"limit", "disk", "writesOnly"}, "call_log")
     from_disk = take_bool(params, "disk", default=False)
+    writes_only = take_bool(params, "writesOnly", default=False)
+    if from_disk and writes_only:
+        raise MifOpError("writesOnly reads this Blender's memory, not the file - drop disk or writesOnly")
     from . import journal
     out = journal.status()
     if from_disk:
@@ -158,6 +173,11 @@ def op_call_log(params):
         for row in journal.recent(None):
             if row.get("ok") is None:
                 continue                      # still running: this call_log, or a batch it is part of
+            if writes_only and not (row.get("write") and row.get("ok")):
+                continue
+            if row.get("write"):
+                from . import ops_undo
+                row["undoToHere"] = ops_undo.plan_to_call(row.get("seq"))
             row["t"] = journal.iso(row["t"])
             row.pop("summary", None)          # the UI's one-line form of args, which are here in full
             rows.append(row)
@@ -173,10 +193,11 @@ def op_call_log(params):
 
 def op_list_objects(params):
     """Every object in the file, filtered by type, a name pattern (a glob when it holds * ? or [, else a substring),
-    collection (with recursive, default true: its child collections too) and near {point, radius}; each row names its
-    parent, and detail adds object_info's full record per object (its collections among them)."""
+    collection (with recursive, default true: its child collections too), near {point, radius} and nameContains (a
+    case-sensitive substring, list_bones' rule); each row names its parent, and detail adds object_info's full record
+    per object (its collections among them). A zero carries emptyResult (ops_common.empty_listing)."""
     reject_unknown(params, {"type", "objectType", "pattern", "detail", "limit", "nameExcludes", "near", "collection",
-                            "recursive"}, "list_objects")
+                            "recursive", "nameContains"}, "list_objects")
     near = _near_filter(params.get("near"))
     # A COLLECTION FILTER (FOUND 2026-11-10): no key filtered by collection, so mapping objects to collections needed
     # raw Python. collection names one; recursive (default true) takes its child collections' objects too.
@@ -197,6 +218,9 @@ def op_list_objects(params):
         in_coll = {o.name for o in (coll.all_objects if recursive else coll.objects)}
     want_type = take(params, "type", "objectType")
     pattern = take(params, "pattern")
+    # nameContains (2026-12-04, from a user's error report: sent 17 times): list_bones' key and matching rule - a
+    # case-sensitive substring - beside pattern's case-insensitive glob/substring, echoed in filteredBy.
+    name_contains = take(params, "nameContains", default=None, kind=str)
     detail = take_bool(params, "detail", default=False)
 
     if want_type is not None:
@@ -237,6 +261,8 @@ def op_list_objects(params):
             continue
         if pattern and not matches(obj.name):
             continue
+        if name_contains and name_contains not in obj.name:
+            continue
         if in_coll is not None and obj.name not in in_coll:
             continue
         dist = _near_distance(obj, near) if near else None
@@ -275,11 +301,16 @@ def op_list_objects(params):
         rows.sort(key=lambda r: (r["distance"], r["name"]))         # nearest first
     matched = len(rows)
     rows, extra = limit_rows(rows, params, "object(s)")
+    from .ops_common import empty_listing        # noqa: PLC0415 - the list ops' empty-result rule
+    extra.update(empty_listing("objects", matched, len(bpy.data.objects), present=bpy.data.objects.keys(), filters={
+        "type": want_type, "pattern": pattern, "nameContains": name_contains, "collection": coll_name,
+        "near": near and dict(near, point=list(near["point"])), "nameExcludes": params.get("nameExcludes")}))
     return dict({"count": matched, "objects": rows,
                  "filteredBy": {"type": want_type, "pattern": pattern,
                                 "collection": coll_name,
                                 "recursive": recursive if coll_name is not None else None,
                                 "patternMode": ("glob" if glob_mode else "substring") if pattern else None,
+                                "nameContains": name_contains,
                                 "nameExcludes": params.get("nameExcludes"),
                                 "near": dict(near, point=list(near["point"])) if near else None}}, **extra)
 
@@ -1162,7 +1193,7 @@ def op_run_python(params):
             exec(compile(code, "<mifblender:run_python>", "exec"), namespace)  # noqa: S102
     # SystemExit IS AN ANSWER, NOT AN EXIT (FOUND 2026-11-22): sys.exit() and exit() raise SystemExit, which is not an
     # Exception, so it passed this handler and the server's own, ended the accept loop, and took a headless Blender down.
-    except (Exception, SystemExit) as exc:  # noqa: BLE001
+    except (Exception, SystemExit) as exc:  # noqa: BLE001 - returned as the call's error, with the traceback
         return {
             "ok": False,
             "error": "%s: %s" % (type(exc).__name__, exc),
@@ -1244,14 +1275,14 @@ def _new_run_python_namespace():
     try:
         import bmesh  # noqa: WPS433 - convenience for callers
         namespace["bmesh"] = bmesh
-    except Exception:
+    except Exception:  # noqa: BLE001 - probe: a convenience module this build lacks is left out
         pass
     try:
         import mathutils  # noqa: WPS433
         namespace["mathutils"] = mathutils
         for name in ("Vector", "Matrix", "Euler", "Quaternion", "Color"):
             namespace[name] = getattr(mathutils, name)
-    except Exception:
+    except Exception:  # noqa: BLE001 - probe: a convenience module this build lacks is left out
         pass
     return namespace
 
@@ -1668,6 +1699,8 @@ def op_list_custom_properties(params):
     rows = _custom_rows(holder)
     total = len(rows)
     rows, extra = limit_rows(rows, params, "custom propert(ies)", excludes=False)
+    from .ops_common import empty_listing        # noqa: PLC0415 - the list ops' empty-result rule
+    extra.update(empty_listing("custom properties", total, total))
     return dict({
         "object": obj.name,
         "owner": label,
@@ -2225,6 +2258,9 @@ def op_list_scenes(params):
     rows = exclude_rows(rows, params)
     matched = len(rows)
     rows, extra = limit_rows(rows, params, "scene(s)")
+    from .ops_common import empty_listing        # noqa: PLC0415 - the list ops' empty-result rule
+    extra.update(empty_listing("scenes", matched, len(bpy.data.scenes), present=bpy.data.scenes.keys(),
+                               filters={"nameExcludes": params.get("nameExcludes")}))
     return dict({"scenes": rows, "count": matched, "current": cur_name}, **extra)
 
 
@@ -2407,6 +2443,7 @@ def op_call_operator(params):
     vl = bpy.context.view_layer
     active_before = vl.objects.active
     sel_before = [o for o in bpy.data.objects if o.select_get()]
+    mode_note = None
     try:
         if obj is not None:
             vl.objects.active = obj
@@ -2435,8 +2472,9 @@ def op_call_operator(params):
             try:
                 with bpy.context.temp_override(**override):
                     bpy.ops.object.mode_set(mode="OBJECT")
-            except Exception:  # noqa: BLE001 - the mode put back is best effort, the result stands
-                pass
+            except Exception as exc:  # noqa: BLE001 - the result stands; a mode not put back is in warnings
+                mode_note = "the object was left in %s mode: OBJECT mode would not come back (%s: %s)" % (
+                    mode, type(exc).__name__, exc)
         if obj is not None:
             try:
                 for o in bpy.data.objects:
@@ -2461,7 +2499,7 @@ def op_call_operator(params):
             "objectsRemoved": sorted(before - after), "activeObject": act.name if act is not None else None,
             "undo": undo, "logged": logged, "typedOp": typed,
             "typedOpNote": ("%s does this job with the bridge's own checks and read-back - prefer it." % typed)
-            if typed else None}
+            if typed else None, "warnings": [mode_note] if mode_note else None}
 
 
 def _logged_id(o):
@@ -2495,6 +2533,8 @@ def op_list_recent_operators(params):
         rows.append({"id": _logged_id(o), "name": o.name, "properties": props})
     out = {"operators": rows, "count": len(rows), "bridgeCalls": _BRIDGE_OPERATOR_CALLS[-limit:],
            "background": bool(bpy.app.background)}
+    from .ops_common import empty_listing        # noqa: PLC0415 - the list ops' empty-result rule
+    out.update(empty_listing("logged operators", len(rows), len(rows)))
     if not rows:
         out["note"] = ("the operator log is empty. It holds operators that finished at undo depth 0 - run from Blender's "
                        "UI, or through call_operator with undo true; bpy.ops's default (undo false: call_operator's "

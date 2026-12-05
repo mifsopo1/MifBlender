@@ -54,6 +54,7 @@
     "bl_duplicate_collection",
     "bl_duplicate_object",
     "bl_enable_addon",
+    "bl_error_report",
     "bl_file_info",
     "bl_link_objects",
     "bl_list_collections",
@@ -317,6 +318,7 @@
     "bl_loop_cut",
     "bl_mark_seams",
     "bl_merge_vertices",
+    "bl_mesh_crossing_report",
     "bl_mesh_quality",
     "bl_mesh_sections",
     "bl_objects_overlap",
@@ -504,6 +506,7 @@
     "bl_build_stairs",
     "bl_compose_maps",
     "bl_compositor_info",
+    "bl_compositor_recipe",
     "bl_create_node_group",
     "bl_create_point_cloud",
     "bl_group_nodes",
@@ -880,6 +883,7 @@
     "bl_fit_mesh",
     "bl_garment_reshape",
     "bl_generate_rigify_rig",
+    "bl_limit_weights",
     "bl_normalize_weights",
     "bl_paint_weights",
     "bl_particles_to_mesh",
@@ -903,6 +907,7 @@
     "bl_shape_key_delta_report",
     "bl_shape_key_split_sides",
     "bl_transfer_shape_keys",
+    "bl_weights_smooth",
     "bl_wrap_to_target"
    ],
    "requires": [
@@ -1103,10 +1108,12 @@
     "bl_create_metaball",
     "bl_create_nurbs_surface",
     "bl_decimate_mesh",
+    "bl_fill_eye_well",
     "bl_groom_attach",
     "bl_groom_stroke",
     "bl_mask_extract",
     "bl_mesh_filter",
+    "bl_multires_manage",
     "bl_push_out_of",
     "bl_remesh_mesh",
     "bl_retopo_density_map",
@@ -1196,10 +1203,11 @@
   },
   "blender_uv": {
    "title": "Blender: UV Layout",
-   "description": "Tidy and audit a UV layout after the unwrap: a symmetric mesh's UVs copied across its mirror plane (stacked or a tile over), islands aligned on an edge or centre and distributed evenly, islands found outside a tile and wrapped back, UDIM tiles reported and islands assigned to them, UVs snapped to a texture's texel grid, UVs pinned for the next unwrap, overlaps measured exactly, and each face's stretch written as an attribute.",
+   "description": "Tidy and audit a UV layout after the unwrap: a symmetric mesh's UVs copied across its mirror plane (stacked or a tile over), islands aligned on an edge or centre and distributed evenly, islands found outside a tile and wrapped back, UDIM tiles reported and islands assigned to them, UVs snapped to a texture's texel grid, UVs pinned for the next unwrap, overlaps measured exactly, each face's stretch written as an attribute, and a mesh moved onto another surface by matching UV.",
    "backend": "blender",
    "tools": [
     "bl_set_uv_layer",
+    "bl_transfer_by_uv",
     "bl_uv_align",
     "bl_uv_mirror_islands",
     "bl_uv_out_of_bounds",
@@ -1356,6 +1364,7 @@
    "description": "Make a model printable: will a slicer take it (closed, manifold, not crossing itself), walls against the nozzle, overhangs and the orientation with the least support, real size in millimetres, hollowing with drain holes, splitting for the bed with dowel pins, screw posts and opening parts with hinges, and 3MF or STL out.",
    "backend": "blender",
    "tools": [
+    "bl_print_motion",
     "bl_print_mounts",
     "bl_print_openings",
     "bl_print_orient",
@@ -1598,6 +1607,7 @@
    "tools": [
     "bl_convex_decompose",
     "bl_flatten_vertices",
+    "bl_hem_fold_report",
     "bl_mesh_measure_attribute",
     "bl_remove_interior_faces",
     "bl_select_by_attribute",
@@ -1651,6 +1661,7 @@
    "tools": [
     "bl_apply_visual_transform",
     "bl_link_collection",
+    "bl_map_review_marks",
     "bl_mirror_object",
     "bl_object_align",
     "bl_object_array",
@@ -1995,6 +2006,7 @@
     "bl_material_texture_audit",
     "bl_material_uv_usage",
     "bl_render_noise_report",
+    "bl_render_preflight",
     "bl_render_time_estimate"
    ],
    "requires": [
@@ -2550,7 +2562,6 @@
     "bl_set_particles",
     "bl_set_physics_world",
     "bl_step_simulation",
-    "bl_transfer_by_uv",
     "bl_trim_to_outline"
    ],
    "requires": [
@@ -2855,7 +2866,7 @@
      ]
     },
     {
-     "rule": "bl_vse_export_edl writes cuts only, non-drop-frame: a strip trimmed by 2 frames starts its source at 00:00:00:02, the first scene frame records at 01:00:00:00 by default, a strip past the range is clipped; transitions, effects and retimed strips are listed as not carried.",
+     "rule": "bl_vse_export_edl writes non-drop-frame: a strip trimmed by 2 frames starts its source at 00:00:00:02 and the first scene frame records at 01:00:00:00; a CROSS between picture strips is a D event, a speed an M2 line; other effects are listed as not carried.",
      "tools": [
       "bl_vse_export_edl"
      ]

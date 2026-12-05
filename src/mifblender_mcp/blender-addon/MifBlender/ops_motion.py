@@ -28,7 +28,7 @@ import math
 import bpy
 
 from .ops_anim import _anim_holders, _bone_of_path, _fcurves
-from .ops_common import (MifOpError, finite_float, finite_floats, finite_int, get_object, reject_unknown, require_editable, rnd,
+from .ops_common import (fast_key, MifOpError, finite_float, finite_floats, finite_int, get_object, reject_unknown, require_editable, rnd,
                          simulation_guard, take, take_bool, take_float)
 from .ops_pose import (_armature, key_bone_channels, pick_bones, restore_bone_selection, rotation_path,
                        select_bones)
@@ -391,7 +391,7 @@ def _spread_by_slider(obj, rows, frame, slider, factor):
             row[5] = q[k] / n
     curves = []
     for fc, pb, attr, i, cur, val, prev, nxt in plan:
-        fc.keyframe_points.insert(frame, val, options={"FAST"})
+        fast_key(fc.keyframe_points, frame, val)
         fc.update()
         vec = list(getattr(pb, attr))
         vec[i] = val
@@ -548,7 +548,7 @@ def op_spread_pose(params):
         for t, _old, new in writes:
             # FAST, not REPLACE: REPLACE only overwrites keys that exist and adds none (an ALL_FRAMES spread wrote
             # nothing between keys with it, measured on 5.2.2); a key already on the frame is replaced either way
-            fc.keyframe_points.insert(t, new, options={"FAST"})
+            fast_key(fc.keyframe_points, t, new)
         fc.update()
         curves.append({"dataPath": fc.data_path, "index": i, "change": round(change, 6), "keysWritten": len(writes),
                        "frames": [writes[0][0], writes[-1][0]],
@@ -1012,7 +1012,7 @@ def op_filter_keys(params):
                         break
                     back = min(drop, key=lambda i: abs(originals[i][0] - t_bad))
                     drop.remove(back)
-                    kps.insert(originals[back][0], originals[back][1], options={"FAST"})
+                    fast_key(kps, originals[back][0], originals[back][1])
                     fc.update()
         fc.update()
         change = max((abs(fc.evaluate(t) - v) for t, v in old.items()), default=0.0)

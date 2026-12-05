@@ -13,6 +13,7 @@ What happens on the MCP side, before anything reaches Studio:
 
 NEVER RAISE: every failure is {"ok": False, ...}.
 """
+import collections
 import functools
 import hashlib
 import http.client
@@ -405,7 +406,38 @@ def _rbx(op, timeout=None, **args):
         del ops[:-500]                     # a long session keeps only the recent ones; a call reads its own slice
     if isinstance(out, dict):
         _journal(op, args, out)
+        _note_undo_reach(op, args, out)
     return out if isinstance(out, dict) else {"ok": False, "error": "the daemon answered %r" % (out,)}
+
+
+# found 2026-11-29 (RB3089, Studio 0.748): a ScriptEditorService write leaves no undo waypoint, so rbx_undo right after
+# rbx_script_write undid the step BEFORE it - and when that step made the script, the script just written was gone.
+# The last bridge write is remembered here; rbx_undo refuses while it is a script write made outside a recording.
+_SCRIPT_WRITE_LAST = {}
+
+
+def _note_undo_reach(op, args, out):
+    """Keep _SCRIPT_WRITE_LAST: set by an answered script write (or a batch holding one), cleared by any other answered
+    write and by an undo or redo. Never raises."""
+    try:
+        if not isinstance(out, dict) or not out.get("ok"):
+            return
+        if op == "undo_end" or _OPEN_GROUPS:
+            # inside a recording the write is undone with the group (measured live: rbx_checkpoint restore's script
+            # write came back with one rbx_undo, RK201); the group's end is the step an undo takes
+            _SCRIPT_WRITE_LAST.clear()
+            return
+        if op == "script_write" or (op == "batch" and any(isinstance(x, dict) and x.get("op") == "script_write"
+                                                          for x in args.get("ops") or [])):
+            tgt = args.get("target") if op == "script_write" else next(
+                x.get("args", {}).get("target") for x in args["ops"] if isinstance(x, dict) and x.get("op") == "script_write")
+            _SCRIPT_WRITE_LAST.clear()
+            _SCRIPT_WRITE_LAST.update(target=tgt, op=op, at=time.time())
+        elif op in ("create", "clone", "destroy", "reparent", "set_props", "mesh_build", "voxels_write", "batch",
+                    "undo", "redo") or (op == "call" and args.get("readOnly") is not True):
+            _SCRIPT_WRITE_LAST.clear()
+    except Exception:  # noqa: BLE001 - bookkeeping never fails a call
+        pass
 
 
 def _journal(op, args, out):
@@ -606,7 +638,7 @@ def _sha(text):
 
 # ---------------------------------------------------------------- tools
 def rbx_status(request_id: str = None) -> dict:
-    "Roblox Studio: is the daemon up, is the MifBridge plugin connected, and which Studio and place - a nonce round trip through the plugin, the catalog's Studio stamp beside the plugin's, and the setup steps for whatever is missing. plugin.busy names the call the plugin is running now ({op, requestId, seconds, timeout}): a plugin running a long call (a play probe) does not poll and still reads connected, and a call sent meanwhile waits behind it (its answer says queuedBehind). plugin.requestStats (plugin 0.17.0) is the plugin's own HttpService use: requests in the last 60 s against its budget of 450, overruns Studio refused, and how often and how long it paced itself. builtInMcp says whether Roblox's own Studio MCP server is switched on (read from Studio's Assistant settings file) and the entry that adds it beside MifBridge. modeReport (plugin 0.17.4) says what the current safety mode refuses on THIS place - writes outside Workspace.MifScratch, scripts, terrain, client play probes, live data, uploads, Studio preferences - whether the place is bridge-launched, MifBridge's scratch place or published (a published scratch place loses its scratch treatment, RB1471), and for each refusal the one step that lifts it: rbx_set_mode when the person's policy lets the agent raise here, otherwise the person's click in the MifBridge panel. With request_id, what became of that call. playLock is the machine play-test lock read without joining it: held, the holder (pid, port, studioPid, nonce), heldSeconds, holderState and holderAlive, stale when a waiter would break it, and the waiters in arrival order with waitedSeconds and whether each is still live; nothing is written or removed. Read only."
+    "Roblox Studio: is the daemon up, is the MifBridge plugin connected, and which Studio and place - a nonce round trip through the plugin, the catalog's Studio stamp beside the plugin's, and the setup steps for whatever is missing. saved says when this Studio last saved its place to a local file (lastSavedAt, savedPath, read from Studio's own log: 'Saved to <path>', whoever saved it), the waypoint counts it logged closing places, and bridgeWritesSince {count, from} - this MCP process's writes after that save (from its start when the log holds none; a person's edits are not counted). pluginMismatch {plugin, built, older, step} names a connected plugin whose version is not the one this MCP side was built with (read from the plugin source shipped beside it), and daemonMismatch a daemon on older code that does not say; the daemon's first call after a hello carries the same pluginMismatch once. plugin.busy names the call the plugin is running now ({op, requestId, seconds, timeout}): a plugin running a long call (a play probe) does not poll and still reads connected, and a call sent meanwhile waits behind it (its answer says queuedBehind). plugin.requestStats (plugin 0.17.0) is the plugin's own HttpService use: requests in the last 60 s against its budget of 450, overruns Studio refused, and how often and how long it paced itself. builtInMcp says whether Roblox's own Studio MCP server is switched on (read from Studio's Assistant settings file) and the entry that adds it beside MifBridge. modeReport (plugin 0.17.4) says what the current safety mode refuses on THIS place - writes outside Workspace.MifScratch, scripts, terrain, client play probes, live data, uploads, Studio preferences - whether the place is bridge-launched, MifBridge's scratch place or published (a published scratch place loses its scratch treatment, RB1471), and for each refusal the one step that lifts it: rbx_set_mode when the person's policy lets the agent raise here, otherwise the person's click in the MifBridge panel. With request_id, what became of that call. playLock is the machine play-test lock read without joining it: held, the holder (pid, port, studioPid, nonce), heldSeconds, holderState and holderAlive, stale when a waiter would break it, and the waiters in arrival order with waitedSeconds and whether each is still live; nothing is written or removed. Read only."
     from mif_roblox import launch as L  # noqa: PLC0415 - the play lock is files on this machine, read only
     try:
         lock = L.play_lock_status()
@@ -642,6 +674,16 @@ def rbx_status(request_id: str = None) -> dict:
         except (OSError, ValueError) as exc:
             out["request"] = {"ok": False, "error": str(exc)}
     plugin = st.get("plugin") or {}
+    # N99: name a plugin that does not match the version this MCP side was built with, and a daemon on older code (its
+    # status carries no builtPlugin, so it never compares). Judged here too, since a stale daemon cannot judge itself.
+    mm = D.plugin_mismatch(plugin.get("plugin")) if plugin.get("plugin") else None
+    if mm:
+        out["pluginMismatch"] = mm
+    if plugin and "builtPlugin" not in plugin:
+        out["daemonMismatch"] = {"daemonPid": st.get("pid"), "built": D.built_plugin_version(),
+                                 "error": "the daemon on port %s runs older code than this MCP side (it does not say "
+                                          "which plugin it was built with): restart it so both sides run the same "
+                                          "MifBridge" % st.get("port")}
     if not plugin.get("connected"):
         out.update(ok=False, editorState="noPlugin", setup=setup_steps(),
                    error="the daemon is up but no MifBridge plugin is polling it")
@@ -655,12 +697,33 @@ def rbx_status(request_id: str = None) -> dict:
         out.update(ok=False, error="the plugin did not echo the nonce: %s" % (ping.get("error") or ping.get("nonce")))
         return out
     out["modeReport"] = mode_report(ping, D.read_policy())
+    out["saved"] = _saved_state(plugin.get("studioPid"))
     have, want = ping.get("studioVersion"), (cat.studio.get("version") if cat else None)
     out["catalogMatches"] = None if not (have and want) else have == want
     if out["catalogMatches"] is False:
         out["warning"] = ("the catalog is for Studio %s and this Studio is %s: a removed member answers member-missing, an "
                           "added one unknown-member until gen_catalog.py --studio-exe auto runs" % (want, have))
     return out
+
+
+def _saved_state(pid=None):
+    """rbx_status's saved, and rbx_close's check: when this port's Studio last saved its place to a local file, read from
+    its own log (launch.saves_from_log, RB2769), and bridgeWritesSince - the writes this process sent after that save
+    (domain_journal.writes_since), counted from the record's start when the log holds no save. A plugin has no unsaved
+    flag and GetCanUndo over-refuses after a save, so this is the bridge's own measure, not Studio's: a person's edit
+    is not in it."""
+    from mif_roblox import domain_journal as J  # noqa: PLC0415
+    from mif_roblox import launch as L  # noqa: PLC0415
+    pid = pid or _own_studio_pid()
+    if not pid:
+        return {"read": False, "why": "no Studio is known on port %d (no plugin has said hello)" % PORT,
+                "bridgeWritesSince": J.writes_since(None)}
+    sv = L.saves_from_log(pid)
+    sv["studioPid"] = pid
+    sv["bridgeWritesSince"] = J.writes_since(sv.get("lastSavedUtc"))
+    sv["note"] = ("bridgeWritesSince counts this MCP process's own writes after the last save in the log; a person's "
+                  "edits and other processes' writes are not in it")
+    return sv
 
 
 EDITOR_STATE = "editor state (selection_set, camera set, script tab open/close)"
@@ -1183,14 +1246,33 @@ def ends_group_on_raise(fn):
     return run
 
 
+# Sources this process read with rbx_script_read, by sha256, newest last: rbx_script_diff compares a script against one
+# of them (found 2026-11-29: diffing against "what I read before my edit" needed the old text kept somewhere). Bounded
+# by count and by total characters; the oldest go first.
+READ_SOURCES = collections.OrderedDict()
+READ_SOURCES_MAX = 64
+READ_SOURCES_CHARS = 8_000_000
+
+
+def _remember_source(sha, source, path):
+    if not isinstance(source, str) or not sha:
+        return
+    READ_SOURCES.pop(sha, None)
+    READ_SOURCES[sha] = {"source": source, "path": path, "at": time.time()}
+    while READ_SOURCES and (len(READ_SOURCES) > READ_SOURCES_MAX
+                            or sum(len(v["source"]) for v in READ_SOURCES.values()) > READ_SOURCES_CHARS):
+        READ_SOURCES.popitem(last=False)
+
+
 def rbx_script_read(target: Any) -> dict:
-    "Roblox Studio: a Script, LocalScript or ModuleScript's source as the script editor holds it, with its sha256 (pass that to rbx_script_write as expect_sha256). Read only."
+    "Roblox Studio: a Script, LocalScript or ModuleScript's source as the script editor holds it, with its sha256 (pass that to rbx_script_write as expect_sha256). This MCP server keeps the last 64 sources it read (8 MB at most) by sha256, so rbx_script_diff can compare the script with one of them later. Read only."
     parts, err = _target(target)
     if err:
         return err
     r = _rbx("script_read", target=parts)
     if r.get("ok"):
         r["sha256"] = _sha(r.get("source"))
+        _remember_source(r["sha256"], r.get("source"), parts)
     return r
 
 
@@ -1249,7 +1331,7 @@ def _package_refusal(parts):
 
 @_reports
 def rbx_script_write(target: Any, source: str, expect_sha256: str = None, allow_syntax_errors: bool = False) -> dict:
-    "Roblox Studio: replace a script's whole source in one undo step, through the script editor so an open tab is not overwritten later. Read back by sha256. With expect_sha256, refused unsent when the script changed since it was read. A script inside a package (a PackageLink on it or an ancestor) is refused read-only-document, its tab open or not. Source that does not compile is refused syntax before anything is sent, naming the line, column and Luau's message (checkedBy: the Luau analyzer on this machine, else MifBridge's lexer pass, which catches a line break inside a string and an unfinished long string or comment); allow_syntax_errors true writes a deliberately broken script."
+    "Roblox Studio: replace a script's whole source through the script editor so an open tab is not overwritten later. Studio's undo does not reach this write (measured on 0.748: it leaves no waypoint), so rbx_undo right after refuses script-write-not-undoable rather than undo the step before it; keep the earlier source (rbx_script_read) to put it back. Read back by sha256. With expect_sha256, refused unsent when the script changed since it was read. A script inside a package (a PackageLink on it or an ancestor) is refused read-only-document, its tab open or not. Source that does not compile is refused syntax before anything is sent, naming the line, column and Luau's message (checkedBy: the Luau analyzer on this machine, else MifBridge's lexer pass, which catches a line break inside a string and an unfinished long string or comment); allow_syntax_errors true writes a deliberately broken script."
     parts, err = _target(target)
     if err:
         return err
@@ -1464,6 +1546,38 @@ def _open_place_held(L, place_file, port, plugin):
                       % (int(port), pid, have, place_file))
 
 
+# found 2026-11-29 (RB3116, RB3137): a process that starts its own daemon reads the plugin not connected for a few
+# seconds while a Studio already on this port's place reconnects to it; launching then put a SECOND Studio on the same
+# place, and rbx_close refused both. Such a Studio is waited for instead, up to this long.
+PORT_REJOIN_SECONDS = 30
+
+
+def _port_place_studios(L, port, place_file=None):
+    """[(pid, place)] of running edit Studios whose command line's -localPlaceFile is this port's own place: its scratch
+    place, a file in places/<port>/ (a lane's marked copies), or the marked copy of place_file. Play-test processes and
+    Studios whose command line cannot be read are not counted: a guess never stops a launch."""
+    places = os.path.join(D.home(), "places")
+    norm = lambda p: os.path.normcase(os.path.abspath(p))  # noqa: E731
+    if int(port) == D.DEFAULT_PORT:
+        own_dir, want = None, {norm(os.path.join(places, "MifScratch.rbxlx"))}
+    else:
+        own_dir, want = norm(os.path.join(places, str(int(port)))), set()
+    if place_file:
+        want.add(norm(place_file))
+    out = []
+    for pid, _start in L.running():
+        args = L.CMD_ARGS(pid)
+        if not args or any(str(a).lower() == "-playtestsessionguid" for a in args):
+            continue
+        have = L._place_arg(args)
+        if not have:
+            continue
+        h = norm(have)
+        if h in want or (own_dir and os.path.dirname(h) in (own_dir, os.path.join(own_dir, "copies"))):
+            out.append((pid, have))
+    return out
+
+
 def _records_busy(fn):
     """rbx_launch and rbx_close: a launch-record lock another process kept for all of its wait (launch.RecordsBusy)
     answers refusedRule records-busy instead of raising out of the tool (found 2026-11-22)."""
@@ -1505,7 +1619,7 @@ def _undo_detach_on_refusal(fn):
 @_undo_detach_on_refusal
 def rbx_launch(place_file: str = None, wait_seconds: int = 120, baseplate: bool = True, port: int = None,
                open_original: bool = False, fresh: bool = False, detach_daemon: bool = False) -> dict:
-    "Roblox Studio: make sure the daemon is up and a Studio is connected to it. On the default port a running Studio is used, never a second one launched. On another port (a lane: this MCP server started with MIF_ROBLOX_PORT) a Studio already connected to that port's daemon is used; otherwise one is launched on MifBridge's scratch place for that port, which carries ServerStorage.MifBridgePort so the plugin (0.10.0 or later) connects to this daemon and no other. With place_file, that place is opened instead - and a person's file (anything outside MifBridge's own places folder) opens as a COPY in places/<port>/copies on every port, the default one too, so no save from that Studio can land on it (portMarker names the copy and the original); open_original true opens the person's file itself, and only then can rbx_place_save write it, naming it in place_file. Every copy carries ServerStorage.MifBridgeLaunched, so under the person's policy the agent may raise the mode there (rbx_set_mode); an original opened with open_original never does (launched says what was written). On a lane port it must reach this port's daemon, so a file without ServerStorage.MifBridgePort = port is opened as a copy in places/<port>/copies with the marker written in (the person's file is never written; portMarker says which); a binary .rbxl without it is opened the same way, as a binary copy with the IntValue added to its ServerStorage (portMarker binary true), and one the bridge cannot mark (a zstd chunk with no zstd in this Python, or an IntValue property of a type it cannot extend) is refused no-port-marker naming why. A launch that would take Studio past its instance-count warning is refused studio-instance-limit, naming the running Studios by pid. A marked copy already in places/<port>/copies that differs from a fresh copy of place_file is never written over (refusedRule copy-exists, naming both files and their times): it is the file a lane Studio had open, so it may hold saved work; open the copy itself as place_file, or pass fresh true to replace it. With place_file, a Studio already connected to this port is used only when its command line shows that place (or its marked copy) open, else refused other-place-open (naming what it has open) or place-unverified. A new Studio process is recorded as this launch's only when its command line holds the place and it is no play-test window; notTaken lists the others and why. The scratch place opens on TextChatService. Before a launch, Studio's Auto Recovery files of the bridge's scratch place (MifScratch_AutoRecovery_*) are moved to AutoSaves/Archived as Studio's Ignore names them (never deleted, never another place's); if Studio's Auto Recovery File Found dialog still shows in the Studio this call started, on the scratch place it is answered Ignore on that pid only, and on any other place it is left for the person; recovery says what was moved and done. When the launch records' lock stays held by another process past its wait, it answers refusedRule records-busy (lockFile), with spawnedPid and a warning when Studio was already started. Studio reuses the person's own sign-in; nothing here touches credentials. detach_daemon true (or MIF_ROBLOX_DETACHED_DAEMON=1 for any first call) starts this port's daemon as a process of its own - python -m mif_roblox.daemon --port N, detached, no window, its output in places/<port>/daemon.log - so it outlives the calling process and the next process drives the same Studio with no gap; its pid and start time are recorded in places/<port>/daemon.json, rbx_status names the host (daemon.host), rbx_close ends it by that pid with its Studio (only while that pid's start time and command line still match), and a launch refused after starting one ends it again (daemonStopped). By default the daemon runs inside the calling process, as before."
+    "Roblox Studio: make sure the daemon is up and a Studio is connected to it. On the default port a running Studio is used, never a second one launched. On another port (a lane: this MCP server started with MIF_ROBLOX_PORT) a Studio already connected to that port's daemon is used; otherwise one is launched on MifBridge's scratch place for that port, which carries ServerStorage.MifBridgePort so the plugin (0.10.0 or later) connects to this daemon and no other. With place_file, that place is opened instead - and a person's file (anything outside MifBridge's own places folder) opens as a COPY in places/<port>/copies on every port, the default one too, so no save from that Studio can land on it (portMarker names the copy and the original); open_original true opens the person's file itself, and only then can rbx_place_save write it, naming it in place_file. Every copy carries ServerStorage.MifBridgeLaunched, so under the person's policy the agent may raise the mode there (rbx_set_mode); an original opened with open_original never does (launched says what was written). On a lane port it must reach this port's daemon, so a file without ServerStorage.MifBridgePort = port is opened as a copy in places/<port>/copies with the marker written in (the person's file is never written; portMarker says which); a binary .rbxl without it is opened the same way, as a binary copy with the IntValue added to its ServerStorage (portMarker binary true), and one the bridge cannot mark (a zstd chunk with no zstd in this Python, or an IntValue property of a type it cannot extend) is refused no-port-marker naming why. A launch that would take Studio past its instance-count warning is refused studio-instance-limit, naming the running Studios by pid. A marked copy already in places/<port>/copies that differs from a fresh copy of place_file is never written over (refusedRule copy-exists, naming both files and their times): it is the file a lane Studio had open, so it may hold saved work; open the copy itself as place_file, or pass fresh true to replace it. With place_file, a Studio already connected to this port is used only when its command line shows that place (or its marked copy) open, else refused other-place-open (naming what it has open) or place-unverified. A new Studio process is recorded as this launch's only when its command line holds the place and it is no play-test window; notTaken lists the others and why. The scratch place opens on TextChatService. Before a launch, Studio's Auto Recovery files of the bridge's scratch place (MifScratch_AutoRecovery_*) are moved to AutoSaves/Archived as Studio's Ignore names them (never deleted, never another place's); if Studio's Auto Recovery File Found dialog still shows in the Studio this call started, on the scratch place it is answered Ignore on that pid only, and on any other place it is left for the person; recovery says what was moved and done. When the launch records' lock stays held by another process past its wait, it answers refusedRule records-busy (lockFile), with spawnedPid and a warning when Studio was already started. A running Studio that already has this port's own place open (its scratch place, a marked copy in places/<port>, or place_file) while its plugin is not connected yet - reconnecting to a daemon this process just started - is waited for, up to 30 s (rejoin says which pid and how long), and never joined by a second Studio on the same place; one that does not connect in that time is refused port-studio-unconnected, nothing launched. Studio reuses the person's own sign-in; nothing here touches credentials. detach_daemon true (or MIF_ROBLOX_DETACHED_DAEMON=1 for any first call) starts this port's daemon as a process of its own - python -m mif_roblox.daemon --port N, detached, no window, its output in places/<port>/daemon.log - so it outlives the calling process and the next process drives the same Studio with no gap; its pid and start time are recorded in places/<port>/daemon.json, rbx_status names the host (daemon.host), rbx_close ends it by that pid with its Studio (only while that pid's start time and command line still match), and a launch refused after starting one ends it again (daemonStopped). By default the daemon runs inside the calling process, as before."
     from mif_roblox import gen_catalog as G
     from mif_roblox import launch as L
     if not isinstance(wait_seconds, int) or isinstance(wait_seconds, bool) or not 5 <= wait_seconds <= 600:
@@ -1548,6 +1662,30 @@ def rbx_launch(place_file: str = None, wait_seconds: int = 120, baseplate: bool 
         held = _open_place_held(L, place_file, port, (ready.get("status") or {}).get("plugin") or {})
         if held:
             return dict(out, **held)
+    if studios and not connected:
+        mine = _port_place_studios(L, port, place_file)
+        if mine:
+            # one is already on this port's place and its plugin is reconnecting: wait for it, never launch a second
+            try:
+                since = (_http("GET", "/status")[1].get("plugin") or {}).get("sessionId")
+            except (OSError, ValueError):
+                since = None
+            st, waited = _wait_plugin(min(wait_seconds, PORT_REJOIN_SECONDS), since=since)
+            out["rejoin"] = {"studioPids": [p for p, _pl in mine], "places": sorted({pl for _p, pl in mine}),
+                             "waitedSeconds": waited, "connected": bool((st.get("plugin") or {}).get("connected"))}
+            if not out["rejoin"]["connected"]:
+                return dict(out, ok=False, ran=False, launched=False, refusedRule="port-studio-unconnected",
+                            error="a Studio (pid %s) already has this port's place open (%s) and its plugin did not "
+                                  "connect to port %d within %g s, so no second Studio was launched on the same place: "
+                                  "wait and call again, or close that Studio (rbx_close, or stop it by its pid)"
+                                  % (", ".join(str(p) for p, _pl in mine), ", ".join(out["rejoin"]["places"]),
+                                     int(port), waited))
+            connected = True
+            ready = dict(ready, status=st)
+            if place_file:
+                held = _open_place_held(L, place_file, port, st.get("plugin") or {})
+                if held:
+                    return dict(out, **held)
     if studios and connected:
         out.update(launched=False, studioPids=[p for p, _s in studios],
                    note="a Studio is already running: it is used, and no second one is launched" if port == D.DEFAULT_PORT
@@ -1666,11 +1804,16 @@ def rbx_set_mode(mode: str) -> dict:
 
 
 @_records_busy
-def rbx_close(discard: bool = False) -> dict:
-    "Roblox Studio: close the Studio that rbx_launch started - by its pid, never a Studio the person opened. On MifBridge's own scratch place (MifScratch.rbxlx in its places folder) it is ended without saving (nothing of the person's is in that file). The place is judged by what the Studio has open now, read from its plugin (placeName and PlaceId, openNow in the answer), not by the place it was launched on: another name, or a PlaceId above 0, is refused place-changed unless discard is true (a pid stop of a place opened from Roblox committed its unsaved edits, RB1968), and a scratch launch whose open place cannot be read (no plugin, or the plugin on this port answers for another Studio) is refused place-unread unless discard is true. On any other place, a marked copy of a person's place in places/<port>/copies included (it holds their content), it is refused unless discard is true: Studio's own close raises a Save changes? dialog even on an unchanged place (measured on 0.748), and the bridge never puts a dialog on the person's screen. Right before ending it, the Studio's command line is read again: one that does not hold the recorded place is refused not-ours-place and left running. When no launched Studio is found for this port it is refused not-ours, and the answer says why: records (each launch record read from recordFile, its pid, port and place, and taken or why not - not running, a reused pid, another port, still starting), droppedRecently (records dropped lately for this port: when, by which process, why) and running (every running Studio's pid, start and place from its command line). After its Studio exits, the Auto Recovery files of the place it had open, and no other place's, are moved to AutoSaves/Archived, so the next launch opens without Studio's recovery dialog: the scratch place's all, a marked copy's only those written while it ran, a place outside the places folder or one it only switched to none; nothing moves while another running Studio has, or may have, a place of that name open (other lanes' Studios on their own scratch places share the scratch name). recovery lists what moved and what was kept, and why. When the launch records' lock stays held by another process past its wait, it answers refusedRule records-busy (lockFile) instead of failing."
+def rbx_close(discard: bool = False, save: bool = False) -> dict:
+    "Roblox Studio: close the Studio that rbx_launch started - by its pid, never a Studio the person opened. On MifBridge's own scratch place (MifScratch.rbxlx in its places folder) it is ended without saving (nothing of the person's is in that file). The place is judged by what the Studio has open now, read from its plugin (placeName and PlaceId, openNow in the answer), not by the place it was launched on: another name, or a PlaceId above 0, is refused place-changed unless discard is true (a pid stop of a place opened from Roblox committed its unsaved edits, RB1968), and a scratch launch whose open place cannot be read (no plugin, or the plugin on this port answers for another Studio) is refused place-unread unless discard is true. On any other place, a marked copy of a person's place in places/<port>/copies included (it holds their content), it is refused unless discard is true: Studio's own close raises a Save changes? dialog even on an unchanged place (measured on 0.748), and the bridge never puts a dialog on the person's screen; when this process wrote to it since its last save (bridgeWritesSince, as rbx_status reads it) that refusal is unsaved-writes with the count. save true saves the open place to its own file first through rbx_place_save (its rules: the built-in Studio MCP server switched on, full mode, a marked copy or a named file; MifBridge's scratch place is never saved), refuses save-failed with that answer and closes nothing when it fails, refuses write-after-save when a write of this process landed after the save, and otherwise ends it with nothing lost (save in the answer); save and discard together are refused. Right before ending it, the Studio's command line is read again: one that does not hold the recorded place is refused not-ours-place and left running. When no launched Studio is found for this port it is refused not-ours, and the answer says why: records (each launch record read from recordFile, its pid, port and place, and taken or why not - not running, a reused pid, another port, still starting), droppedRecently (records dropped lately for this port: when, by which process, why) and running (every running Studio's pid, start and place from its command line). After its Studio exits, the Auto Recovery files of the place it had open, and no other place's, are moved to AutoSaves/Archived, so the next launch opens without Studio's recovery dialog: the scratch place's all, a marked copy's only those written while it ran, a place outside the places folder or one it only switched to none; nothing moves while another running Studio has, or may have, a place of that name open (other lanes' Studios on their own scratch places share the scratch name). recovery lists what moved and what was kept, and why. When the launch records' lock stays held by another process past its wait, it answers refusedRule records-busy (lockFile) instead of failing."
     from mif_roblox import launch as L
     if not isinstance(discard, bool):
         return {"ok": False, "ran": False, "error": "discard is true or false"}
+    if not isinstance(save, bool):
+        return {"ok": False, "ran": False, "error": "save is true or false"}
+    if save and discard:
+        return {"ok": False, "ran": False, "refusedRule": "save-and-discard",
+                "error": "save true keeps the place's changes and discard true drops them: pass one"}
     read = []
     mine = L.ours(PORT, explain=read)  # each lane closes only the Studio it launched for its own port
     if not mine:
@@ -1695,12 +1838,35 @@ def rbx_close(discard: bool = False) -> dict:
                          "(%s): nothing closed. Pass discard true to end it without saving, or let the person close it"
                          % (pid, now.get("why"))}
     scratch = recorded_scratch and not now.get("changed")
+    saved = None
+    if save:
+        # N112 (found 2026-11-26): a lane stopped a bridge Studio by pid to free the machine's Studio slot and lost a
+        # 66-minute build never saved. save true saves the open place to its own file first (rbx_place_save, the same
+        # rules and read-back), then checks no write of this process landed after that save, then ends it.
+        from mif_roblox.domain_anim_data import rbx_place_save  # noqa: PLC0415 - lazy: a tool of another domain
+        saved = rbx_place_save(confirm=True, use_builtin_mcp=True)
+        if not (isinstance(saved, dict) and saved.get("ok")):
+            return {"ok": False, "ran": False, "refusedRule": "save-failed", "pid": pid, "place": recorded,
+                    "openNow": now, "save": saved,
+                    "error": "save true: the place was not saved (%s), so nothing closed" % (
+                        (saved or {}).get("refusedRule") or (saved or {}).get("error"))}
+        after = _saved_state(pid)
+        if (after.get("bridgeWritesSince") or {}).get("count"):
+            return {"ok": False, "ran": False, "refusedRule": "write-after-save", "pid": pid, "place": recorded,
+                    "save": saved, "saved": after,
+                    "error": "a write of this process landed after the save: nothing closed. Save again, or close it "
+                             "with discard true"}
+        discard = True                   # saved and read back: ending it drops nothing
     if not discard and not scratch:
         # 2026-11-18, 0.748: WM_CLOSE on a freshly opened, unchanged file place (GetCanUndo false) still raised
         # "Save changes to MifScratch.rbxlx? Save / Don't Save / Cancel" on the person's screen. So there is no graceful
         # close: a place that is not ours is refused, whatever its undo state, until a person says discard.
-        return {"ok": False, "ran": False, "refusedRule": "would-prompt", "pid": pid, "place": recorded,
-                "canUndo": ping.get("canUndo"), "openNow": now,
+        sv = _saved_state(pid)
+        n = (sv.get("bridgeWritesSince") or {}).get("count") or 0
+        return {"ok": False, "ran": False, "refusedRule": "unsaved-writes" if n else "would-prompt", "pid": pid,
+                "place": recorded, "canUndo": ping.get("canUndo"), "openNow": now, "saved": sv,
+                **({"lose": "%d write(s) this process sent since %s would be lost: pass save true to keep them"
+                    % (n, sv["bridgeWritesSince"].get("from"))} if n else {}),
                 "error": "closing this Studio would put Studio's Save changes? dialog on the person's screen, and this place "
                          "is not MifBridge's scratch place: nothing closed. Pass discard true to end it without saving, "
                          "or let the person close it"}
@@ -1712,8 +1878,8 @@ def rbx_close(discard: bool = False) -> dict:
     if res.get("closed") and read_detached_daemon() is not None:
         # the detached daemon rbx_launch started for this lane goes with its Studio
         res["daemon"] = stop_detached_daemon()
-    return dict(res, ok=bool(res.get("closed")), pid=pid, place=recorded, openNow=now, discarded=True,
-                scratchPlace=scratch, error=None if res.get("closed") else res.get("error") or "Studio is still running")
+    return dict(res, ok=bool(res.get("closed")), pid=pid, place=recorded, openNow=now, discarded=not save,
+                scratchPlace=scratch, **({"save": saved} if save else {}), error=None if res.get("closed") else res.get("error") or "Studio is still running")
 
 
 def _open_place_now(pid, recorded):
@@ -2788,8 +2954,19 @@ def _query_page_facts(r, page):
                               "handle (or indexedPath), never by path" % r["ambiguous"])
 
 
-def rbx_undo() -> dict:
-    "Roblox Studio: step Studio's undo once and name the step (OnUndo's waypoint). In scratch mode only a MifBridge recording may be undone: a person's step is redone at once and refused not-bridge-undo. Nothing to undo answers nothingToUndo."
+def rbx_undo(past_script_write: bool = False) -> dict:
+    "Roblox Studio: step Studio's undo once and name the step (OnUndo's waypoint). In scratch mode only a MifBridge recording may be undone: a person's step is redone at once and refused not-bridge-undo. Nothing to undo answers nothingToUndo. Studio's undo does not reach a script editor write (measured on 0.748): while this server's last write was rbx_script_write (or a batch or scaffold holding one), an undo would skip it and undo the step BEFORE it - which, if that step made the script, destroys the script just written - so it is refused script-write-not-undoable, naming the script; to take a script write back, write the earlier source again (rbx_script_read before the edit, rbx_script_diff with its sha256, rbx_script_replace's own revert), or pass past_script_write true to undo that earlier step on purpose."
+    if not isinstance(past_script_write, bool):
+        return {"ok": False, "ran": False, "error": "past_script_write is true or false"}
+    if _SCRIPT_WRITE_LAST and not past_script_write:
+        tgt = _SCRIPT_WRITE_LAST.get("target")
+        return {"ok": False, "ran": False, "refusedRule": "script-write-not-undoable",
+                "lastWrite": {"op": _SCRIPT_WRITE_LAST.get("op"), "target": V.join_path(tgt) if isinstance(tgt, list)
+                              else tgt, "secondsAgo": round(time.time() - _SCRIPT_WRITE_LAST.get("at", time.time()), 1)},
+                "error": "the last write was a script editor write (%s), which Studio's undo does not reach: an undo now "
+                         "would undo the step before it instead. Write the earlier source back, or pass "
+                         "past_script_write true to undo that earlier step on purpose"
+                         % (V.join_path(tgt) if isinstance(tgt, list) else tgt)}
     return _rbx("undo")
 
 
@@ -4427,7 +4604,7 @@ _SCAFFOLD_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,40}$")
 
 
 def rbx_script_scaffold(name: str, with_function: bool = False, kind: str = "pair", prompt: str = "favorite") -> dict:
-    "Roblox Studio: scripts from MifBridge's fixed templates, one undo step, read back by path and sha256. kind pair (default): a server and client script pair joined by a RemoteEvent (and a RemoteFunction with with_function): ReplicatedStorage.<name>Event, ServerScriptService.<name>Server (RunContext Server) and StarterPlayer.StarterPlayerScripts.<name>Client (a LocalScript); the client fires hello, the server stores it on the remote's LastPayload attribute and acks; rbx_play_probe wait on '@LastPayload' proves the round trip. kind save: ServerScriptService.<name>Store, a ModuleScript of session-locked player saves (each load a session with its own id in the stored Lock; a save lands only over its own lock inside UpdateAsync and answers false otherwise; one write at a time per key, in order; a join waits LOCK_WAIT for another server's lock; a leave closes the profile at once, runs once, and keeps the profile on the server when every save fails, so a rejoin there takes it; flush for BindToClose waits for every save in flight; processReceipt keeps a grant and its receipt record together and answers PurchaseGranted only after the save holding them landed, NotProcessedYet for an absent player; a rewarded video ad's reward is one more receipt there, off until AD_PRODUCT (a developer product id) is set: adAvailable checks the daily cap and the cooldown, both counted in the saved record, then the AdService availability its client read and sent (GetAdAvailabilityNowAsync answers only a client, RB2947), showAd shows the ad from the server and pays nothing, and the receipt's grant and its count land in one save), with <name>Server wiring players, BindToClose, ProcessReceipt, the autosave and ReplicatedStorage.<name>AdRemote, which <name>AdClient asks before its button shows. Its test save slot is for the creator, whose account owns every pass: Store.setTestSlot(userId, on, fresh) writes only its own choice key, read once at the next join, and that session then uses a test key of its own (a new one for each fresh start) so the real save is never read or written, while Store.ownsPass answers false; the creator of a user-owned game, or TEST_SLOT_USERS, may use it. kind filtered_text: player-written text filtered on the server before anyone sees it or it is saved - <name>Text.submit(player, text) checks it is a string of 1 to MAX characters and the cooldown, filters it with the AUTHOR's user id (TextService:FilterStringAsync) and hands GetNonChatStringForBroadcastAsync's string to Text.apply; a filter that fails or errors refuses it, never shows it raw; <name>TextServer wires ReplicatedStorage.<name>TextRemote, and <name>TextClient sends a TextBox tagged <name>Input once on Enter, never per keystroke; its SelfTest runs a stand-in filter (Studio's own returns the text unchanged, RB3083), and rbx_text_filter_audit passes it. kind action: a server-checked action - the client names its target's id over ReplicatedStorage.<name>Remote, <name>Action checks the id names a live tagged target, its Health, reach plus lag allowance from the root to the target's surface, and the cooldown, spent on a miss too; one client hold loop for mouse, E, the gamepad's R2 and tagged buttons. With Action.GRID set (a table answering solid(x, y, z) over CELL-stud cells, for a game whose blocks are parts only where they touch air), the server also walks the line from the head to just inside the target in 0.2-stud steps and refuses a swing that meets another solid cell (no line of sight), or whose grid errors (line of sight unread). kind prompt_once: a favorite or notifications prompt (prompt) shown once per player when the server calls offer: never in the first 3 minutes or while a busy attribute is set, claimed and saved before the client is told, no API call when PlaceId is 0, GetFavoriteAsync in pcall. kind economy: <name>Clock, the one reader of game time (an offset a test moves, freeze for a soak, the daily reset hour and the week's first day), <name>Economy (income per second, timed boosts, offline pay at a share of the rate up to a cap, daily and weekly resets once per crossing; a tick pays income BEFORE the boosts count down, so a boost pays its whole length) and <name>EconomyServer ticking every player; its self-test is a time-warp soak: the clock held at a Sunday 20:00 UTC and stepped 10 s at a time for 8 h on a fake player, earnings against the closed form, each reset exactly once, the countdown-first order shown one tick short, offline pay and its cap. kind scenery: a tiled-texture scenery kit with no uploads - ReplicatedStorage.<name>Textures (pixel data as hex RRGGBBAA, which a build replaces), <name>Scenery (the tag convention: <name>Tex marks a part, <name>Tex=<id> its texture, <name>Top=<id> the top face's, <name>Tile=<studs> the tile; parse, decode, the average colour and an audit that fails a tagged id with no pixel data), <name>SceneryServer painting each part its texture's average colour and warning on missing ids, and <name>SceneryClient making one EditableImage per id and a Texture (Pixelated, StudsPerTileU/V the tile, ColorMapContent from Content.fromObject, RB2111) on every face but the bottom, reporting what it made over <name>SceneryReport. kind warps: rank-gated warps between separate islands - <name>Warps (AREAS and the rank each needs, islands under Workspace.<name>Islands each with an ArrivalPad; the server checks a real destination, a built area, the rank and a cooldown, then lands the character on the pad facing the area; islandGaps measures the sky between every pair of islands from their parts' extents against MIN_GAP 300), <name>WarpServer (the menu's RemoteFunction <name>WarpRemote and a ProximityPrompt on every part tagged <name>Portal with a WarpTo attribute) and <name>WarpClient (a menu that only colours what the player may not use). kind subscription: <name>Subscription, an entitlement that is Roblox's own answer - GetUserSubscriptionStatusAsync in pcall when a player joins, on Players.UserSubscriptionStatusChanged, after a purchase prompt closes and on a timer (RECHECK, or RETRY after a failed read, which is not subscribed); held for the session only and never saved; <name>SubscriptionServer wires it and the one RemoteFunction <name>SubscriptionRemote, over which <name>SubscriptionClient asks the server to prompt (never a subscriber, never after a failed read); SUBSCRIPTION_ID is a placeholder the person fills, and nothing is created or priced. The ad and subscription templates say in their comments which Roblox shapes they assume from documentation. kind analytics: <name>Analytics, the one server module that sends the game's events through AnalyticsService - an onboarding funnel from the ONBOARDING step list (LogOnboardingFunnelStepEvent, each step once per player and only as the next one), grant and spend, the currency's one source and sink functions, which run the caller's change first and send LogEconomyEvent with the ending balance only after it landed (transaction an Enum.AnalyticsEconomyTransactionType item), event for custom events looked up in the declared EVENTS table with up to 3 field values keyed Enum.AnalyticsCustomFieldKeys, and a budget of BUDGET_BASE + BUDGET_PER_PLAYER x players calls a 60 s window whose overflow is dropped and counted - with <name>AnalyticsServer sending the first step on join; its self-test puts a recorder in place of the service, so nothing is sent to Roblox. The limits it is written to (100 steps, 10 currency types, 100 custom event names, 3 custom fields, 120 + 20 x players requests a minute) are Roblox's documented ones as read on 2026-11-22, assumed and not measured; rbx_analytics_audit checks a game's scripts against the same. save, action, prompt_once, economy, scenery, warps, subscription and analytics each write a <name>...SelfTest script that does nothing unless MifBridge's probe marks the run; prove with rbx_play_probe self_test=<name> (the answer's prove line)."
+    "Roblox Studio: scripts from MifBridge's fixed templates, made in one undo recording (Studio's undo reaches the scripts' creation, not their source writes, so rbx_undo right after refuses script-write-not-undoable unless past_script_write true, which removes the made scripts), read back by path and sha256. kind pair (default): a server and client script pair joined by a RemoteEvent (and a RemoteFunction with with_function): ReplicatedStorage.<name>Event, ServerScriptService.<name>Server (RunContext Server) and StarterPlayer.StarterPlayerScripts.<name>Client (a LocalScript); the client fires hello, the server stores it on the remote's LastPayload attribute and acks; rbx_play_probe wait on '@LastPayload' proves the round trip. kind save: ServerScriptService.<name>Store, a ModuleScript of session-locked player saves (each load a session with its own id in the stored Lock; a save lands only over its own lock inside UpdateAsync and answers false otherwise; one write at a time per key, in order; a join waits LOCK_WAIT for another server's lock; a leave closes the profile at once, runs once, and keeps the profile on the server when every save fails, so a rejoin there takes it; flush for BindToClose waits for every save in flight; processReceipt keeps a grant and its receipt record together and answers PurchaseGranted only after the save holding them landed, NotProcessedYet for an absent player; a rewarded video ad's reward is one more receipt there, off until AD_PRODUCT (a developer product id) is set: adAvailable checks the daily cap and the cooldown, both counted in the saved record, then the AdService availability its client read and sent (GetAdAvailabilityNowAsync answers only a client, RB2947), showAd shows the ad from the server and pays nothing, and the receipt's grant and its count land in one save), with <name>Server wiring players, BindToClose, ProcessReceipt, the autosave and ReplicatedStorage.<name>AdRemote, which <name>AdClient asks before its button shows. Its test save slot is for the creator, whose account owns every pass: Store.setTestSlot(userId, on, fresh) writes only its own choice key, read once at the next join, and that session then uses a test key of its own (a new one for each fresh start) so the real save is never read or written, while Store.ownsPass answers false; the creator of a user-owned game, or TEST_SLOT_USERS, may use it. kind filtered_text: player-written text filtered on the server before anyone sees it or it is saved - <name>Text.submit(player, text) checks it is a string of 1 to MAX characters and the cooldown, filters it with the AUTHOR's user id (TextService:FilterStringAsync) and hands GetNonChatStringForBroadcastAsync's string to Text.apply; a filter that fails or errors refuses it, never shows it raw; <name>TextServer wires ReplicatedStorage.<name>TextRemote, and <name>TextClient sends a TextBox tagged <name>Input once on Enter, never per keystroke; its SelfTest runs a stand-in filter (Studio's own returns the text unchanged, RB3083), and rbx_text_filter_audit passes it. kind action: a server-checked action - the client names its target's id over ReplicatedStorage.<name>Remote, <name>Action checks the id names a live tagged target, its Health, reach plus lag allowance from the root to the target's surface, and the cooldown, spent on a miss too; one client hold loop for mouse, E, the gamepad's R2 and tagged buttons. With Action.GRID set (a table answering solid(x, y, z) over CELL-stud cells, for a game whose blocks are parts only where they touch air), the server also walks the line from the head to just inside the target in 0.2-stud steps and refuses a swing that meets another solid cell (no line of sight), or whose grid errors (line of sight unread). kind prompt_once: a favorite or notifications prompt (prompt) shown once per player when the server calls offer: never in the first 3 minutes or while a busy attribute is set, claimed and saved before the client is told, no API call when PlaceId is 0, GetFavoriteAsync in pcall. kind economy: <name>Clock, the one reader of game time (an offset a test moves, freeze for a soak, the daily reset hour and the week's first day), <name>Economy (income per second, timed boosts, offline pay at a share of the rate up to a cap, daily and weekly resets once per crossing; a tick pays income BEFORE the boosts count down, so a boost pays its whole length) and <name>EconomyServer ticking every player; its self-test is a time-warp soak: the clock held at a Sunday 20:00 UTC and stepped 10 s at a time for 8 h on a fake player, earnings against the closed form, each reset exactly once, the countdown-first order shown one tick short, offline pay and its cap. kind scenery: a tiled-texture scenery kit with no uploads - ReplicatedStorage.<name>Textures (pixel data as hex RRGGBBAA, which a build replaces), <name>Scenery (the tag convention: <name>Tex marks a part, <name>Tex=<id> its texture, <name>Top=<id> the top face's, <name>Tile=<studs> the tile; parse, decode, the average colour and an audit that fails a tagged id with no pixel data), <name>SceneryServer painting each part its texture's average colour and warning on missing ids, and <name>SceneryClient making one EditableImage per id and a Texture (Pixelated, StudsPerTileU/V the tile, ColorMapContent from Content.fromObject, RB2111) on every face but the bottom, reporting what it made over <name>SceneryReport. kind warps: rank-gated warps between separate islands - <name>Warps (AREAS and the rank each needs, islands under Workspace.<name>Islands each with an ArrivalPad; the server checks a real destination, a built area, the rank and a cooldown, then lands the character on the pad facing the area; islandGaps measures the sky between every pair of islands from their parts' extents against MIN_GAP 300), <name>WarpServer (the menu's RemoteFunction <name>WarpRemote and a ProximityPrompt on every part tagged <name>Portal with a WarpTo attribute) and <name>WarpClient (a menu that only colours what the player may not use). kind subscription: <name>Subscription, an entitlement that is Roblox's own answer - GetUserSubscriptionStatusAsync in pcall when a player joins, on Players.UserSubscriptionStatusChanged, after a purchase prompt closes and on a timer (RECHECK, or RETRY after a failed read, which is not subscribed); held for the session only and never saved; <name>SubscriptionServer wires it and the one RemoteFunction <name>SubscriptionRemote, over which <name>SubscriptionClient asks the server to prompt (never a subscriber, never after a failed read); SUBSCRIPTION_ID is a placeholder the person fills, and nothing is created or priced. The ad and subscription templates say in their comments which Roblox shapes they assume from documentation. kind analytics: <name>Analytics, the one server module that sends the game's events through AnalyticsService - an onboarding funnel from the ONBOARDING step list (LogOnboardingFunnelStepEvent, each step once per player and only as the next one), grant and spend, the currency's one source and sink functions, which run the caller's change first and send LogEconomyEvent with the ending balance only after it landed (transaction an Enum.AnalyticsEconomyTransactionType item), event for custom events looked up in the declared EVENTS table with up to 3 field values keyed Enum.AnalyticsCustomFieldKeys, and a budget of BUDGET_BASE + BUDGET_PER_PLAYER x players calls a 60 s window whose overflow is dropped and counted - with <name>AnalyticsServer sending the first step on join; its self-test puts a recorder in place of the service, so nothing is sent to Roblox. The limits it is written to (100 steps, 10 currency types, 100 custom event names, 3 custom fields, 120 + 20 x players requests a minute) are Roblox's documented ones as read on 2026-11-22, assumed and not measured; rbx_analytics_audit checks a game's scripts against the same. save, action, prompt_once, economy, scenery, warps, subscription and analytics each write a <name>...SelfTest script that does nothing unless MifBridge's probe marks the run; prove with rbx_play_probe self_test=<name> (the answer's prove line)."
     if not isinstance(name, str) or not _SCAFFOLD_NAME.match(name):
         return {"ok": False, "ran": False, "error": "name is letters, digits and _, starting with a letter"}
     if kind != "pair":
@@ -4956,7 +5133,7 @@ def rbx_material_variant(name: str, base_material: str, props: dict = None, over
 
 
 def rbx_model_from_meshes(name: str, meshes: list, parent: Any = "Workspace.MifScratch") -> dict:
-    "Roblox Studio: several meshes as one Model without uploading - meshes is a list of {name, vertices, triangles} with vertices in world space (studs, Roblox axes; Blender's X, Z, -Y). Each becomes an EditableMesh MeshPart placed at its own bounding-box centre under a Model whose WorldPivot is the meshes' combined centre. Read back: every part's faces and MeshSize, and Model:GetBoundingBox against the meshes' combined span within 0.01 stud."
+    "Roblox Studio: several meshes as one Model without uploading - meshes is a list of {name, vertices, triangles} with vertices in world space (studs, Roblox axes; Blender's (x, y, z) as (-x, z, y), the map of Studio's FBX import). Each becomes an EditableMesh MeshPart placed at its own bounding-box centre under a Model whose WorldPivot is the meshes' combined centre. Read back: every part's faces and MeshSize, and Model:GetBoundingBox against the meshes' combined span within 0.01 stud."
     if not isinstance(meshes, list) or not meshes:
         return {"ok": False, "ran": False, "error": "meshes is a list of {name, vertices, triangles}"}
     pparts, err = _target(parent, "parent")
@@ -6227,6 +6404,21 @@ def rbx_cage_inspect(target: Any) -> dict:
     return out
 
 
+def _join_late(names, g):
+    """A domain module's last line: join tools.TOOLS and PACK when that module finished loading AFTER tools.py did.
+    Imported first, a domain module loads tools.py (its own `from mif_roblox import tools`), whose star-import line then
+    finds the module half-made and takes none of its names (found 2026-11-29 for domain_level, RB3118; on 2026-12-02 five
+    more did the same). Imported through tools.py, as usual, TOOLS does not exist yet and this does nothing."""
+    tools_mod = sys.modules[__name__]
+    if not isinstance(vars(tools_mod).get("TOOLS"), dict):
+        return
+    for n in names:
+        if n not in TOOLS:
+            setattr(tools_mod, n, g[n])
+            TOOLS[n] = g[n]
+    PACK["tools"] = sorted(TOOLS)
+
+
 from mif_roblox.domain_scripts import *  # noqa: E402,F401,F403 - lane 2: scripts and diagnostics
 from mif_roblox.domain_release import *  # noqa: E402,F401,F403 - lane 2: release machinery, coverage
 from mif_roblox.domain_world import *  # noqa: E402,F401,F403 - batches 6 and 7
@@ -6259,6 +6451,11 @@ from mif_roblox.domain_store2 import *  # noqa: E402,F401,F403 - the Creator Sto
 from mif_roblox.domain_journal import *  # noqa: E402,F401,F403 - change control of the bridge's own writes: a change log with befores, and a revert
 from mif_roblox.domain_build import *  # noqa: E402,F401,F403 - larger builders: ragdolls, vehicles, user rigs, erosion, symbol renames
 from mif_roblox.domain_playtest import *  # noqa: E402,F401,F403 - play-test depth: stand-in bots and the teleport failure path
+from mif_roblox.domain_cloud2 import *  # noqa: E402,F401,F403 - Open Cloud reads with the person's key: data store backups and shapes, ordered stores, developer products, a cataloged GET
+from mif_roblox.domain_audit2 import *  # noqa: E402,F401,F403 - structural place audits: collisions, lights, unions, tools, prompts, attributes, counts, spawns, debug leftovers
+from mif_roblox.domain_setup import *  # noqa: E402,F401,F403 - cross-checks: badge and pass ids against the experience, a place's size, an FBX against its MeshParts
+from mif_roblox.domain_audit3 import *  # noqa: E402,F401,F403 - static reads of receipts, data store keys, teleports, leaderstats, screens and inputs
+from mif_roblox.domain_structure import *  # noqa: E402,F401,F403 - structure audits: humanoids, hazards, network ownership, seats; ambient sound zones
 
 TOOLS = {name: fn for name, fn in sorted(globals().items()) if name.startswith("rbx_") and callable(fn)}
 

@@ -288,7 +288,98 @@ def op_mesh_distance(params):
 
 # --------------------------------------------------------------------------------------------- deformation_stretch
 
-_STRETCH_KEYS = ("object", "frames", "regions", "action", "threshold", "percentiles", "worst", "allowSimulation")
+_STRETCH_KEYS = ("object", "frames", "regions", "action", "threshold", "percentiles", "worst", "allowSimulation", "area",
+                 "pattern")
+# STARTING VALUES TO CONFIRM BY MEASUREMENT (spec "Extend bl_deformation_stretch: a post-sim area-strain check",
+# 2026-11-29): fullness comes from the cut, not from stretch. None is a citation.
+AREA_STRAIN_RULE = {"middleHalfPct": [-2.0, 1.5], "p5AtLeastPct": -12.0, "p95AtMostPct": 4.0, "totalWithinPct": 2.0}
+
+
+def _poly_area(pts):
+    # In Python floats, relative to the first corner (2026-12-03): mathutils Vectors are single precision, and crossing
+    # absolute positions loses more digits away from the origin - a -10 % face read -10.002 % (OI3I123) once this 3D
+    # area was really the one in use (a second, 2D _poly_area had replaced it for the whole module).
+    q = [(float(p[0]), float(p[1]), float(p[2]) if len(p) > 2 else 0.0) for p in pts]
+    ox, oy, oz = q[0]
+    nx = ny = nz = 0.0
+    for i in range(1, len(q) - 1):
+        ax, ay, az = q[i][0] - ox, q[i][1] - oy, q[i][2] - oz
+        bx, by, bz = q[i + 1][0] - ox, q[i + 1][1] - oy, q[i + 1][2] - oz
+        nx += ay * bz - az * by
+        ny += az * bx - ax * bz
+        nz += ax * by - ay * bx
+    return (nx * nx + ny * ny + nz * nz) ** 0.5 / 2.0
+
+
+def _pattern_rest_areas(obj, pattern_name, polys):
+    """Each of obj's faces' rest area read off a flat pattern object by UV: the face's own UV area times the
+    world-area-per-UV-area of the pattern face its UV centre lies on (both objects' active UV layers)."""
+    from mathutils.bvhtree import BVHTree   # noqa: PLC0415
+    pat = get_object(pattern_name, want_mesh=True)
+    pm = pat.data
+    for o, m in ((obj, obj.data), (pat, pm)):
+        if m.uv_layers.active is None:
+            raise MifOpError("'%s' has no UV layer, so its faces cannot be matched to the pattern by UV. NOTHING was "
+                             "read." % o.name)
+    puv = pm.uv_layers.active.data
+    pts, tris, dens = [], [], []
+    pmw = pat.matrix_world
+    for poly in pm.polygons:
+        uvs = [Vector((puv[li].uv.x, puv[li].uv.y, 0.0)) for li in poly.loop_indices]
+        a_uv = _poly_area(uvs)
+        a_w = _poly_area([pmw @ pm.vertices[v].co for v in poly.vertices])
+        base = len(pts)
+        pts.extend(uvs)
+        tris.append(list(range(base, base + len(uvs))))
+        dens.append(a_w / a_uv if a_uv > 1e-14 else None)
+    tree = BVHTree.FromPolygons(pts, tris)
+    ouv = obj.data.uv_layers.active.data
+    out, missed = [], 0
+    for poly in obj.data.polygons:
+        uvs = [Vector((ouv[li].uv.x, ouv[li].uv.y, 0.0)) for li in poly.loop_indices]
+        c = sum(uvs, Vector()) / len(uvs)
+        hit = tree.find_nearest(c)
+        d = dens[hit[2]] if hit[0] is not None else None
+        if d is None or hit[3] > 1e-4:
+            missed += 1
+            out.append(None)
+        else:
+            out.append(_poly_area(uvs) * d)
+    return out, missed, pat.name
+
+
+def _area_strain_row(f, strain, areas, rest_total, polys, rest, pcts):
+    vals = sorted(v for v in strain if v is not None)
+    row = {"frame": f, "faces": len(vals)}
+    for p in pcts:
+        row["p%s" % (int(p) if float(p).is_integer() else p)] = round(percentile(vals, p), 4)
+    row["min"], row["max"] = round(vals[0], 4), round(vals[-1], 4)
+    total = sum(a for a, s_ in zip(areas, strain) if s_ is not None)
+    row["drapeArea"] = round(total, 6)
+    row["totalStrainPct"] = round(100.0 * (total / rest_total - 1.0), 4)
+    rule = AREA_STRAIN_RULE
+    flag = [i for i, v in enumerate(strain) if v is not None and (v < rule["p5AtLeastPct"] or v > rule["p95AtMostPct"])]
+    row["flaggedFaces"] = len(flag)
+    if flag:
+        cs = [sum((rest[v] for v in polys[i]), Vector()) / len(polys[i]) for i in flag]
+        row["flaggedBox"] = [[round(min(c[k] for c in cs), 5) for k in range(3)],
+                             [round(max(c[k] for c in cs), 5) for k in range(3)]]
+    fnd = []
+    p5, p25, p75, p95 = (percentile(vals, q) for q in (5, 25, 75, 95))
+    lo, hi = rule["middleHalfPct"]
+    if p25 < lo or p75 > hi:
+        fnd.append("the middle half (p25 %.2f %%, p75 %.2f %%) is outside %g..%g %%" % (p25, p75, lo, hi))
+    if p5 < rule["p5AtLeastPct"]:
+        fnd.append("p5 %.2f %% is below %g %% - compressed past a gather or a belt's share (%d faces flagged)"
+                   % (p5, rule["p5AtLeastPct"], len(flag)))
+    if p95 > rule["p95AtMostPct"]:
+        fnd.append("p95 %.2f %% is above %g %% - the cloth is stretched" % (p95, rule["p95AtMostPct"]))
+    if abs(row["totalStrainPct"]) > rule["totalWithinPct"]:
+        fnd.append("the drape's area is %.2f %% off the pattern's, past %g %% - fullness comes from the cut, not from "
+                   "stretch" % (row["totalStrainPct"], rule["totalWithinPct"]))
+    row["findings"] = fnd
+    row["pass"] = not fnd
+    return row
 
 
 def _top_weights(obj, vi, n=3):
@@ -318,6 +409,17 @@ def op_deformation_stretch(params):
     back. A frame change steps live simulations, so allowSimulation is asked as for every frame-moving op. Refused: a
     modifier that changes the mesh's topology (edges would not match their rest), no frames, more than 500 frames, a
     region with no edge.
+
+    AREA STRAIN (2026-12-02, spec "Extend bl_deformation_stretch: a post-sim area-strain check"): edge length says
+    nothing about a simulated drape that keeps its edges but shrinks or swells its faces. area: true adds areaStrain:
+    per frame, each face's evaluated area against its rest area as a percentage, p5/p25/p50/p75/p95 (or the percentiles
+    asked, with p5, p25, p75 and p95 always among them), min, max, the drape's total area against the rest total, the
+    faces past the p5 floor or the p95 ceiling (flaggedFaces, and their rest-space box) and findings. The rest is the
+    base mesh, or pattern: a flat pattern object matched by UV - each face's UV area times the pattern's world area per
+    UV area where its UV centre lies (both active UV layers; a face whose UV centre misses the pattern is left out and
+    counted). Rule, STARTING VALUES TO CONFIRM BY MEASUREMENT (none is a citation): the middle half (p25..p75) within
+    -2..+1.5 %, p5 no lower than -12 % (only where gathered or belted), p95 no higher than +4 %, the total within 2 % of
+    the pattern - fullness comes from the cut, not from stretch. A finding, never a refusal.
     """
     reject_unknown(params, _STRETCH_KEYS, "deformation_stretch")
     obj = get_object(take(params, "object", required=True, kind=str), want_mesh=True)
@@ -342,6 +444,11 @@ def op_deformation_stretch(params):
     for name, spec in (regions_raw or {}).items():
         test, desc = parse_region({"region": spec})
         regions.append((str(name), test, desc, spec))
+    pattern_name = take(params, "pattern", default=None, kind=str)
+    want_area = take_bool(params, "area", default=pattern_name is not None)
+    if pattern_name is not None and not want_area:
+        raise MifOpError("pattern is the rest of the area-strain check; it means nothing with area false. NOTHING was "
+                         "read.")
     act_name = take(params, "action", default=None, kind=str)
     rig = next((m.object for m in obj.modifiers if m.type == "ARMATURE" and m.object is not None), None)
     action = None
@@ -384,6 +491,22 @@ def op_deformation_stretch(params):
                          "the topology, so no edge can be set against its rest length. Measure before that modifier "
                          "(its show_viewport off) or apply it. NOTHING was read."
                          % (obj.name, counts[0], counts[1], len(me.vertices), len(edges)))
+    area_pcts = sorted(set(pcts) | {5.0, 25.0, 50.0, 75.0, 95.0})
+    polys = [tuple(p.vertices) for p in me.polygons] if want_area else []
+    rest_area, area_missed, area_rest_from = [], 0, "base mesh"
+    if want_area:
+        if not polys:
+            raise MifOpError("'%s' has no faces, so there is no area to measure. NOTHING was read." % obj.name)
+        if pattern_name is not None:
+            rest_area, area_missed, pname = _pattern_rest_areas(obj, pattern_name, polys)
+            area_rest_from = "pattern '%s' matched by UV" % pname
+            if area_missed == len(polys):
+                raise MifOpError("no face of '%s' has its UV centre on the pattern's UVs - they are not the same "
+                                 "layout. NOTHING was read." % obj.name)
+        else:
+            rest_area = [_poly_area([rest[v] for v in pv]) for pv in polys]
+        rest_area = [a if (a is not None and a > 1e-14) else None for a in rest_area]
+    area_rows = []
     sim = simulation_guard(params, frames, "deformation_stretch", tail="NOTHING was read, and the frame did not move.")
 
     sc = bpy.context.scene
@@ -424,6 +547,11 @@ def op_deformation_stretch(params):
             if n_worst:
                 tops = sorted(range(len(edges)), key=lambda i: ratio[i], reverse=True)[:n_worst]
                 worst.extend((ratio[i], f, i) for i in tops)
+            if want_area:
+                areas = [_poly_area([pos[v] for v in pv]) for pv in polys]
+                strain = [(100.0 * (a / r - 1.0)) if r is not None else None for a, r in zip(areas, rest_area)]
+                area_rows.append(_area_strain_row(f, strain, areas, sum(r for r in rest_area if r is not None),
+                                                  polys, rest, area_pcts))
     finally:
         if action is not None:
             rig.animation_data.action = old_action
@@ -452,6 +580,13 @@ def op_deformation_stretch(params):
         out["framesSkipped"] = skipped
         out["framesSkippedNote"] = ("at these frames a modifier changed the mesh's topology, so no edge could be set "
                                     "against its rest length; they are left out.")
+    if want_area:
+        out["areaStrain"] = {"rest": area_rest_from, "restArea": round(sum(r for r in rest_area if r is not None), 6),
+                             "faces": len(polys), "facesUnmatched": sum(1 for r in rest_area if r is None),
+                             "units": "percent of rest area", "perFrame": area_rows,
+                             "pass": all(r["pass"] for r in area_rows),
+                             "rule": dict(AREA_STRAIN_RULE, note="starting values to confirm by measurement, none is "
+                                                                 "a citation")}
     out.update(sim)
     return out
 
@@ -1956,6 +2091,303 @@ def op_gather_loop(params):
     if apply:
         out["after"] = mesh_counts(obj)
         out.update(shared_data_note(obj))
+    return out
+
+
+# --------------------------------------------------------------------------------------------- hem folds
+
+# STARTING VALUES TO CONFIRM BY MEASUREMENT (spec "garment checks and construction", 2026-11-29): none is a citation.
+HEM_RULE = {"clothFoldsPerMetre": [2.0, 4.0], "clothAmplitudeMm": [20.0, 40.0], "flatBelowFoldsPerMetre": 1.5,
+            "flatBelowAmplitudeMm": 10.0, "crumpledAboveFoldsPerMetre": 5.0, "bandedFoldsPerMetre": [3.0, 4.0],
+            "bandedAmplitudeMm": [9.0, 15.0]}
+TAKE_UP_BANDS = {"CAPE": (1.7, 2.9), "CLOAK": (1.7, 2.9), "FLARED": (1.7, 2.9), "STRAIGHT": (0.95, 1.10)}
+_HEM_FLOOR = 0.0005        # a residual inside +-0.5 mm is no side of the baseline (hysteresis against noise)
+
+
+def _solve3(m, b):
+    a = [row[:] for row in m]
+    v = list(b)
+    for c in range(3):
+        p = max(range(c, 3), key=lambda r: abs(a[r][c]))
+        a[c], a[p] = a[p], a[c]
+        v[c], v[p] = v[p], v[c]
+        if abs(a[c][c]) < 1e-300:
+            return None
+        for r in range(3):
+            if r != c:
+                f = a[r][c] / a[c][c]
+                for k in range(3):
+                    a[r][k] -= f * a[c][k]
+                v[r] -= f * v[c]
+    return [v[i] / a[i][i] for i in range(3)]
+
+
+def _arc(pts, closed):
+    n = len(pts)
+    seg = [math.dist(pts[i], pts[(i + 1) % n]) for i in range(n if closed else n - 1)]
+    s = [0.0]
+    for d in seg[:n - 1]:
+        s.append(s[-1] + d)
+    return s, sum(seg)
+
+
+def _hem_residuals(pts, closed, span):
+    """Per vertex of a plan polyline [(x, y)]: its signed offset from a least-squares quadratic through the vertices
+    within +-span/2 of it along the line (in the frame of that stretch's chord), and the unit normal it is measured
+    along. The quadratic takes out the hem's own plan curve, so a round hem is not counted as a fold."""
+    n = len(pts)
+    s, length = _arc(pts, closed)
+    half = span / 2.0
+    res, nrm = [], []
+    for i in range(n):
+        near = []
+        for j in range(n):
+            ds = s[j] - s[i]
+            if closed:
+                ds = (ds + length / 2.0) % length - length / 2.0
+            if abs(ds) <= half:
+                near.append((ds, j))
+        near.sort()
+        a, b = pts[near[0][1]], pts[near[-1][1]]
+        tx, ty = b[0] - a[0], b[1] - a[1]
+        tl = math.hypot(tx, ty)
+        sol = None
+        if tl > 1e-12 and len(near) >= 5:
+            tx, ty = tx / tl, ty / tl
+            px, py = pts[i]
+            xs, ys = [], []
+            for _, j in near:
+                dx, dy = pts[j][0] - px, pts[j][1] - py
+                xs.append(dx * tx + dy * ty)
+                ys.append(-dx * ty + dy * tx)
+            sm = [sum(x ** k for x in xs) for k in range(5)]
+            sy = [sum(y * x ** k for x, y in zip(xs, ys)) for k in range(3)]
+            sol = _solve3([[sm[0], sm[1], sm[2]], [sm[1], sm[2], sm[3]], [sm[2], sm[3], sm[4]]], sy)
+        if sol is None:
+            res.append(0.0)
+            nrm.append((0.0, 0.0))
+        else:
+            res.append(-sol[0])
+            nrm.append((-ty, tx))
+    return s, length, res, nrm
+
+
+def _hem_lobes(res, closed):
+    """The extreme vertex of each run of same-signed residuals past the floor, in order."""
+    idx = [i for i in range(len(res)) if abs(res[i]) > _HEM_FLOOR]
+    if not idx:
+        return []
+    lobes, cur = [], [idx[0]]
+    for i in idx[1:]:
+        if (res[i] > 0) == (res[cur[-1]] > 0):
+            cur.append(i)
+        else:
+            lobes.append(cur)
+            cur = [i]
+    lobes.append(cur)
+    if closed and len(lobes) > 1 and (res[lobes[0][0]] > 0) == (res[lobes[-1][0]] > 0):
+        lobes[0] = lobes[-1] + lobes[0]
+        lobes.pop()
+    return [max(lb, key=lambda i: abs(res[i])) for lb in lobes]
+
+
+def _chord_depth(p, a, b):
+    tx, ty = b[0] - a[0], b[1] - a[1]
+    tl = math.hypot(tx, ty)
+    if tl < 1e-12:
+        return None
+    return abs((p[0] - a[0]) * ty - (p[1] - a[1]) * tx) / tl
+
+
+def hem_folds(pts, closed, window=0.45, banded=False):
+    """Fold count and in/out amplitude of a hem polyline in plan [(x, y)] (world units = metres).
+
+    Folds: the vertices' offsets from a quadratic baseline fitted over 2 x window along the hem (_hem_residuals) change
+    side once per half fold; folds per metre are counted against the baseline's own length (the hem with its folds
+    taken out). Amplitude: each fold crest's depth from the chord joining the two crests either side of it is 2 x the
+    amplitude, plus the plan curve's sagitta on one side and minus it on the other, so a crest and its neighbour
+    averaged and halved cancel the curve: amplitude = (d_k + d_k+1) / 4. A fold longer than about the 2 x window
+    baseline span reads as the hem's plan shape, not as a fold. Measured on sine hems by hand (2026-12-02): 3, 4 and
+    6 folds/m read within 0.05/m and 1 mm on a 4 m ring."""
+    span = 2.0 * window
+    s, _length, res, nrm = _hem_residuals(pts, closed, span)
+    n = len(pts)
+    base = [(pts[i][0] - res[i] * nrm[i][0], pts[i][1] - res[i] * nrm[i][1]) for i in range(n)]
+    _bs, base_len = _arc(base, closed)
+    ex = _hem_lobes(res, closed)
+    m = len(ex)
+    depth = {}
+    if m >= 3:
+        for k in (range(m) if closed else range(1, m - 1)):
+            d = _chord_depth(pts[ex[k]], pts[ex[k - 1]], pts[ex[(k + 1) % m]])
+            if d is not None:
+                depth[k] = d
+    amp_at = {}                                  # crest k -> its paired amplitude (metres)
+    for k in depth:
+        k2 = (k + 1) % m if closed else k + 1
+        if k2 in depth:
+            amp_at[k] = (depth[k] + depth[k2]) / 4.0
+        elif (k - 1) % m in depth if closed else (k - 1) in depth:
+            amp_at[k] = (depth[k] + depth[(k - 1) % m if closed else k - 1]) / 4.0
+    folds = m / 2.0
+    per_m = folds / base_len if base_len > 1e-9 else 0.0
+    amps = sorted(amp_at.values())
+    overall = amps[len(amps) // 2] if amps else 0.0
+    windows = []
+    start = 0.0
+    total = s[-1] + (math.dist(pts[-1], pts[0]) if closed else 0.0)
+    while start < total - 1e-9 and len(windows) < 2000:
+        inside = [k for k in range(m) if start <= s[ex[k]] < start + window]
+        wa = [amp_at[k] for k in inside if k in amp_at]
+        windows.append({"from": round(start, 4), "to": round(min(start + window, total), 4), "crests": len(inside),
+                        "amplitudeMm": round(1000.0 * sum(wa) / len(wa), 2) if wa else None})
+        if start + window >= total:
+            break
+        start += window / 2.0
+    pm, amm = per_m, 1000.0 * overall
+    rule = HEM_RULE
+    findings = []
+    if banded and rule["bandedFoldsPerMetre"][0] <= pm <= rule["bandedFoldsPerMetre"][1] \
+            and rule["bandedAmplitudeMm"][0] <= amm <= rule["bandedAmplitudeMm"][1]:
+        verdict = "banded"
+    elif pm < rule["flatBelowFoldsPerMetre"] or amm < rule["flatBelowAmplitudeMm"]:
+        verdict = "flat"
+        findings.append("flat: %.2f folds/m at %.1f mm - a hanging hem reads as cloth at %g-%g folds/m and %g-%g mm"
+                        % (pm, amm, rule["clothFoldsPerMetre"][0], rule["clothFoldsPerMetre"][1],
+                           rule["clothAmplitudeMm"][0], rule["clothAmplitudeMm"][1]))
+    elif pm > rule["crumpledAboveFoldsPerMetre"]:
+        verdict = "crumpled"
+        findings.append("crumpled: %.2f folds/m is above %g" % (pm, rule["crumpledAboveFoldsPerMetre"]))
+    elif rule["clothFoldsPerMetre"][0] <= pm <= rule["clothFoldsPerMetre"][1] \
+            and rule["clothAmplitudeMm"][0] <= amm <= rule["clothAmplitudeMm"][1]:
+        verdict = "cloth"
+    else:
+        verdict = "between"
+        findings.append("between: %.2f folds/m at %.1f mm is neither flagged nor in the cloth band" % (pm, amm))
+    return {"folds": round(folds, 1), "foldsPerMetre": round(pm, 3), "baselineLength": round(base_len, 4),
+            "amplitude": round(overall, 5), "amplitudeMm": round(amm, 2), "measuredCrests": len(amps),
+            "windows": windows, "verdict": verdict, "findings": findings}
+
+
+def take_up(pts, closed):
+    """(plan hem length, plan envelope length): the envelope is the convex outline of the hem's plan points - for an
+    open run, that outline less the chord between the run's two ends."""
+    from mathutils.geometry import convex_hull_2d   # noqa: PLC0415
+    _s, hem_len = _arc(pts, closed)
+    hull = convex_hull_2d([Vector(p) for p in pts])
+    env = sum(math.dist(pts[hull[i]], pts[hull[(i + 1) % len(hull)]]) for i in range(len(hull)))
+    if not closed:
+        env -= math.dist(pts[0], pts[-1])
+    return hem_len, env
+
+
+def hem_points(obj, spec, evaluated=True, below=None, key="loop"):
+    """A hem picked as build_rib picks a rim -> ([(x, y)] world plan points relative to the object's origin, closed,
+    [vertex indices], 3D length). below: keep only the loop's vertices at or under that world height, which must be one
+    run (a cape's hem is the low run of its single boundary)."""
+    from .ops_mesh import _world_bmesh, _world_matrix_or_refuse   # noqa: PLC0415
+    mw = _world_matrix_or_refuse(obj, "hem_fold_report")
+    shift = mw.translation.copy()
+    bm = _world_bmesh(obj, evaluated, shift)
+    try:
+        order = _pick_rim(bm, obj, spec, shift, key)
+        cos = [v.co.copy() for v in order]
+        idx = [v.index for v in order]
+    finally:
+        bm.free()
+    closed = True
+    if below is not None:
+        zb = below - shift.z
+        keep = [c.z <= zb + 1e-9 for c in cos]
+        if not any(keep):
+            raise MifOpError("no vertex of the loop is at or under below=%g. NOTHING was measured." % below)
+        if not all(keep):
+            n = len(cos)
+            start = next(i for i in range(n) if keep[i] and not keep[i - 1])
+            run = []
+            i = start
+            while keep[i % n] and len(run) < n:
+                run.append(i % n)
+                i += 1
+            if sum(keep) != len(run):
+                raise MifOpError("the loop's vertices under below=%g are %d separate runs, not one hem; raise or lower "
+                                 "below. NOTHING was measured." % (below, sum(1 for i in range(n) if keep[i] and not keep[i - 1])))
+            cos = [cos[i] for i in run]
+            idx = [idx[i] for i in run]
+            closed = False
+    if len(cos) < 8:
+        raise MifOpError("the hem has %d vertices; folds need at least 8 (16 or more per fold reads the shape). "
+                         "NOTHING was measured." % len(cos))
+    seg = range(len(cos) if closed else len(cos) - 1)
+    len3 = sum((cos[(i + 1) % len(cos)] - cos[i]).length for i in seg)
+    return [(c.x, c.y) for c in cos], closed, idx, len3
+
+
+_HEM_KEYS = ("object", "loop", "window", "banded", "kind", "evaluated", "below")
+
+
+def op_hem_fold_report(params):
+    """Measure the folds along a garment's hem loop, and its take-up against its plan envelope.
+
+    THE GAP (spec "New op bl_hem_fold_report", 2026-11-29; built 2026-12-02): nothing measured an existing hem -
+    build_rib reports fullness and amplitude only for the frill it builds, from its own parameters, and garment_reshape's
+    fold count is an input.
+
+    loop picks the hem as build_rib picks a rim ({near: [x,y,z]} world, {vertex}, {edge} or {index} in mesh_quality
+    boundaryLoops' order; may be left out when the mesh has one open boundary). below (world height) keeps only the
+    loop's vertices at or under it, as one run - a cape's hem is the low run of its one boundary. evaluated (default
+    true) reads the mesh with its modifiers (a cloth sim's frame); false reads the base mesh. The hem is measured in
+    plan (projected on the world floor plane): a hanging hem's folds go in and out horizontally.
+
+    Folds: per metre of the baseline (the hem with its folds taken out by a quadratic fitted over 2 x window), and the
+    in/out amplitude as half a crest's depth from the chord over its two neighbouring crests, a crest and the next
+    averaged so the hem's plan curve cancels - overall (the median) and per sliding window (default 0.45 m, stepping
+    half a window). A fold longer than about 2 x window reads as plan shape, not as a fold.
+
+    Verdict, STARTING VALUES TO CONFIRM BY MEASUREMENT (spec; none is a citation): a free-hanging hem reads as cloth at
+    2-4 folds/m and 20-40 mm; under 1.5 folds/m or under 10 mm is `flat`; above 5 folds/m `crumpled`; banded: true (a
+    hem finished with a band or rib) expects 9-15 mm at 3-4 folds/m and reads `banded` inside that, not flat; anything
+    else reads `between`. The reply carries the rule it used (rule).
+
+    takeUp: the hem's plan length over the length of its plan envelope (its convex outline; an open run's outline less
+    the chord between its ends). kind CAPE, CLOAK or FLARED expects about 1.7-2.9, STRAIGHT (a straight banded hem)
+    about 0.95-1.10 - starting values; outside the band is a finding, never a refusal. Each garment generator that
+    makes a hem names this op as its follow-up check.
+
+    Refused before reading: no or an ambiguous loop, fewer than 8 hem vertices, below that keeps nothing or keeps
+    several runs, window outside 0.05-5, an unknown kind.
+    """
+    reject_unknown(params, _HEM_KEYS, "hem_fold_report")
+    obj = get_object(take(params, "object", required=True, kind=str), want_mesh=True)
+    window = take_float(params, "window", default=0.45)
+    if not (math.isfinite(window) and 0.05 <= window <= 5.0):
+        raise MifOpError("window must be 0.05-5 (world units along the hem), got %r. NOTHING was measured." % window)
+    banded = take_bool(params, "banded", default=False)
+    kind = take(params, "kind", default=None, kind=str)
+    if kind is not None:
+        kind = kind.upper()
+        if kind not in TAKE_UP_BANDS:
+            raise MifOpError("kind must be one of %s, got %r. NOTHING was measured." % (sorted(TAKE_UP_BANDS), kind))
+    evaluated = take_bool(params, "evaluated", default=True)
+    below = take_float(params, "below", default=None)
+    pts, closed, idx, len3 = hem_points(obj, params.get("loop"), evaluated, below)
+    out = {"ok": True, "object": obj.name, "evaluated": evaluated,
+           "hem": {"vertices": len(pts), "closed": closed, "length": round(len3, 4), "firstVertex": idx[0],
+                   "lastVertex": idx[-1]},
+           "window": window, "banded": banded}
+    out.update(hem_folds(pts, closed, window, banded))
+    out["rule"] = dict(HEM_RULE, note="starting values to confirm by measurement, none is a citation")
+    plan_len, env = take_up(pts, closed)
+    tu = {"ratio": round(plan_len / env, 4) if env > 1e-9 else None, "hemPlanLength": round(plan_len, 4),
+          "envelopeLength": round(env, 4), "kind": kind}
+    if kind is not None and tu["ratio"] is not None:
+        lo, hi = TAKE_UP_BANDS[kind]
+        tu["band"] = [lo, hi]
+        if not lo <= tu["ratio"] <= hi:
+            tu["finding"] = ("take-up %.3f is outside %g-%g for kind %s (starting values to confirm by measurement)"
+                             % (tu["ratio"], lo, hi, kind))
+            out["findings"].append(tu["finding"])
+    out["takeUp"] = tu
     return out
 
 
@@ -5008,7 +5440,7 @@ def op_transfer_by_uv(params):
 
 _LOFT_KEYS = ("body", "armature", "rings", "segments", "ease", "offset", "edgeLength", "evaluated", "name",
               "collection", "takeOverName", "garment", "easeTable", "axis", "center", "limb", "maxWidthRatio",
-              "limbClip")
+              "limbClip", "targets", "cast", "hull", "profile", "opening", "thickness", "creaseHem", "hem", "mode", "last")
 _RIM_KEYS = {"roll", "flare", "thickness"}
 
 # MEASURED EASE TABLES, by garment and body region: a ring's ease (garment perimeter / body perimeter - 1 in the plane
@@ -5395,19 +5827,23 @@ def _ray_hit(dx, dy, ax, ay, bx, by):
     return t
 
 
-def _lg_cast(section, c, n, ux, angles, e, o, intersect_line_line_2d):
+def _lg_cast(section, c, n, ux, angles, e, o, intersect_line_line_2d, outermost=False, counts=None):
     """(garment ring, body points, rays missed): along each angle (0 on ux) in the plane (c, n), the first crossing of
-    the body's section from c, times 1 + e plus o."""
+    the body's section from c (outermost: the last), times 1 + e plus o. counts, a list, gets the crossings each ray met."""
     uy = n.cross(ux)
     segs = [((a - c).dot(ux), (a - c).dot(uy), (b - c).dot(ux), (b - c).dot(uy)) for a, b in section]
     ring, body_pts, missed = [], [], 0
     for ang in angles:
         d = (math.cos(ang), math.sin(ang))
-        best = None
+        best, hits = None, 0
         for ax, ay, bx, by in segs:
             r = _ray_hit(d[0], d[1], ax, ay, bx, by)
-            if r is not None and (best is None or r < best):
-                best = r
+            if r is not None:
+                hits += 1
+                if best is None or (r > best if outermost else r < best):
+                    best = r
+        if counts is not None:
+            counts.append(hits)
         if best is None:
             missed += 1
             continue
@@ -5415,6 +5851,441 @@ def _lg_cast(section, c, n, ux, angles, e, o, intersect_line_line_2d):
         body_pts.append(c + dirw * best)
         ring.append(c + dirw * (best * (1.0 + e) + o))
     return ring, body_pts, missed
+
+
+def _hull2d(pts):
+    """The convex hull of 2D points [(x, y)], counter-clockwise (monotone chain)."""
+    p = sorted(set(pts))
+    if len(p) < 3:
+        return p
+
+    def cross(o, a, b):
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+    lo, hi = [], []
+    for q in p:
+        while len(lo) >= 2 and cross(lo[-2], lo[-1], q) <= 0:
+            lo.pop()
+        lo.append(q)
+    for q in reversed(p):
+        while len(hi) >= 2 and cross(hi[-2], hi[-1], q) <= 0:
+            hi.pop()
+        hi.append(q)
+    return lo[:-1] + hi[:-1]
+
+
+def _area2d(poly):
+    return 0.5 * abs(sum(poly[i - 1][0] * poly[i][1] - poly[i][0] * poly[i - 1][1] for i in range(len(poly))))
+
+
+def _lg_hull_ring(ring, c, n, ux, angles):
+    """(ring replaced by its convex hull in the ring's plane, resampled on the same angles from c; hull area added) -
+    cloth bridges a hollow (between the legs, under the bust) instead of following it in."""
+    uy = n.cross(ux)
+    flat = [((p - c).dot(ux), (p - c).dot(uy)) for p in ring]
+    hull = _hull2d(flat)
+    if len(hull) < 3:
+        return ring, 0.0
+    out = []
+    for ang, p in zip(angles, ring):
+        dx, dy = math.cos(ang), math.sin(ang)
+        best = None
+        for i in range(len(hull)):
+            ax, ay = hull[i - 1]
+            bx, by = hull[i]
+            r = _ray_hit(dx, dy, ax, ay, bx, by)
+            if r is not None and (best is None or r > best):
+                best = r
+        out.append(p if best is None else c + (ux * dx + uy * dy) * best)
+    return out, _area2d(hull) - _area2d(flat)
+
+
+_PROFILE_MODES = ("DRAPE", "TAUT", "NONE")
+
+
+def _lg_profiles(raw, nrings, tail):
+    """[(from ring, to ring, mode)] from profile: a mode for the whole loft, or [{from, to, mode}] ring ranges."""
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        raw = [{"from": 0, "to": nrings - 1, "mode": raw}]
+    if not isinstance(raw, (list, tuple)) or not raw:
+        raise MifOpError("profile is DRAPE, TAUT or NONE, or [{from, to, mode}] ring ranges, got %r. %s" % (raw, tail))
+    out = []
+    for k, r in enumerate(raw):
+        if not isinstance(r, dict) or set(r) - {"from", "to", "mode"} or "mode" not in r:
+            raise MifOpError("profile[%d] is {from, to, mode}, got %r. %s" % (k, r, tail))
+        mode = str(r["mode"]).upper()
+        if mode not in _PROFILE_MODES:
+            raise MifOpError("profile[%d].mode is DRAPE, TAUT or NONE, got %r. %s" % (k, r["mode"], tail))
+        a = finite_int(r.get("from", 0), "profile[%d].from" % k)
+        b = finite_int(r.get("to", nrings - 1), "profile[%d].to" % k)
+        if not (0 <= a < nrings and 0 <= b < nrings) or a == b:
+            raise MifOpError("profile[%d]: from and to are two different ring indices 0-%d, got %r and %r. %s"
+                             % (k, nrings - 1, a, b, tail))
+        out.append((a, b, mode))
+    return out
+
+
+def _upper_concave(xs, ys):
+    """The concave majorant of (xs ascending, ys) evaluated at xs: the upper hull, linear between its corners."""
+    hull = []
+    for p in zip(xs, ys):
+        while len(hull) >= 2 and ((hull[-1][0] - hull[-2][0]) * (p[1] - hull[-2][1])
+                                  - (hull[-1][1] - hull[-2][1]) * (p[0] - hull[-2][0])) >= 0:
+            hull.pop()
+        hull.append(p)
+    out, j = [], 0
+    for x in xs:
+        while j < len(hull) - 2 and hull[j + 1][0] < x:
+            j += 1
+        (x0, y0), (x1, y1) = hull[j], hull[min(j + 1, len(hull) - 1)]
+        out.append(y0 if x1 == x0 else y0 + (y1 - y0) * (x - x0) / (x1 - x0))
+    return out
+
+
+def _lg_apply_profiles(full, cents, ring_rows, profiles):
+    """Each profile range's DRAPE (per column, a running max of the radius from the range's widest row toward `to`) or
+    TAUT (per column, the concave majorant of radius over length), radii from each row's centre. Reply rows."""
+    reply = []
+    for a, b, mode in profiles:
+        ra, rb = ring_rows[a], ring_rows[b]
+        rows = list(range(ra, rb + 1)) if ra < rb else list(range(ra, rb - 1, -1))
+        if mode == "NONE":
+            reply.append({"from": a, "to": b, "mode": mode, "verticesMoved": 0, "maxPush": 0.0})
+            continue
+        seg = len(full[0])
+        rad = {j: [(p - cents[j]).length for p in full[j]] for j in rows}
+        new = {j: list(rad[j]) for j in rows}
+        if mode == "DRAPE":
+            wide = max(rows, key=lambda j: sum(rad[j]))
+            run = rows[rows.index(wide):]
+            for s in range(seg):
+                for j0, j1 in zip(run, run[1:]):
+                    new[j1][s] = max(new[j1][s], new[j0][s])
+        else:
+            pos, acc = [0.0], 0.0
+            for j0, j1 in zip(rows, rows[1:]):
+                acc += (cents[j1] - cents[j0]).length
+                pos.append(acc)
+            for s in range(seg):
+                maj = _upper_concave(pos, [rad[j][s] for j in rows])
+                for j, m in zip(rows, maj):
+                    new[j][s] = max(new[j][s], m)
+        moved, push = 0, 0.0
+        for j in rows:
+            for s in range(seg):
+                d = new[j][s] - rad[j][s]
+                if d > 1e-9 and rad[j][s] > 1e-12:
+                    full[j][s] = cents[j] + (full[j][s] - cents[j]) * (new[j][s] / rad[j][s])
+                    moved += 1
+                    push = max(push, d)
+        reply.append({"from": a, "to": b, "mode": mode, "verticesMoved": moved, "maxPush": round(push, 6)})
+    return reply
+
+
+def _lg_hem(raw, segments, tail):
+    """Per-column hem heights from hem [[angleDeg, height], ...] (linear between, round the circle), or None."""
+    if raw is None:
+        return None
+    if not isinstance(raw, (list, tuple)) or not raw or not all(isinstance(x, (list, tuple)) and len(x) == 2
+                                                                for x in raw):
+        raise MifOpError("hem is [[angleDeg, height], ...] (a length added to the last ring's column at that angle, "
+                         "negative shortens), got %r. %s" % (raw, tail))
+    pts = sorted(((finite_float(a, "hem angle") % 360.0, finite_float(h, "hem height")) for a, h in raw))
+    out = []
+    for s in range(segments):
+        a = 360.0 * s / segments
+        if len(pts) == 1:
+            out.append(pts[0][1])
+            continue
+        hi = next((i for i, p in enumerate(pts) if p[0] >= a), 0)
+        lo = hi - 1
+        a0, h0 = pts[lo]
+        a1, h1 = pts[hi]
+        span = (a1 - a0) % 360.0 or 360.0
+        out.append(h0 + (h1 - h0) * (((a - a0) % 360.0) / span))
+    return out
+
+
+def _lg_apply_hem(full, heights, step, tail):
+    """Lengthen (or shorten) each column at its last row by its hem height, re-spacing the column's last span (4 rows'
+    length, or twice the height) along its own polyline - extended straight past the end - so rows never cross."""
+    nr = len(full)
+    if nr < 2:
+        return 0.0
+    big = 0.0
+    for s, h in enumerate(heights):
+        if abs(h) < 1e-12:
+            continue
+        col = [full[j][s] for j in range(nr)]
+        cum = [0.0]
+        for p, q in zip(col, col[1:]):
+            cum.append(cum[-1] + (q - p).length)
+        total = cum[-1]
+        span = max(4.0 * step, 2.0 * abs(h))
+        if -h >= total * 0.9 or span >= total:
+            span = min(span, total)
+            if -h >= span * 0.9:
+                raise MifOpError("hem at column %d shortens it by %g, past its own length %g. %s"
+                                 % (s, -h, total, tail))
+        start = total - span
+        end_dir = (col[-1] - col[-2]).normalized()
+
+        def at(x, col=col, cum=cum, total=total, end_dir=end_dir):
+            if x >= total:
+                return col[-1] + end_dir * (x - total)
+            i = max(1, bisect.bisect_left(cum, x))
+            t = (x - cum[i - 1]) / ((cum[i] - cum[i - 1]) or 1.0)
+            return col[i - 1].lerp(col[i], t)
+        for j in range(nr):
+            if cum[j] > start:
+                x = start + (cum[j] - start) * (span + h) / span
+                full[j][s] = at(x)
+        big = max(big, abs(h))
+    return big
+
+
+def _lg_open(raw, nrings, tail):
+    """(fromDeg, toDeg, from ring, to ring) from open {fromAngle, toAngle, from, to}, or None."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict) or set(raw) - {"fromAngle", "toAngle", "from", "to"} or \
+            "fromAngle" not in raw or "toAngle" not in raw:
+        raise MifOpError("opening is {fromAngle, toAngle (degrees round the ring, 0 on the ring's x), from, to (ring "
+                         "indices, default the whole loft)}, got %r. %s" % (raw, tail))
+    a0 = finite_float(raw["fromAngle"], "opening.fromAngle") % 360.0
+    a1 = finite_float(raw["toAngle"], "opening.toAngle") % 360.0
+    if abs(a1 - a0) < 1e-9:
+        raise MifOpError("opening.fromAngle and opening.toAngle are the same angle - no opening. %s" % tail)
+    r0 = finite_int(raw.get("from", 0), "opening.from")
+    r1 = finite_int(raw.get("to", nrings - 1), "opening.to")
+    if not (0 <= r0 < nrings and 0 <= r1 < nrings) or r0 == r1:
+        raise MifOpError("opening.from and opening.to are two different ring indices 0-%d. %s" % (nrings - 1, tail))
+    return a0, a1, min(r0, r1), max(r0, r1)
+
+
+def _lg_targets(params, body, evaluated, tail):
+    """The other objects whose sections join the body's (targets), each a mesh, none the body itself."""
+    raw = params.get("targets")
+    if raw is None:
+        return []
+    if not isinstance(raw, (list, tuple)) or not raw or not all(isinstance(x, str) for x in raw):
+        raise MifOpError("targets is a list of mesh object names cast at with the body as one surface, got %r. %s"
+                         % (raw, tail))
+    out = []
+    for nm in raw:
+        o = get_object(nm, want_mesh=True)
+        if o.name == body.name or o in out:
+            raise MifOpError("targets lists '%s' twice (the body is always cast at). %s" % (nm, tail))
+        out.append(o)
+    return out
+
+
+_LAST_KEYS = ("body", "mode", "foot", "toeBox", "heel", "soleThickness", "collar", "segments", "ease", "evaluated",
+              "name", "collection", "takeOverName", "shaft", "ground", "stations")
+
+
+def _superellipse(cx, cz, hw, hh, expo, segments, side, up, base):
+    """A ring of `segments` points round (cx lateral, cz up) - half-width hw, half-height hh, exponent expo (2 an ellipse,
+    higher boxier) - in the plane through `base` spanned by side and up; angle 0 on +side."""
+    out = []
+    for s in range(segments):
+        a = 2.0 * math.pi * s / segments
+        c, sn = math.cos(a), math.sin(a)
+        x = hw * math.copysign(abs(c) ** (2.0 / expo), c)
+        z = hh * math.copysign(abs(sn) ** (2.0 / expo), sn)
+        out.append(base + side * (cx + x) + up * (cz + z))
+    return out
+
+
+def _loft_last(params):
+    """mode LAST: a boot's last shell along the foot, its sole and block heel (build_sole) and, with shaft, the shaft up
+    the calf (a limb loft) - one call. See op_loft_garment's docstring."""
+    reject_unknown(params, _LAST_KEYS, "loft_garment mode LAST")
+    tail = "NOTHING was created."
+    body = get_object(take(params, "body", required=True, kind=str), want_mesh=True)
+    foot = params.get("foot")
+    if not isinstance(foot, dict) or set(foot) != {"from", "to"}:
+        raise MifOpError("mode LAST needs foot {from: heel point, to: toe point} (world), got %r. %s" % (foot, tail))
+    a = Vector(finite_floats(list(foot["from"]), "foot.from"))
+    b = Vector(finite_floats(list(foot["to"]), "foot.to"))
+    up = Vector((0.0, 0.0, 1.0))
+    f = (b - a) - up * (b - a).dot(up)
+    flen = f.length
+    if len(a) != 3 or len(b) != 3 or flen < 1e-4:
+        raise MifOpError("foot.from and foot.to are two points [x, y, z] apart seen from above. %s" % tail)
+    f.normalize()
+    side = f.cross(up).normalized()
+    tb = params.get("toeBox") or {}
+    hl = params.get("heel") or {}
+    if not isinstance(tb, dict) or set(tb) - {"height", "round"} or not isinstance(hl, dict) or \
+            set(hl) - {"height", "depth"}:
+        raise MifOpError("toeBox is {height, round} and heel {height, depth}. %s" % tail)
+    try:
+        toe_h = finite_float(tb.get("height", 0.06 * flen / 0.26), "toeBox.height")
+        rnd = finite_float(tb.get("round", 0.6), "toeBox.round")
+        heel_h = finite_float(hl.get("height", 0.0), "heel.height")
+        heel_d = finite_float(hl.get("depth", 0.25 * flen), "heel.depth")
+        sole = take_float(params, "soleThickness", default=0.012)
+        collar = take_float(params, "collar", default=0.35 * flen)
+        ease = take_float(params, "ease", default=0.08)
+        segments = take_int(params, "segments", default=32)
+        nst = take_int(params, "stations", default=10)
+        ground = take_float(params, "ground", default=None)
+    except MifOpError as exc:
+        raise MifOpError("%s %s" % (str(exc).rstrip("."), tail))
+    if not (toe_h > 0 and 0.0 <= rnd <= 1.0 and heel_h >= 0 and 0 < heel_d < flen and sole > 0 and collar > 0
+            and ease > -1 and 8 <= segments <= 256 and segments % 4 == 0 and 3 <= nst <= 64):
+        raise MifOpError("LAST: toeBox.height above 0, toeBox.round 0-1, heel.height 0 or more, heel.depth above 0 and "
+                         "under the foot's length (%.4g), soleThickness and collar above 0, ease above -1, segments "
+                         "8-256 in fours, stations 3-64. %s" % (flen, tail))
+    shaft = params.get("shaft")
+    if shaft is not None and (not isinstance(shaft, dict) or "to" not in shaft or set(shaft) - {"to", "ease", "rings"}):
+        raise MifOpError("shaft is {to: [x, y, z] (the top of the shaft, world), ease, rings (limb ats, default [0, 0.5, "
+                         "1])}. %s" % tail)
+    shaft_ats = None
+    if shaft is not None:
+        rings = shaft.get("rings") or [0.0, 0.5, 1.0]
+        if not isinstance(rings, (list, tuple)):
+            raise MifOpError("shaft.rings is a list of limb ats, got %r. %s" % (rings, tail))
+        try:
+            shaft_ats = finite_floats(list(rings), "shaft.rings")
+        except MifOpError as exc:
+            raise MifOpError("%s %s" % (str(exc).rstrip("."), tail))
+    bm = evaluated_world(body, evaluated=take_bool(params, "evaluated", default=True))
+    try:
+        if ground is None:
+            near = [v.co.z for v in bm.verts
+                    if abs((v.co - a).dot(side)) < 0.5 * flen and -0.2 * flen < (v.co - a).dot(f) < 1.2 * flen
+                    and v.co.z < a.z + collar]
+            if not near:
+                raise MifOpError("no part of '%s' lies along the foot - check foot.from and foot.to. %s"
+                                 % (body.name, tail))
+            ground = min(near)
+        top_cap = ground + collar
+        stations, rings = [], []
+        expo = 2.0 + 4.0 * (1.0 - rnd)
+        for k in range(nst):
+            t = 0.03 + 0.94 * k / (nst - 1)
+            p = a + (b - a) * t
+            p = p - up * (p - a).dot(up)
+            pts = [q for s0 in _lg_section(bm, p, f) for q in s0 if q.z <= top_cap]
+            if len(pts) < 3:
+                raise MifOpError("station %d (%.2f along the foot) cuts no foot under the collar (z %.4g) - is the foot "
+                                 "line on the foot? %s" % (k, t, top_cap, tail))
+            lat = [(q - p).dot(side) for q in pts]
+            lo, hi = min(lat), max(lat)
+            top = max(q.z for q in pts)
+            if t > 0.6:
+                top = max(top, ground + toe_h * min(1.0, (t - 0.6) / 0.25))
+            bottom = ground + sole
+            hw = 0.5 * (hi - lo) * (1.0 + ease)
+            hh = max(0.5 * (top - bottom) * (1.0 + ease), 1e-4)
+            cz = bottom - ground + hh
+            base = p - up * (p.z - ground)
+            rings.append(_superellipse(0.5 * (lo + hi), cz, hw, hh, expo, segments, side, up, base))
+            stations.append({"at": round(t, 4), "width": round(hi - lo, 6), "top": round(top - ground, 6)})
+    finally:
+        bm.free()
+    # the toe: three rings rounding in over a radius of round x the last ring's half-height, then a cap
+    lastc = sum(rings[-1], Vector()) / segments
+    rr = max(rnd, 0.15) * max((q - lastc).length for q in rings[-1]) * 0.6
+    toe_ring = rings[-1]
+    for th in (35.0, 65.0, 85.0):
+        r = math.radians(th)
+        rings.append([lastc + f * (rr * math.sin(r)) + (q - lastc) * math.cos(r) for q in toe_ring])
+    verts = [list(q) for r in rings for q in r]
+    faces, uvs = [], []
+    for r in range(len(rings) - 1):
+        for s in range(segments):
+            s2 = (s + 1) % segments
+            faces.append([r * segments + s, r * segments + s2, (r + 1) * segments + s2, (r + 1) * segments + s])
+            uvs.append([[s / segments, r], [(s + 1) / segments, r], [(s + 1) / segments, r + 1], [s / segments, r + 1]])
+    last = (len(rings) - 1) * segments
+    disc = [[0.5 + 0.5 * math.cos(2 * math.pi * s / segments), 0.5 + 0.5 * math.sin(2 * math.pi * s / segments)]
+            for s in range(segments)]
+    faces.append([last + s for s in range(segments)])     # the toe's cap
+    uvs.append(disc)
+    faces.append(list(range(segments))[::-1])            # the heel's back: closed, the shaft rises over it
+    uvs.append(disc[::-1])
+    vol = 0.0
+    for fc in faces:
+        o = Vector(verts[fc[0]])
+        for k in range(1, len(fc) - 1):
+            vol += o.dot(Vector(verts[fc[k]]).cross(Vector(verts[fc[k + 1]])))
+    if vol < 0:
+        faces = [list(reversed(fc)) for fc in faces]
+        uvs = [list(reversed(u)) for u in uvs]
+    from .ops_create import op_create_mesh   # noqa: PLC0415
+    name = params.get("name") or body.name + "_last"
+    sub = {"name": name, "vertices": verts, "faces": faces, "uvs": {"UVMap": uvs}}
+    for kk in _PLACE_KEYS[1:]:
+        if params.get(kk) is not None:
+            sub[kk] = params[kk]
+    upper = op_create_mesh(sub)
+    made = [upper.get("name")]
+    try:
+        sole_p = {"body": body.name, "foot": {"heel": list(a), "toe": list(b)}, "thickness": sole,
+                  "ground": ground, "name": name + "_sole"}
+        if heel_h > 0:
+            sole_p.update(heelThickness=sole + heel_h, heelLength=heel_d)
+        if params.get("collection") is not None:
+            sole_p["collection"] = params["collection"]
+        sole_r = op_build_sole(sole_p)
+        made.append(sole_r.get("name"))
+        shaft_r = None
+        if shaft is not None:
+            top = Vector(finite_floats(list(shaft["to"]), "shaft.to"))
+            start = a + up * (ground + collar * 0.9 - a.z)
+            shaft_r = op_loft_garment({"body": body.name, "limb": {"from": list(start), "to": list(top)},
+                                       "rings": [{"at": x} for x in shaft_ats], "segments": segments,
+                                       "ease": shaft.get("ease", ease), "name": name + "_shaft",
+                                       **({"collection": params["collection"]} if params.get("collection") else {})})
+            made.append(shaft_r.get("name"))
+    except Exception:
+        remove_objects([bpy.data.objects[n] for n in made if n and n in bpy.data.objects])
+        raise
+    return {"ok": True, "op": "loft_garment", "mode": "LAST", "name": upper.get("name"), "upper": upper,
+            "sole": sole_r, "shaft": shaft_r, "ground": round(ground, 6), "stations": stations,
+            "toeBox": {"height": toe_h, "round": rnd, "exponent": round(expo, 4)},
+            "heel": {"height": heel_h, "depth": heel_d} if heel_h > 0 else None, "soleThickness": sole,
+            "collar": collar}
+
+
+def _lg_finish_shell(obj, thickness, crease, hem_verts, tail):
+    """Solidify the made garment inward by thickness (bmesh solidify, normals made to face out first) and crease the hem
+    loop's edges on both walls (crease, 0-1). Reply {thickness, facesAdded, creasedEdges}."""
+    from .ops_mesh import _edge_mark   # noqa: PLC0415 - the cross-version crease layer
+    me = obj.data
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(me)
+        bm.verts.ensure_lookup_table()
+        hem = set(hem_verts)
+        if crease:
+            # the layer first: adding a layer re-allocates the edges, and an edge read before it is gone (measured on
+            # 5.0.1: "BMesh data of type BMEdge has been removed")
+            _get, put = _edge_mark(bm, "CREASE", True)
+            for e in bm.edges:
+                if e.verts[0].index in hem and e.verts[1].index in hem:
+                    put(e, crease)
+        f0 = len(bm.faces)
+        if thickness:
+            bm.normal_update()
+            cen = sum((v.co for v in bm.verts), Vector()) / max(1, len(bm.verts))
+            out = sum(1 if f.normal.dot(f.calc_center_median() - cen) > 0 else -1 for f in bm.faces)
+            if out < 0:
+                bmesh.ops.reverse_faces(bm, faces=bm.faces[:])
+                bm.normal_update()
+            bmesh.ops.solidify(bm, geom=bm.faces[:], thickness=float(thickness))
+        bm.to_mesh(me)
+        added = len(bm.faces) - f0
+    finally:
+        bm.free()
+    me.update()
+    from .ops_mesh import _mesh_mark_count   # noqa: PLC0415
+    return {"thickness": thickness, "facesAdded": added,
+            "creasedEdges": _mesh_mark_count(me, "CREASE") if crease else 0}
 
 
 def _lg_row(pb, at, c, e, o, body_pts, ring):
@@ -5768,6 +6639,30 @@ def op_loft_garment(params):
     shell; the reply's rims say each end's outer radius. Refused: a rim on a middle ring, two rims with different
     thicknesses, a rim value not above 0.
     """
+    last = params.get("last")
+    if last is not None:
+        # last {foot, ...} is mode LAST's keys as one object (the MCP tool's shape): the call's own body, segments,
+        # ease, evaluated, name and collection go with them; rings and the other tube keys do not apply to a boot.
+        if not isinstance(last, dict):
+            raise MifOpError("last is an object {foot: {from, to}, toeBox, heel, soleThickness, collar, shaft, ground, "
+                             "stations, takeOverName}, got %r. NOTHING was created." % (last,))
+        if str(params.get("mode") or "LAST").upper() != "LAST":
+            raise MifOpError("last builds a boot (mode LAST); mode %r is not that. NOTHING was created."
+                             % params.get("mode"))
+        if params.get("rings"):
+            raise MifOpError("last builds a boot along its foot, not through rings - pass rings or last, not both. "
+                             "NOTHING was created.")
+        outer = {k: v for k, v in params.items() if k not in ("last", "rings", "mode")}
+        both = sorted(set(outer) & set(last))
+        if both:
+            raise MifOpError("%s given both on the call and inside last - pass each once. NOTHING was created." % both)
+        return _loft_last(dict(outer, mode="LAST", **last))
+    mode = str(params.get("mode") or "TUBE").upper()
+    if mode == "LAST":
+        return _loft_last(params)
+    if mode != "TUBE":
+        raise MifOpError("mode is TUBE (rings round the body, the default) or LAST (a boot's last along foot {from, to}), "
+                         "got %r. NOTHING was created." % params.get("mode"))
     reject_unknown(params, _LOFT_KEYS, "loft_garment")
     tail = "NOTHING was created."
     body = get_object(take(params, "body", required=True, kind=str), want_mesh=True)
@@ -5790,9 +6685,40 @@ def op_loft_garment(params):
         raise MifOpError("edgeLength must be above 0, got %r. %s" % (el, tail))
     raw_rings = params.get("rings")
     rims = _lg_rims(raw_rings, tail)
+    hull0 = take_bool(params, "hull", default=False)
+    ring_hull = []
     if isinstance(raw_rings, (list, tuple)):
-        raw_rings = [{k: v for k, v in r.items() if k != "rim"} if isinstance(r, dict) else r for r in raw_rings]
+        for r in raw_rings:
+            h = r.get("hull", hull0) if isinstance(r, dict) else hull0
+            if not isinstance(h, bool):
+                raise MifOpError("rings[k].hull is true or false, got %r. %s" % (h, tail))
+            ring_hull.append(h)
+        raw_rings = [{k: v for k, v in r.items() if k not in ("rim", "hull")} if isinstance(r, dict) else r
+                     for r in raw_rings]
+    cast = str(params.get("cast") or "FIRST").upper()
+    if cast not in ("FIRST", "OUTERMOST"):
+        raise MifOpError("cast is FIRST (each ray's nearest crossing - a fitted bodice) or OUTERMOST (its farthest - a "
+                         "skirt over the legs, a sleeve over the arm), got %r. %s" % (params.get("cast"), tail))
+    try:
+        thickness = take_float(params, "thickness", default=None)
+        crease = params.get("creaseHem")
+        crease = (1.0 if crease else None) if isinstance(crease, bool) or crease is None else \
+            finite_float(crease, "creaseHem")
+    except MifOpError as exc:
+        raise MifOpError("%s %s" % (str(exc).rstrip("."), tail))
+    if thickness is not None and not (math.isfinite(thickness) and thickness > 0):
+        raise MifOpError("thickness must be above 0 (metres, the wall solidified inward), got %r. %s" % (thickness, tail))
+    if crease is not None and not 0.0 < crease <= 1.0:
+        raise MifOpError("creaseHem is true or a crease above 0 up to 1, got %r. %s" % (crease, tail))
+    if thickness and any(v.get("thickness") for _k, v in rims):
+        raise MifOpError("thickness solidifies the whole garment; a rim's thickness builds its own inner wall - pass "
+                         "one. %s" % tail)
     rings = _lg_rings(raw_rings, arm, tail, params=params)
+    profiles = _lg_profiles(params.get("profile"), len(rings), tail)
+    opening = _lg_open(params.get("opening"), len(rings), tail)
+    if opening and any(v.get("thickness") for _k, v in rims):
+        raise MifOpError("an open panel takes the call's thickness, not a rim's (a rim's inner wall closes a whole "
+                         "ring). %s" % tail)
     max_ratio = take_float(params, "maxWidthRatio", default=2.0)
     clip = params.get("limbClip")
     if isinstance(clip, str) and clip.upper() == "LOOP":
@@ -5805,19 +6731,26 @@ def op_loft_garment(params):
     if clip is not None and clip != "LOOP" and not (math.isfinite(clip) and clip >= 1.0):
         raise MifOpError("limbClip is 1 or more (each ray held to that many times the limb's own), or LOOP (the "
                          "section cut at its pinch to the loop holding the bone), got %r. %s" % (clip, tail))
+    hem_h = _lg_hem(params.get("hem"), segments, tail)
+    targets = _lg_targets(params, body, evaluated, tail)
     from mathutils.geometry import intersect_line_line_2d   # noqa: PLC0415 - after the refusals (offline stub)
     bm = evaluated_world(body, evaluated=evaluated)
+    tbms = [evaluated_world(t, evaluated=evaluated) for t in targets]
     try:
         if not len(bm.faces):
             raise MifOpError("body '%s' has no faces. %s" % (body.name, tail))
-        built, rows = [], []
+        built, rows, cents = [], [], []
         angles = [2.0 * math.pi * s / segments for s in range(segments)]
         for k, (pb, at, ease, off) in enumerate(rings):
             c, n, ux = _lg_frame(arm, pb, at, tail)
             e = ease0 if ease is None else ease
             o = off0 if off is None else off
             section = _lg_section(bm, c, n)
-            ring, body_pts, missed = _lg_cast(section, c, n, ux, angles, e, o, intersect_line_line_2d)
+            for tb in tbms:
+                section = section + _lg_section(tb, c, n)
+            counts = []
+            ring, body_pts, missed = _lg_cast(section, c, n, ux, angles, e, o, intersect_line_line_2d,
+                                              outermost=cast == "OUTERMOST", counts=counts)
             if missed:
                 raise MifOpError("ring %d (bone '%s' at %g): %d of %d rays met no body surface - the bone there is not "
                                  "inside '%s'. %s" % (k, pb.name, at, missed, segments, body.name, tail))
@@ -5826,21 +6759,38 @@ def op_loft_garment(params):
                 ring, body_pts, width = _lg_limb_width(bm, arm, pb, at, c, n, ux, angles, e, o, ring, body_pts,
                                                        max_ratio, clip, k, tail, intersect_line_line_2d,
                                                        section=section)
+            added = None
+            if ring_hull and ring_hull[k]:
+                ring, added = _lg_hull_ring(ring, c, n, ux, angles)
             built.append(ring)
+            cents.append(c)
             rows.append(_lg_row(pb, at, c, e, o, body_pts, ring))
+            if targets or cast != "FIRST":
+                rows[-1]["hits"] = sum(1 for h in counts if h)
+                rows[-1]["crossings"] = sum(counts)
+            if added is not None:
+                rows[-1]["hullAddedArea"] = round(added, 6)
             if width is not None:
                 rows[-1]["limbWidth"] = width
     finally:
         bm.free()
+        for tb in tbms:
+            tb.free()
     ring_edge = sum(sum((r[i] - r[i - 1]).length for i in range(segments)) / segments for r in built) / len(built)
     step = el or ring_edge
-    full = [built[0]]
-    for a, b in zip(built, built[1:]):
+    full, fc, ring_rows = [built[0]], [cents[0]], [0]
+    for (a, b), (ca, cb) in zip(zip(built, built[1:]), zip(cents, cents[1:])):
         gap = sum(((p - q).length for p, q in zip(a, b))) / segments
         nrow = max(1, int(round(gap / step)))
         for t in range(1, nrow + 1):
             full.append([p.lerp(q, t / nrow) for p, q in zip(a, b)])
+            fc.append(ca.lerp(cb, t / nrow))
+        ring_rows.append(len(full) - 1)
+    prof_rows = _lg_apply_profiles(full, fc, ring_rows, profiles) if profiles else None
+    hem_max = _lg_apply_hem(full, hem_h, step, tail) if hem_h else None
+    n_pre_rows = len(full)
     full, inner, rim_rows = _lg_apply_rims(full, rims, step, tail)
+    pre_rows = len(full) - n_pre_rows - (6 if any(k != 0 and v.get("roll") for k, v in rims) else 0)
     nfaces = (len(full) - 1) * segments * (2 if inner else 1) + (2 * segments if inner else 0)
     if nfaces > 500000:
         raise MifOpError("the loft would hold %d faces (over 500,000) - raise edgeLength. %s" % (nfaces, tail))
@@ -5850,21 +6800,55 @@ def op_loft_garment(params):
     for a, b in zip(full, full[1:]):
         vpos.append(vpos[-1] + sum((p - q).length for p, q in zip(a, b)) / segments)
     circ = ring_edge * segments
+    cut = 0
     for r in range(len(full) - 1):
         for s in range(segments):
+            if opening is not None:
+                a0, a1, f0, f1 = opening
+                mid = 360.0 * (s + 0.5) / segments
+                inside = (a0 <= mid <= a1) if a0 < a1 else (mid >= a0 or mid <= a1)
+                rr = r - pre_rows
+                if inside and ring_rows[f0] <= rr < ring_rows[f1]:
+                    cut += 1
+                    continue
             s2 = (s + 1) % segments
             faces.append([r * segments + s, r * segments + s2, (r + 1) * segments + s2, (r + 1) * segments + s])
             u0, u1 = circ * s / segments, circ * (s + 1) / segments
             uvs.append([[u0, vpos[r]], [u1, vpos[r]], [u1, vpos[r + 1]], [u0, vpos[r + 1]]])
     if inner:
         _lg_inner_shell(inner, verts, faces, uvs, segments, circ, vpos)
+    hem_verts = list(range((len(full) - 1) * segments, len(full) * segments))
+    if cut:
+        if not faces:
+            raise MifOpError("opening removes every face of the loft - narrow fromAngle-toAngle. %s" % tail)
+        used = sorted({i for f in faces for i in f})
+        remap = {old: new for new, old in enumerate(used)}
+        verts = [verts[i] for i in used]
+        faces = [[remap[i] for i in f] for f in faces]
+        hem_verts = [remap[i] for i in hem_verts if i in remap]
     from .ops_create import op_create_mesh   # noqa: PLC0415 - create_mesh owns naming and the read-back
     sub = {"name": params.get("name") or body.name + "_loft", "vertices": verts, "faces": faces, "uvs": {"UVMap": uvs}}
     for kk in _PLACE_KEYS[1:]:
         if params.get(kk) is not None:
             sub[kk] = params[kk]
     out = op_create_mesh(sub)
+    if thickness or crease:
+        made = bpy.data.objects.get(out.get("name") or out.get("object") or "")
+        if made is None:
+            raise MifOpError("the loft was made but its object could not be read back to solidify or crease it.")
+        out["shell"] = _lg_finish_shell(made, thickness, crease, hem_verts, tail)
+        out["counts"] = mesh_counts(made)
     out["op"] = "loft_garment"
+    if cast != "FIRST" or targets:
+        out["cast"] = cast
+        out["targets"] = [t.name for t in targets]
+    if prof_rows is not None:
+        out["profile"] = prof_rows
+    if hem_max is not None:
+        out["hem"] = {"maxChange": round(hem_max, 6)}
+    if opening is not None:
+        out["opening"] = {"fromAngle": opening[0], "toAngle": opening[1], "from": opening[2], "to": opening[3],
+                       "facesCut": cut}
     out["rings"] = rows
     out["rows"] = len(full)
     out["segments"] = segments
@@ -7243,7 +8227,9 @@ def _poly_contains(pt, poly):
     return c
 
 
-def _poly_area(poly):
+def _poly_area_xy_signed(poly):
+    # Named apart from _poly_area (3D, unsigned) on 2026-12-03: as a second _poly_area it replaced that one for the
+    # whole module, so deformation_stretch measured world faces by their XY shadow, signed.
     return 0.5 * sum(poly[i - 1][0] * poly[i][1] - poly[i][0] * poly[i - 1][1] for i in range(len(poly)))
 
 
@@ -7376,7 +8362,7 @@ def op_build_sole(params):
     if sections[0][2] is None:
         raise MifOpError("no part of '%s' is cut at sampleHeight %.4g near bone '%s' (%d section loop(s), none holding or "
                          "near the bone). %s" % (body.name, sample, pb.name, loops_at_sample, tail))
-    picked = [sec[2] if _poly_area(sec[2]) >= 0 else sec[2][::-1] for sec in sections if sec[2] is not None]
+    picked = [sec[2] if _poly_area_xy_signed(sec[2]) >= 0 else sec[2][::-1] for sec in sections if sec[2] is not None]
     foot = picked[0]
     # THE CENTRE IS THE MEAN OF THE LEVELS' CENTRES, and the outline the farthest crossing of every level's loop by
     # angle round it - the union of the sections seen from above.
@@ -7429,12 +8415,12 @@ def op_build_sole(params):
     res["op"] = "build_sole"
     res["ground"] = round(ground, 6)
     res["sampleHeight"] = round(sample, 6)
-    res["footprint"] = {"area": round(abs(_poly_area(ring)), 6), "perimeter": round(perim(ring), 6),
+    res["footprint"] = {"area": round(abs(_poly_area_xy_signed(ring)), 6), "perimeter": round(perim(ring), 6),
                         "loopsAtSample": loops_at_sample, "top": round(levels[-1], 6),
                         "levels": [{"z": round(z, 6), "loops": nl, "picked": lp is not None} for z, nl, lp in sections],
-                        "areaAtSample": round(abs(_poly_area(foot)), 6)}
+                        "areaAtSample": round(abs(_poly_area_xy_signed(foot)), 6)}
     along = [(x - head.x) * dhn.x + (y - head.y) * dhn.y for x, y in out]
-    res["outline"] = {"vertices": k, "area": round(abs(_poly_area(out)), 6), "perimeter": round(perim(out), 6),
+    res["outline"] = {"vertices": k, "area": round(abs(_poly_area_xy_signed(out)), 6), "perimeter": round(perim(out), 6),
                       "lengthAlongBone": round(max(along) - min(along), 6)}
     res["margin"], res["thickness"], res["heelThickness"] = margin, thick, heel
     res["heel"] = ({"shape": "block", "length": heel_len, "height": heel, "breast": breast} if heel_len is not None
@@ -7762,7 +8748,41 @@ def op_clear_envelope(params):
     return out
 
 
-_PIN_KEYS = ("object", "points", "source", "center", "regions", "wall", "limit")
+_PIN_KEYS = ("object", "points", "source", "center", "regions", "wall", "limit", "cameras", "bandStep", "samples")
+
+
+def _seen_from(cams, pts, ix, tail):
+    """{camera: set of point indices (of ix) it sees}: inside its frame (in front, within 0-1 of the view) and the first
+    surface the scene's ray meets on the way from the camera is at the point (within 0.1% of the distance + 0.1 mm) -
+    a ray stopped short meets something that hides it. An orthographic camera casts along its own -Z."""
+    from bpy_extras.object_utils import world_to_camera_view   # noqa: PLC0415
+    scene = bpy.context.scene
+    deps = bpy.context.evaluated_depsgraph_get()
+    out = {}
+    for cam in cams:
+        seen = set()
+        fwd = (cam.matrix_world.to_3x3() @ Vector((0.0, 0.0, -1.0))).normalized()
+        ortho = cam.data.type == "ORTHO"
+        eye = cam.matrix_world.translation
+        for i in ix:
+            p = pts[i]
+            v = world_to_camera_view(scene, cam, p)
+            if not (0.0 <= v.x <= 1.0 and 0.0 <= v.y <= 1.0 and v.z > 0.0):
+                continue
+            if ortho:
+                origin = p - fwd * (v.z + cam.data.clip_start + 1.0)
+            else:
+                origin = eye
+            d = p - origin
+            dist = d.length
+            if dist < 1e-9:
+                seen.add(i)
+                continue
+            hit, loc, _n, _f, _o, _m = scene.ray_cast(deps, origin, d / dist, distance=dist + 1.0)
+            if not hit or (loc - origin).length >= dist - (1e-3 * dist + 1e-4):
+                seen.add(i)
+        out[cam.name] = seen
+    return out
 _WINDING_DIRS = ((0.0123, 0.0217, 1.0), (1.0, 0.0311, 0.0173), (0.0257, 1.0, 0.0419))
 
 
@@ -7817,7 +8837,10 @@ def op_points_inside(params):
     crossing, odd is inside, the majority decides.
 
     Points: points [[x,y,z], ...] or source, a hair CURVES object, a POINTCLOUD or a MESH (its vertices), at most
-    500,000. regions {name: {box} | {sphere} | {vertexGroup (mesh source)}} counts each. A Curves source also counts
+    500,000. regions {name: {box} | {sphere} | {vertexGroup (mesh source)}} counts each. cameras [names] (2026-12-02)
+    adds `visible`: the outside points some listed camera sees (in its frame, and the scene's first surface on the line
+    from the camera is at the point) - per camera, outsideVisible / outsideHidden, visiblePoints, samples positions, each
+    region's outsideVisible, and with bandStep (metres) per height band {from, to, visible, samples}. A Curves source also counts
     strands with any point outside (and in the wall). Reply: mode, points, counts {outside, inside, inWall, atCenter},
     regions {name: {points, ...counts}}, outsidePoints (first limit, default 200), strands {count, withOutside,
     withInWall, withOutsideIndices}. Refused: neither or both of points and source, an empty or malformed list, a
@@ -7842,6 +8865,29 @@ def op_points_inside(params):
             raise MifOpError("center is [x, y, z] (world), got %r. %s" % (raw_c, tail))
         center = Vector(finite_floats(list(raw_c), "center"))
     regions = _pin_regions(params.get("regions"), src, tail)
+    # SEEN FROM A CAMERA (2026-12-02): after each garment rebuild the check was whether any skin shows through - a body
+    # vertex outside the garment but hidden from every view does not matter; a visible one is a fault (a line down a
+    # closed coat seam). cameras keeps the outside points some listed camera sees; bandStep groups them by height.
+    cams = None
+    if params.get("cameras") is not None:
+        raw = params["cameras"]
+        if not isinstance(raw, list) or not raw or not all(isinstance(n, str) for n in raw):
+            raise MifOpError("cameras is a non-empty list of camera object names, got %r. %s" % (raw, tail))
+        cams = []
+        for n in raw:
+            c = get_object(n)
+            if c.type != "CAMERA":
+                raise MifOpError("'%s' is %s, not a CAMERA. %s" % (c.name, c.type, tail))
+            cams.append(c)
+    band = take_float(params, "bandStep", default=None)
+    if band is not None and (cams is None or not (math.isfinite(band) and band > 0)):
+        raise MifOpError("bandStep (metres, above 0) groups the points the cameras see by height - it goes with "
+                         "cameras. %s" % tail)
+    n_samples = take_int(params, "samples", default=5)
+    if params.get("samples") is not None and cams is None:
+        raise MifOpError("samples is how many visible positions each band lists - it goes with cameras. %s" % tail)
+    if not 0 <= n_samples <= 100:
+        raise MifOpError("samples is 0-100, got %d. %s" % (n_samples, tail))
     tree = _world_tree(obj, tail)
     far = 1.0e6
     cls = []
@@ -7891,6 +8937,28 @@ def op_points_inside(params):
             row.update(counts(ix))
             rows[name] = row
         out["regions"] = rows
+    if cams is not None:
+        outside = [i for i, k in enumerate(cls) if k == "outside"]
+        seen = _seen_from(cams, pts, outside, tail)
+        vis = sorted(set().union(*seen.values())) if seen else []
+        block = {"cameras": {c: len(v) for c, v in seen.items()}, "outsideVisible": len(vis),
+                 "outsideHidden": len(outside) - len(vis), "visiblePoints": vis[:limit],
+                 "samples": [rnd(list(pts[i])) for i in vis[:n_samples]],
+                 "note": "outside points some listed camera sees - the scene's first surface on the line from the camera "
+                         "is at the point; the rest are hidden from every listed view"}
+        if band is not None:
+            rows = {}
+            for i in vis:
+                k = math.floor(pts[i].z / band)
+                rows.setdefault(k, []).append(i)
+            block["bands"] = [{"from": round(k * band, 6), "to": round((k + 1) * band, 6), "visible": len(ix),
+                               "samples": [rnd(list(pts[i])) for i in ix[:n_samples]]}
+                              for k, ix in sorted(rows.items())]
+        if regions:
+            for name, row in out["regions"].items():
+                test = next(t for nm, t, _d in regions if nm == name)
+                row["outsideVisible"] = sum(1 for i in vis if test(pts[i], i, src))
+        out["visible"] = block
     if strands is not None:
         with_out, with_wall = [], 0
         for k, (first, n) in enumerate(strands):
@@ -9853,6 +10921,7 @@ OPS = {
     "garment_reshape": op_garment_reshape,
     "build_rib": op_build_rib,
     "gather_loop": op_gather_loop,
+    "hem_fold_report": op_hem_fold_report,
     "trim_to_outline": op_trim_to_outline,
     "add_inner_layer": op_add_inner_layer,
     "measure_neckline": op_measure_neckline,

@@ -221,6 +221,93 @@ class MIFBLENDER_OT_recheck(Operator):
         return {"FINISHED"}
 
 
+# ---------------------------------------------------------------- the Changes view's way back
+# Arm twice, as the Unreal panel does: the first click lists what would go, the second within ARM_SECONDS runs it. Unreal
+# can name a person's edits; Blender does not let an add-on read its undo list, so the armed text names the bridge's own
+# steps and says plainly that edits made in Blender since then are steps too and go first. Never a modal: status bar only.
+ARM_SECONDS = 5.0
+_ARM = {"seq": None, "until": 0.0, "steps": None, "text": ""}
+
+
+def armed_text(plan):
+    names = plan.get("bridgeSteps") or []
+    text = "Undo to here takes back %d bridge step%s: %s." % (plan["steps"], "" if plan["steps"] == 1 else "s",
+                                                              ", ".join(names[:6]) + (" ..." if len(names) > 6 else ""))
+    if plan.get("uiEditsUnlisted"):
+        text += (" Edits you made in Blender since then are undo steps too and are taken back first - Blender does not "
+                 "let add-ons list them.")
+    return text + " Click again within %d s. Nothing has been undone yet." % int(ARM_SECONDS)
+
+
+class MIFBLENDER_OT_undo_to_call(Operator):
+    bl_idname = "mifblender.undo_to_call"
+    bl_label = "Undo to here"
+    bl_description = "Undo this change and every newer one. The first click lists what would go; the second runs it"
+
+    seq: IntProperty(default=-1)
+
+    def execute(self, context):
+        from . import ops_undo
+        plan = ops_undo.plan_to_call(self.seq)
+        if not plan.get("possible"):
+            _ARM.update(seq=None, text="")
+            self.report({"WARNING"}, "Cannot undo: %s" % plan.get("why"))
+            return {"CANCELLED"}
+        second = _ARM["seq"] == self.seq and time.time() < _ARM["until"] and _ARM["steps"] == plan["steps"]
+        if not second:
+            _ARM.update(seq=self.seq, until=time.time() + ARM_SECONDS, steps=plan["steps"], text=armed_text(plan))
+            self.report({"WARNING"}, _ARM["text"])
+            U.tag_redraw_views()
+            return {"FINISHED"}
+        _ARM.update(seq=None, text="")
+        try:
+            out = ops_undo.op_undo({"toCall": self.seq})
+        except Exception as exc:   # noqa: BLE001 - a refusal is said, never raised into the UI
+            self.report({"WARNING"}, "Undo refused: %s" % exc)
+            return {"CANCELLED"}
+        self.report({"INFO"}, "Undid %d step%s: %s" % (out.get("steps", 0), "" if out.get("steps") == 1 else "s",
+                                                      ", ".join(out.get("undone") or [])))
+        U.tag_redraw_views()
+        return {"FINISHED"}
+
+
+def _change_row(layout, c, chars=40):
+    """One CHANGES row: the call, whether it was read back, and the way back."""
+    from . import ops_undo
+    box = layout.box()
+    head = box.row(align=True)
+    head.label(text="%s  %s" % (time.strftime("%H:%M:%S", time.localtime(c.get("t") or 0)), c.get("op", "?")),
+               icon_value=U.chip("write"))
+    v = c.get("verified")
+    tail = head.row(align=True)
+    tail.alignment = "RIGHT"
+    tail.alert = v is False
+    tail.label(text="checked" if v is True else "read back differs" if v is False else "not reported",
+               icon="CHECKMARK" if v is True else "ERROR" if v is False else "DOT")
+    if c.get("summary"):
+        sub = box.row()
+        sub.scale_y = 0.72
+        sub.enabled = False
+        sub.label(text=textwrap.shorten(c["summary"], max(12, chars - 4), placeholder="…"))
+    plan = ops_undo.plan_to_call(c.get("seq"))
+    row = box.row(align=True)
+    if plan.get("possible"):
+        armed = _ARM["seq"] == c.get("seq") and time.time() < _ARM["until"]
+        row.alert = armed
+        label = ("Click again to undo %d step%s" if armed else "Undo to here (%d step%s)") % (
+            plan["steps"], "" if plan["steps"] == 1 else "s")
+        op = row.operator(MIFBLENDER_OT_undo_to_call.bl_idname, text=label, icon="LOOP_BACK")
+        op.seq = int(c.get("seq", -1))
+        if armed:
+            col = box.column(align=True)
+            col.alert = True
+            for line in textwrap.wrap(_ARM["text"], max(12, chars - 4)):
+                col.label(text=line)
+    else:
+        row.enabled = False
+        row.label(text=textwrap.shorten(plan.get("why") or "", max(12, chars - 4), placeholder="…"))
+
+
 class MIFBLENDER_OT_copy(Operator):
     bl_idname = "mifblender.copy_text"
     bl_label = "Copy"
@@ -248,8 +335,9 @@ class MIFBLENDER_OT_open_path(Operator):
 
 
 # ---------------------------------------------------------------- the panel
-_FILTERS = [("ALL", "All", "Every call"), ("WRITES", "Writes", "Calls that can change the scene"),
-            ("ERRORS", "Refused", "Calls that were refused")]
+_FILTERS = [("ALL", "All", "Every call"), ("CHANGES", "Changes",
+                                         "What the AI changed, whether it was read back, and undo to here"),
+            ("WRITES", "Writes", "Calls that can change the scene"), ("ERRORS", "Refused", "Calls that were refused")]
 _OPS_BY_FAMILY = {"counts": None}
 
 
@@ -276,6 +364,8 @@ def _filtered(calls, wm):
         if mode == "WRITES" and kind not in ("write", "running"):
             continue
         if mode == "ERRORS" and kind != "refused":
+            continue
+        if mode == "CHANGES" and not (c.get("write") and c.get("ok")):
             continue
         if needle and needle not in c.get("op", "").lower() and needle not in (c.get("summary") or "").lower():
             continue
@@ -458,6 +548,17 @@ class VIEW3D_PT_mifblender(Panel):
                                 "The call journal is not loaded in this build of the add-on.", dim=True)
             elif not shown:
                 body.label(text="Nothing matches the filter.", icon="FILTER")
+            elif getattr(wm, "mifblender_filter", "ALL") == "CHANGES":
+                # Newest first and NOT grouped: the way back runs in time order, so the list does too.
+                chars = _chars(context)
+                done = sum(1 for c in shown if c.get("verified") is True)
+                body.label(text="%d change%s · %d checked" % (len(shown), "" if len(shown) == 1 else "s", done))
+                for c in shown[:20]:
+                    _change_row(body, c, chars)
+                if len(shown) > 20:
+                    more = body.row()
+                    more.enabled = False
+                    more.label(text="      + %d older (bl_call_log writes_only)" % (len(shown) - 20))
             else:
                 order, groups = [], {}
                 for c in shown:
@@ -584,7 +685,7 @@ class VIEW3D_PT_mifblender(Panel):
 
 
 CLASSES = (MIFBLENDER_OT_call_details, MIFBLENDER_OT_check_details, MIFBLENDER_OT_check_fix, MIFBLENDER_OT_recheck,
-           MIFBLENDER_OT_copy, MIFBLENDER_OT_open_path, VIEW3D_PT_mifblender)
+           MIFBLENDER_OT_undo_to_call, MIFBLENDER_OT_copy, MIFBLENDER_OT_open_path, VIEW3D_PT_mifblender)
 
 
 def register():

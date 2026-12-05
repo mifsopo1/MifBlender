@@ -15,14 +15,16 @@ build through ops_anim's walkers: Action.fcurves up to 4.4, the layers / strips 
 4.4 (5.0 removed Action.fcurves); a channelbag's slot decides which users a curve animates.
 """
 import ast
+import builtins
 import io
 import keyword
 import math
+import sys
 import tokenize
 
 import bpy
 
-from .ops_common import (MifOpError, finite_float, get_object, reject_unknown, require_editable, take, take_bool,
+from .ops_common import (fast_key, MifOpError, finite_float, get_object, reject_unknown, require_editable, take, take_bool,
                          take_float, take_int)
 
 _LIST_DEFAULT = 20      # design choice: rows listed per finding; counts are always the whole number
@@ -197,7 +199,9 @@ def _expr_names(expr):
 
 
 def _namespace():
-    return set(bpy.app.driver_namespace.keys()) | _EXTRA_NAMES
+    # (2026-12-02) Python's builtins resolve in a driver too (sum, min, max, len ... measured): without them a working
+    # sum(...) or max(...) read as expressionUnknownName.
+    return set(bpy.app.driver_namespace.keys()) | _EXTRA_NAMES | set(dir(builtins))
 
 
 def _valid_var_name(name):
@@ -212,6 +216,58 @@ def _var_targets(var):
 def _python_allowed():
     from .ops_scene import _prefs   # noqa: PLC0415
     return bool(getattr(_prefs(), "allow_run_python", False))
+
+
+# WHAT BLENDER RUNS WITH AUTO RUN PYTHON SCRIPTS OFF (MEASURED 2026-12-02 on 3.6.23, 4.2, 5.0.1 and 5.3.0, factory
+# startup, the startup session and a saved-and-reopened file alike): the block is not "every expression that is not
+# simple". Blender compiles the expression and runs it anyway when its bytecode passes a secure test - names that are
+# driver variables, keys of bpy.app.driver_namespace (math, clamp, lerp, a function a user registered) or one of the
+# builtins below, combined by arithmetic, comparisons, and/or, if-else, calls, tuples, lists, sets, dicts and
+# indexing. An attribute (bpy.data..., x.real, 'a'.upper()), a lambda, a comprehension or generator, an f-string, a
+# walrus, a name nothing defines, and self when Use Self is off are refused; a slice is refused from Python 3.12 (5.2 and 5.3
+# refused it, 5.0.1 ran it) and a starred argument under Python 3.11 (4.2 and 5.0 refused it; 3.6, 5.2, 5.3 ran it). A file loaded or not changes nothing: the
+# 2026-11-29 probe that ran a namespace function with the option off ran it because the call passes that test.
+_SECURE_BUILTINS = frozenset(("all", "any", "bool", "float", "int", "len", "max", "min", "pow", "round", "sum",
+                              "True", "False", "None", "frame", "depsgraph"))
+_SECURE_NODES = (ast.Expression, ast.BinOp, ast.UnaryOp, ast.BoolOp, ast.Compare, ast.IfExp, ast.Call, ast.keyword,
+                 ast.Constant, ast.Name, ast.Tuple, ast.List, ast.Set, ast.Dict, ast.Subscript, ast.Load,
+                 ast.operator, ast.unaryop, ast.boolop, ast.cmpop, ast.Starred, ast.Slice)
+if hasattr(ast, "Index"):   # Python 3.8 wraps a subscript's index
+    _SECURE_NODES = _SECURE_NODES + (ast.Index,)
+
+
+def _autoexec_in_force():
+    """(Auto Run Python Scripts in force, where it was read). 5.3 exposes the flag Blender itself tests
+    (bpy.app.autoexec, which also honours -y / --disable-autoexec); before it the preference is the nearest read - the
+    preference's own update sets the flag, a command-line override does not show in it."""
+    if hasattr(bpy.app, "autoexec"):
+        return bool(bpy.app.autoexec), "bpy.app.autoexec"
+    return bool(getattr(bpy.context.preferences.filepaths, "use_scripts_auto_execute", False)), "preferences"
+
+
+def _blocked_without_autoexec(expr, var_names, use_self=False):
+    """None when Blender would run `expr` with Auto Run Python Scripts off, else the first thing its secure test
+    refuses, in words (measured rules above)."""
+    try:
+        tree = ast.parse(expr, mode="eval")
+    except SyntaxError:
+        return None     # expressionSyntax says it
+    allowed = set(var_names) | set(bpy.app.driver_namespace.keys()) | _SECURE_BUILTINS
+    if use_self:
+        allowed.add("self")
+    for node in ast.walk(tree):
+        if not isinstance(node, _SECURE_NODES):
+            return "%s (%s)" % (type(node).__name__, "an attribute" if isinstance(node, ast.Attribute) else
+                                "not among the operations Blender's secure test lets through")
+        if isinstance(node, ast.Name) and node.id not in allowed:
+            return "the name '%s' (not a variable, a driver-namespace key or an allowed builtin)" % node.id
+        if isinstance(node, ast.Call) and not isinstance(node.func, ast.Name):
+            return "a call of something that is not a plain name"
+        if isinstance(node, ast.Slice) and sys.version_info >= (3, 12):
+            return "a slice (refused from Python 3.12)"
+        if isinstance(node, ast.Starred) and sys.version_info[:2] == (3, 11):
+            return "a starred argument (refused under Python 3.11: 4.2 to 5.0)"
+    return None
 
 
 def _diagnose(owner, fc, ns, autoexec):
@@ -259,7 +315,9 @@ def _diagnose(owner, fc, ns, autoexec):
                 if unknown:
                     problems.append(("expressionUnknownName", ", ".join(unknown)))
             if not getattr(drv, "is_simple_expression", True) and not autoexec:
-                problems.append(("pythonExpressionBlocked", expr))
+                why = _blocked_without_autoexec(expr, names, bool(getattr(drv, "use_self", False)))
+                if why:
+                    problems.append(("pythonExpressionBlocked", "%s - Blender refuses %s" % (expr, why)))
     if not drv.is_valid and not problems:
         problems.append(("markedInvalid", "an earlier evaluation failed and Blender skips it until it is edited"))
     return problems
@@ -287,7 +345,13 @@ def op_driver_diagnose(params):
     """Find every driver in the file (or on one object, its data, its shape keys and its materials) that does not
     evaluate, and say why: the driven path gone, a variable with no target, a target path or bone gone, an invalid
     variable name, a driver reading itself, an expression that does not parse or names something no variable is, a
-    Python expression the file may not run. Read-only."""
+    Python expression the file may not run. Read-only.
+
+    2026-12-02: pythonExpressionBlocked follows Blender's own rule, measured on 3.6-5.3: with Auto Run Python Scripts
+    off a non-simple expression still runs when it uses only variables, driver-namespace names and a few builtins
+    (sum, min, max, len, round ...) without attributes, lambdas or comprehensions - loaded file or not. It was raised
+    for every non-simple expression, so a working namespace call read as blocked. The option in force is read from
+    bpy.app.autoexec on 5.3 (autoRunReadFrom says where)."""
     tail = "NOTHING was measured."
     reject_unknown(params, DRIVER_DIAGNOSE_PARAMS, "driver_diagnose")
     name = take(params, "object", "name", default=None, kind=str)
@@ -295,7 +359,7 @@ def op_driver_diagnose(params):
     only = take_bool(params, "onlyProblems", default=False)
     limit = _limit(params, tail)
     ns = _namespace()
-    autoexec = bool(getattr(bpy.context.preferences.filepaths, "use_scripts_auto_execute", False))
+    autoexec, autoexec_from = _autoexec_in_force()
     holders = _holders(obj)
     rows, counts, total, bad = [], {}, 0, 0
     dg = bpy.context.evaluated_depsgraph_get()
@@ -328,7 +392,7 @@ def op_driver_diagnose(params):
                          % (obj.name, tail))
     return {"scope": obj.name if obj is not None else "file", "idsScanned": len(holders), "driversChecked": total,
             "driversWithProblems": bad, "byProblem": counts, "drivers": rows,
-            "autoRunPythonScripts": autoexec, "clean": bad == 0}
+            "autoRunPythonScripts": autoexec, "autoRunReadFrom": autoexec_from, "clean": bad == 0}
 
 
 # --------------------------------------------------------------------------------------------------- driver edit
@@ -609,14 +673,20 @@ def op_driver_edit(params):
     # driver put back exactly as it was.
     # AND A PYTHON EXPRESSION THE FILE WILL NOT RUN is refused too: with Auto Run Python Scripts off Blender skips it, so
     # the edit would leave a driver that never evaluates.
+    # (2026-12-02) "would never evaluate" is Blender's secure test, not "not simple": a namespace function or sum() of
+    # the variables runs with the option off, so only what that test refuses is refused here.
     if drv.type == "SCRIPTED" and getattr(drv, "is_simple_expression", True) is False:
-        autoexec = bool(getattr(bpy.context.preferences.filepaths, "use_scripts_auto_execute", False))
+        autoexec = _autoexec_in_force()[0]
         why = None
         if not _python_allowed():
             from .ops_scene import RUN_PYTHON_HELP   # noqa: PLC0415
             why = "it would run as Python, and Allow run_python is off. %s" % RUN_PYTHON_HELP
         elif not autoexec:
-            why = "it would run as Python, and Auto Run Python Scripts is off, so Blender would never evaluate it."
+            blocked = _blocked_without_autoexec(drv.expression, [v.name for v in drv.variables],
+                                                bool(getattr(drv, "use_self", False)))
+            if blocked:
+                why = ("it would run as Python, Auto Run Python Scripts is off, and Blender's secure test refuses %s, "
+                       "so Blender would never evaluate it." % blocked)
         if why:
             drv.expression = expr_before
             drv.type = type_before
@@ -758,7 +828,7 @@ def op_anim_insert_keys_bulk(params):
             fc, made = _ensure_curve(holder, path, idx, group)
             created += bool(made)
             for f, vv in conv:
-                kp = fc.keyframe_points.insert(f, vv[k] if len(vv) > 1 else vv[0], options={"FAST"})
+                kp = fast_key(fc.keyframe_points, f, vv[k] if len(vv) > 1 else vv[0])
                 if interp:
                     kp.interpolation = interp
                 written += 1
@@ -848,8 +918,6 @@ def op_anim_action_trim(params):
     range set. Every curve of every slot is trimmed; the motion inside is re-sampled to measure the change."""
     tail = "NOTHING was changed."
     reject_unknown(params, ANIM_ACTION_TRIM_PARAMS, "anim_action_trim")
-    # the object's alias, declared here where param_reach reads this op's aliases (_action_from reads it too)
-    take(params, "object", "name", default=None, kind=str)
     act = _action_from(params, tail)
     if getattr(act, "library", None) is not None:
         raise MifOpError("action '%s' is linked from another file. %s" % (act.name, tail))
@@ -898,7 +966,7 @@ def op_anim_action_trim(params):
                     # HANDLES WRITTEN AFTER THE INSERT: Blender's own insert subdivides the segment and re-writes the
                     # neighbours' handles (measured on 3.6.23-5.2.1: a FREE left handle 7.667 -> 9.0), so one written
                     # before it is lost; the exact split is put on the three keys once they are all there
-                    fc.keyframe_points.insert(b, pt[1], options={"FAST"})
+                    fast_key(fc.keyframe_points, b, pt[1])
                     for k in fc.keyframe_points:
                         x = k.co[0]
                         if abs(x - x0) <= eps or abs(x - x1) <= eps or abs(x - b) <= eps:
@@ -914,13 +982,13 @@ def op_anim_action_trim(params):
                     if interp not in ("LINEAR", "CONSTANT"):
                         approx.append(fc.data_path)
                     val = fc.evaluate(b)
-                    kp = fc.keyframe_points.insert(b, val, options={"FAST"})
+                    kp = fast_key(fc.keyframe_points, b, val)
                     kp.interpolation = interp
                 new_keys += 1
                 added += 1
             if not inside and not new_keys:
                 # every key on one side of the range: the curve holds one value across it - keep that value
-                kp = fc.keyframe_points.insert(lo, fc.evaluate(lo), options={"FAST"})
+                kp = fast_key(fc.keyframe_points, lo, fc.evaluate(lo))
                 added += 1
         for kp in sorted(fc.keyframe_points, key=lambda k: -k.co[0]):
             if kp.co[0] < lo - eps or kp.co[0] > hi + eps:

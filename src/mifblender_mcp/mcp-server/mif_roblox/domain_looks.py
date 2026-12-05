@@ -1442,3 +1442,6 @@ def rbx_cutscene(keyframes: list, name: str = "MifCutscene", stills: int = 5, pl
     if problems:
         out["error"] = "; ".join(problems)
     return out
+
+
+T._join_late(__all__, globals())

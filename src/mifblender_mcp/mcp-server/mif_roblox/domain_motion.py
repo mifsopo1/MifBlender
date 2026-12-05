@@ -1531,3 +1531,6 @@ def _held(parts, rig, grip, blade, point, screenshot):
             "cancelled": cancelled, "copyGone": gone,
             "error": None if ok else "the held handle is %.4g studs and %.4g degrees off, cancelled %s, copy gone %s" % (
                 dist, ang, cancelled, gone)}
+
+
+T._join_late(__all__, globals())

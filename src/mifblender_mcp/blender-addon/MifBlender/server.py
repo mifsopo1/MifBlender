@@ -31,8 +31,13 @@ Under `blender -b` there is no event loop, so timers NEVER fire. Three places
 branch on bpy.app.background, and all three are required or a headless run
 hangs forever with no output:
   1. start()          - run the accept loop on the main thread, no server thread
-  2. _server_loop()   - handle each client serially, no client thread
-  3. _handle_client() - execute the job inline instead of queueing it
+  2. _server_loop()   - no client threads: _serve_multiplexed() select()s over the listening socket AND every open
+                        client, and serves one request at a time from whichever socket has one
+  3. _serve_frame()   - execute the job inline instead of queueing it
+
+Before 2026-12-02 a background Blender served each client INLINE until it disconnected, and the MCP server keeps its
+socket open between calls - so one idle MCP connection (often a finished session's) locked every other client out
+for as long as it lived: scripts were refused or waited out their timeouts beside an idle, listening Blender.
 
 Consequently the addon does NOT auto-start in background mode: register() would
 never return. Headless callers use MifBlender.serve_forever() explicitly.
@@ -49,6 +54,7 @@ import json
 import math
 import os
 import queue
+import select
 import socket
 import sys
 import threading
@@ -98,6 +104,9 @@ DEFAULT_JOB_TIMEOUT = 150.0
 PREAUTH_SECONDS = 30.0
 MAX_PENDING_AUTH = 4
 MAX_CLIENTS = 32
+# A BACKGROUND Blender reads a frame only once select() says it has started arriving, so an authenticated client's
+# frame must then finish within this many seconds: one stalled half-frame must not freeze every other client.
+FRAME_SECONDS = 60.0
 
 _JOBS: "queue.Queue[_Job]" = queue.Queue()
 _TIMER_REGISTERED = False
@@ -224,7 +233,13 @@ def _op_table():
     from . import extensions
     for name, fn in extensions.ops().items():
         table.setdefault(name, fn)
-    return table
+    # EVERY OP RUNS UNDER THE B653 GUARD (ops_common.base_while_stepping): a Blender crash, on every build, when a rigid
+    # body with a Collision or Particle System modifier steps frames after its mesh is written. Here, not in _dispatch, because
+    # batch and the version matrix call table[name] directly.
+    # ONE ALIAS SET PER CONCEPT (ops_common.SPELLINGS): a file path's or a frame range's other spellings are read as the
+    # op's own key here, for the same reason - batch and the version matrix reach the op through this table too.
+    from .ops_common import guard_stepping, with_spellings
+    return {name: guard_stepping(name, with_spellings(name, fn)) for name, fn in table.items()}
 
 
 def _builtin_op_table():
@@ -608,6 +623,14 @@ def _run_batch(params, table, started, committing=False):
                 "earlier one, and running on would turn one diagnosable error into several."
                 % (idx, name, len(skipped)))
     out["ok"] = not failed
+    # A FAILED BATCH CARRIES `error` (found from a user's error report, 2026-12-03): ok:false came with no error key, so a
+    # caller holding to "failure is the presence of error" read a batch whose every op failed as a success. The text
+    # names the first failed op and its own error; each op's is still in results.
+    if failed:
+        first = next((r for r in results if not r.get("ok")), {})
+        out["error"] = "%d of %d op(s) failed%s; the first, ops[%s] ('%s'): %s" % (
+            len(failed), len(prepared), (" and %d were not started" % len(skipped)) if skipped else "",
+            first.get("index"), first.get("op"), first.get("error"))
     return out
 
 
@@ -697,6 +720,7 @@ READBACK_SUPPRESSES = {
     "list_clip":              ("camera", "clip", "settings", "stabilization", "stabilizationResidual"),
     "list_libraries":         ("libraries",),
     "load_clip":              ("clip",),
+    "loft_garment":            ("counts",),
     "loop_cut":               ("after",),
     "make_faces_planar":      ("after",),
     "merge_vertices":         ("after",),
@@ -716,6 +740,7 @@ READBACK_SUPPRESSES = {
     "set_boids":               ("after",),
     "set_clip":               ("stabilizationResidual",),
     "set_collection_exporter": ("exporter",),
+    "set_compositing":         ("effects",),
     "set_custom_property":     ("libraryOverridable", "properties"),
     "set_force_field":         ("field",),
     "set_freestyle":           ("lineSets",),
@@ -751,7 +776,7 @@ READBACK_SUPPRESSES = {
 READBACK_REFUSED = (
     "object_info", "file_info", "list_group_nodes", "open_file", "mesh_stats", "ray_cast",
     "closest_point_on_mesh", "face_info", "vertex_info", "select_faces", "objects_overlap",
-    "render_info", "list_vertex_groups",
+    "render_info", "list_vertex_groups", "compositor_info",
 )
 
 # A WRITE OP'S READ, on which readBack:false suppresses nothing: these answer a read with the key their write echoes, and
@@ -804,7 +829,9 @@ def _execute(request):
         elif not ok and isinstance(response, dict):
             err = response.get("error") or response.get("stoppedBecause")
         from . import ops_preview as preview
-        journal.call_end(seq, endpoint, ok, err, (time.perf_counter() - started) * 1000.0, bulk=preview.take_journal())
+        verified = response.get("verified") if isinstance(response, dict) else None
+        journal.call_end(seq, endpoint, ok, err, (time.perf_counter() - started) * 1000.0, bulk=preview.take_journal(),
+                         verified=verified if isinstance(verified, bool) else None)
         artifacts.flush(endpoint, ok)
     return response
 
@@ -1157,6 +1184,10 @@ class MifBlenderServer:
             self.socket.settimeout(1.0)
         except Exception:
             return
+        if bpy.app.background:
+            self._serve_multiplexed()
+            self._log("accept loop exited")
+            return
 
         while self.running:
             try:
@@ -1167,60 +1198,10 @@ class MifBlenderServer:
                 except OSError:
                     # socket closed by stop()
                     break
-
-                if addr[0] != "127.0.0.1":
-                    # Cannot normally happen (we bind loopback) -- belt only.
-                    try:
-                        framing.send_json_message(
-                            client, {"ok": False, "error": "non-loopback caller rejected"})
-                        client.close()
-                    except Exception:
-                        pass
+                if not self._admit(client, addr):
                     continue
-
-                with self._count_lock:
-                    full = self._clients >= MAX_CLIENTS or self._pending_auth >= MAX_PENDING_AUTH
-                    if not full:
-                        self._clients += 1
-                        self._pending_auth += 1
-                if full:
-                    self._log("client from %s:%d refused: %d connections, %d not yet authenticated"
-                              % (addr[0], addr[1], self._clients, self._pending_auth))
-                    try:
-                        # what the client already sent is read and dropped first: a socket closed with unread bytes is
-                        # reset, and a reset discards the refusal on its way (measured: a client that sent its frame
-                        # at once got WinError 10053 and never the code busy below)
-                        stop_at, dropped = time.monotonic() + 0.5, 0      # bounded: half a second, 1 MiB
-                        try:
-                            while dropped < (1 << 20) and time.monotonic() < stop_at:
-                                client.settimeout(max(0.01, stop_at - time.monotonic()))
-                                chunk = client.recv(65536)
-                                if not chunk:
-                                    break
-                                dropped += len(chunk)
-                        except OSError:
-                            pass
-                        client.settimeout(2.0)
-                        framing.send_json_message(client, {
-                            "ok": False, "code": "busy",
-                            "error": "MifBlender refused this connection before reading it: %d connections are open "
-                                     "(cap %d) and %d have not sent a frame with a good token yet (cap %d). Nothing "
-                                     "was run. Close idle clients, or wait %d s for the unauthenticated ones to be "
-                                     "dropped." % (self._clients, MAX_CLIENTS, self._pending_auth, MAX_PENDING_AUTH,
-                                                   PREAUTH_SECONDS)})
-                    except Exception:
-                        pass
-                    try:
-                        client.close()
-                    except Exception:
-                        pass
-                    continue
-                self._log("client connected from %s:%d" % addr)
-                if bpy.app.background:
-                    self._handle_client(client)
-                else:
-                    threading.Thread(target=self._handle_client, args=(client,),
-                                     name="MifBlenderClient", daemon=True).start()
+                threading.Thread(target=self._handle_client, args=(client,),
+                                 name="MifBlenderClient", daemon=True).start()
             except Exception as exc:  # noqa: BLE001
                 if not self.running:
                     break
@@ -1228,109 +1209,222 @@ class MifBlenderServer:
                 time.sleep(0.5)
         self._log("accept loop exited")
 
+    def _admit(self, client, addr):
+        """A new connection: loopback only, and under the caps (MAX_CLIENTS, MAX_PENDING_AUTH). True = counted in and
+        ready to serve; False = refused (answered with code busy where it can be) and closed."""
+        if addr[0] != "127.0.0.1":
+            # Cannot normally happen (we bind loopback) -- belt only.
+            try:
+                framing.send_json_message(
+                    client, {"ok": False, "error": "non-loopback caller rejected"})
+                client.close()
+            except Exception:
+                pass
+            return False
+
+        with self._count_lock:
+            full = self._clients >= MAX_CLIENTS or self._pending_auth >= MAX_PENDING_AUTH
+            if not full:
+                self._clients += 1
+                self._pending_auth += 1
+        if full:
+            self._log("client from %s:%d refused: %d connections, %d not yet authenticated"
+                      % (addr[0], addr[1], self._clients, self._pending_auth))
+            try:
+                # what the client already sent is read and dropped first: a socket closed with unread bytes is
+                # reset, and a reset discards the refusal on its way (measured: a client that sent its frame
+                # at once got WinError 10053 and never the code busy below)
+                stop_at, dropped = time.monotonic() + 0.5, 0      # bounded: half a second, 1 MiB
+                try:
+                    while dropped < (1 << 20) and time.monotonic() < stop_at:
+                        client.settimeout(max(0.01, stop_at - time.monotonic()))
+                        chunk = client.recv(65536)
+                        if not chunk:
+                            break
+                        dropped += len(chunk)
+                except OSError:
+                    pass
+                client.settimeout(2.0)
+                framing.send_json_message(client, {
+                    "ok": False, "code": "busy",
+                    "error": "MifBlender refused this connection before reading it: %d connections are open "
+                             "(cap %d) and %d have not sent a frame with a good token yet (cap %d). Nothing "
+                             "was run. Close idle clients, or wait %d s for the unauthenticated ones to be "
+                             "dropped." % (self._clients, MAX_CLIENTS, self._pending_auth, MAX_PENDING_AUTH,
+                                           PREAUTH_SECONDS)})
+            except Exception:
+                pass
+            try:
+                client.close()
+            except Exception:
+                pass
+            return False
+        self._log("client connected from %s:%d" % addr)
+        return True
+
+    def _serve_multiplexed(self):
+        """BACKGROUND MODE, MAIN THREAD: one select() over the listening socket and every open client. A client is read
+        only when its next frame has started to arrive, so a kept-alive idle connection costs nothing and holds no one
+        out; requests from several clients are served one at a time, in arrival order, all on this thread."""
+        clients = {}                                   # socket -> per-connection state (_new_state)
+        try:
+            while self.running:
+                watch = [self.socket] + list(clients)
+                try:
+                    readable, _, broken = select.select(watch, [], watch, 1.0)
+                except (OSError, ValueError):
+                    # a socket closed under us (stop(), or a client gone between the list and the call)
+                    if not self.running or self.socket is None:
+                        break
+                    for c in [c for c in clients if c.fileno() < 0]:
+                        self._drop(c, clients.pop(c), "socket closed")
+                    continue
+                for c in broken:
+                    if c in clients:
+                        self._drop(c, clients.pop(c), "socket error")
+                for c in readable:
+                    if c is self.socket:
+                        try:
+                            client, addr = self.socket.accept()
+                        except (socket.timeout, BlockingIOError):
+                            continue
+                        except OSError:
+                            break                      # closed by stop()
+                        if self._admit(client, addr):
+                            clients[client] = self._new_state()
+                        continue
+                    st = clients.get(c)
+                    if st is None:
+                        continue
+                    try:
+                        keep = self._serve_frame(c, st, background=True)
+                    except Exception as exc:  # noqa: BLE001
+                        self._log("client handler error: %s" % exc)
+                        traceback.print_exc()
+                        keep = False
+                    if not keep:
+                        self._drop(c, clients.pop(c), None)
+                # a connection that never sends its first frame is dropped at PREAUTH_SECONDS, as in a window Blender
+                now = time.monotonic()
+                for c in [c for c, st in clients.items() if not st["authed"] and now - st["since"] > PREAUTH_SECONDS]:
+                    self._drop(c, clients.pop(c), "no frame within %d s of connecting" % PREAUTH_SECONDS)
+        finally:
+            for c in list(clients):
+                self._drop(c, clients.pop(c), None)
+
+    @staticmethod
+    def _new_state():
+        return {"authed": False, "since": time.monotonic()}
+
+    def _drop(self, client, st, why):
+        if why:
+            self._log("client dropped: %s" % why)
+        try:
+            client.close()
+        except Exception:
+            pass
+        with self._count_lock:
+            self._clients = max(0, self._clients - 1)
+            if not st["authed"]:
+                self._pending_auth = max(0, self._pending_auth - 1)
+
     # -- per-client loop ---------------------------------------------------
     def _handle_client(self, client):
-        """SOCKET THREAD. Zero bpy calls below this line -- see the module docstring.
-
-        (bpy.app.background is read, but that is an immutable process-level flag,
-        not scene data.)
-        """
-        background = bpy.app.background
-        authed = False
+        """CLIENT THREAD (window Blender). Zero bpy calls below this line -- see the module docstring."""
+        st = self._new_state()
         try:
             client.settimeout(None)  # block; the accept socket owns the stoppability
             while self.running:
-                try:
-                    if authed:
-                        request = framing.receive_framed_json(client)
-                    else:
-                        # the whole first frame by its deadline (PREAUTH_SECONDS); the keep-alive wait after it is open
-                        request = framing.receive_framed_json(client, deadline=time.monotonic() + PREAUTH_SECONDS)
-                        client.settimeout(None)
-                except socket.timeout as exc:
-                    self._log("client dropped: %s" % ("no frame within %d s of connecting (%s)" % (PREAUTH_SECONDS, exc)
-                                                      if not authed else exc))
-                    break
-                except json.JSONDecodeError as exc:
-                    # Must precede the ValueError arm below -- JSONDecodeError IS a
-                    # ValueError, and a mis-encoded body deserves a real answer
-                    # rather than a silent hang-up.
-                    self._reply(client, {"ok": False, "error": "malformed JSON body: %s" % exc})
-                    break
-                except (ConnectionError, OSError, ValueError) as exc:
-                    self._log("client gone / bad frame: %s" % exc)
-                    break
-
-                if not isinstance(request, dict):
-                    self._reply(client, {"ok": False,
-                                         "error": "frame must be a JSON object"})
-                    continue
-
-                if not self._auth_ok(request):
-                    self._reply(client, self._auth_refusal(request))
-                    break
-                if not authed:
-                    authed = True
-                    with self._count_lock:
-                        self._pending_auth = max(0, self._pending_auth - 1)
-
-                # REQUEST IDS (reqids.py): after the token, before the main thread. A replay, a call still running, an
-                # id used for another call and request_status are all answered here, so none of them waits for - or
-                # runs on - a main thread that may still be inside the call they ask about.
-                rid = request.get("requestId")
-                endpoint = request.get("endpoint") or request.get("op") or request.get("type")
-                if rid is not None:
-                    bad = reqids.valid(rid)
-                    if bad:
-                        if not self._reply(client, {"ok": False, "endpoint": endpoint, "error": bad}):
-                            break
-                        continue
-                if endpoint == "request_status":
-                    try:
-                        answer = reqids.answer_status(dict(request.get("params") or {}))
-                    except MifOpError as exc:
-                        answer = {"ok": False, "endpoint": "request_status", "error": str(exc)}
-                    except (AttributeError, TypeError, ValueError) as exc:
-                        answer = {"ok": False, "endpoint": "request_status", "error": "params: %s" % exc}
-                    if not self._reply(client, answer):
-                        break
-                    continue
-                if rid is not None and endpoint not in reqids.UNRECORDED:
-                    answer = reqids.begin(rid, endpoint, request.get("params"),
-                                          agent=journal.clean_agent(request.get("agent")))
-                    if answer is not None:
-                        if not self._reply(client, answer):
-                            break
-                        continue
-                else:
-                    rid = None
-
-                final = True
-                if background:
-                    # Main thread already -- run it here, timers are dead in -b.
-                    try:
-                        response = _execute(request)
-                    except BaseException as exc:      # noqa: BLE001 - recorded as ran (it may have), then re-raised
-                        reqids.end_unsent(rid, {"ok": False, "error": "%s escaped the op: %s"
-                                                                     % (type(exc).__name__, exc)})
-                        raise
-                else:
-                    response, final = self._run_on_main_thread(request)
-
-                if not self._reply(client, response, rid=rid if final else None):
+                if not self._serve_frame(client, st, background=False):
                     break
         except Exception as exc:  # noqa: BLE001
             self._log("client handler error: %s" % exc)
             traceback.print_exc()
         finally:
-            try:
-                client.close()
-            except Exception:
-                pass
+            self._drop(client, st, None)
+
+    def _serve_frame(self, client, st, background):
+        """Read ONE request frame from this client, answer it, and say whether to keep the connection (True) or close
+        it (False). Socket work only, except in background mode, where the op runs inline on this (the main) thread.
+
+        (bpy.app.background is read by the caller, an immutable process-level flag, not scene data.)
+        """
+        authed = st["authed"]
+        try:
+            if not authed:
+                # the whole first frame by its deadline (PREAUTH_SECONDS from connecting); the keep-alive wait after it
+                # is open
+                request = framing.receive_framed_json(client, deadline=st["since"] + PREAUTH_SECONDS)
+                client.settimeout(None)
+            elif background:
+                # select() said this frame has begun: it must finish soon, or every other client waits behind it
+                request = framing.receive_framed_json(client, deadline=time.monotonic() + FRAME_SECONDS)
+                client.settimeout(None)
+            else:
+                request = framing.receive_framed_json(client)
+        except socket.timeout as exc:
+            self._log("client dropped: %s" % ("no frame within %d s of connecting (%s)" % (PREAUTH_SECONDS, exc)
+                                              if not authed else exc))
+            return False
+        except json.JSONDecodeError as exc:
+            # Must precede the ValueError arm below -- JSONDecodeError IS a
+            # ValueError, and a mis-encoded body deserves a real answer
+            # rather than a silent hang-up.
+            self._reply(client, {"ok": False, "error": "malformed JSON body: %s" % exc})
+            return False
+        except (ConnectionError, OSError, ValueError) as exc:
+            self._log("client gone / bad frame: %s" % exc)
+            return False
+
+        if not isinstance(request, dict):
+            return self._reply(client, {"ok": False, "error": "frame must be a JSON object"})
+
+        if not self._auth_ok(request):
+            self._reply(client, self._auth_refusal(request))
+            return False
+        if not authed:
+            st["authed"] = True
             with self._count_lock:
-                self._clients = max(0, self._clients - 1)
-                if not authed:
-                    self._pending_auth = max(0, self._pending_auth - 1)
+                self._pending_auth = max(0, self._pending_auth - 1)
+
+        # REQUEST IDS (reqids.py): after the token, before the main thread. A replay, a call still running, an
+        # id used for another call and request_status are all answered here, so none of them waits for - or
+        # runs on - a main thread that may still be inside the call they ask about.
+        rid = request.get("requestId")
+        endpoint = request.get("endpoint") or request.get("op") or request.get("type")
+        if rid is not None:
+            bad = reqids.valid(rid)
+            if bad:
+                return self._reply(client, {"ok": False, "endpoint": endpoint, "error": bad})
+        if endpoint == "request_status":
+            try:
+                answer = reqids.answer_status(dict(request.get("params") or {}))
+            except MifOpError as exc:
+                answer = {"ok": False, "endpoint": "request_status", "error": str(exc)}
+            except (AttributeError, TypeError, ValueError) as exc:
+                answer = {"ok": False, "endpoint": "request_status", "error": "params: %s" % exc}
+            return self._reply(client, answer)
+        if rid is not None and endpoint not in reqids.UNRECORDED:
+            answer = reqids.begin(rid, endpoint, request.get("params"),
+                                  agent=journal.clean_agent(request.get("agent")))
+            if answer is not None:
+                return self._reply(client, answer)
+        else:
+            rid = None
+
+        final = True
+        if background:
+            # Main thread already -- run it here, timers are dead in -b.
+            try:
+                response = _execute(request)
+            except BaseException as exc:      # noqa: BLE001 - recorded as ran (it may have), then re-raised
+                reqids.end_unsent(rid, {"ok": False, "error": "%s escaped the op: %s"
+                                                             % (type(exc).__name__, exc)})
+                raise
+        else:
+            response, final = self._run_on_main_thread(request)
+
+        return self._reply(client, response, rid=rid if final else None)
 
     def _run_on_main_thread(self, request):
         """Hand the request to the main thread and WAIT for it.
@@ -1358,7 +1452,7 @@ class MifBlenderServer:
             return job.response, True
         # final=False: this refusal is not the call's reply. The drain timer settles the request id - forgotten if the
         # job never starts, its real reply kept if it finishes later - so a repeat runs or replays, never runs twice.
-        return {"ok": False,
+        return {"ok": False, "code": "job_timeout",
                 "error": "timed out after %.0fs waiting for Blender's main thread. "
                          "Blender is busy (modal operator, long bake, or a dialog is "
                          "open). The job was cancelled if it had not started; if it "

@@ -5,6 +5,8 @@ keep.
     rbx_checkpoint  save a named copy of a subtree (Clone) under ServerStorage.MifBridgeCheckpoints, list them, restore
                     one over the subtree in one undo step, drop one. ServerStorage, never Workspace: a cloned Script
                     under Workspace would run in the next play test. Clone keeps scripts' sources, attributes and tags.
+    rbx_place_copies the marked copies rbx_launch left in places/<port>/copies: list them with their markers and the
+                    Studio that has each open, move ones no Studio has open aside, and back
     rbx_cleanup     empty Folders and Models, the bridge's own leftovers (Workspace.MifScratch, the checkpoints folder)
                     and top-level names held more than once, under a root; dry run by default; an apply removes only
                     what it listed as removable, in one undo group, each removal read back
@@ -13,6 +15,7 @@ Built on rbx_clone, rbx_destroy (Parent = nil inside the recording, so rbx_undo 
 rbx_set_props, rbx_undo_group and the query and read_many ops. No plugin change. NEVER RAISE.
 """
 import functools
+import os
 import re
 import time
 from typing import Any
@@ -267,3 +270,245 @@ def rbx_cleanup(root: Any = "game", dry_run: bool = True, remove: list = None, m
     c = T.rbx_undo_group("commit")
     out.update(ok=bool(c.get("ok")), removed=done, undo="one rbx_undo brings every removed instance back")
     return out
+
+
+# ---------------------------------------------------------------- the marked copies rbx_launch left on disk
+MAX_PATHS = 50
+PLACE_EXTS = (".rbxl", ".rbxlx")
+
+
+def _L():
+    from mif_roblox import launch as L
+    return L
+
+
+def _places_root():
+    from mif_roblox import daemon as D
+    return os.path.join(D.home(), "places")
+
+
+def _default_port():
+    from mif_roblox import daemon as D
+    return D.DEFAULT_PORT
+
+
+def _norm(path):
+    return os.path.normcase(os.path.abspath(path))
+
+
+def _stamp(path):
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(os.path.getmtime(path)))
+
+
+def _markers(path):
+    """(markerPort, launched, note) read from a place file; None values and a note when it cannot be read."""
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read()
+        if path.lower().endswith(".rbxlx"):
+            text = data.decode("utf-8")
+            return _L()._port_marker(text)[1], _L()._launched_text(text), None
+        from mif_roblox import rbxl as RB
+        return RB.read_marker(data), RB.read_launched(data), None
+    except Exception as exc:  # noqa: BLE001 - an unreadable file is listed with why, never skipped
+        return None, None, "the file could not be read as a place (%s: %s)" % (type(exc).__name__, exc)
+
+
+def _lock(path):
+    """Studio's <place>.lock beside a place file: {path, pid, live} or None. Studio writes the opening Studio's pid on its
+    first line (with its image name, the user and a GUID) and leaves the file after that Studio exits, so a lock names
+    the last opener, live or not."""
+    lk = path + ".lock"
+    if not os.path.isfile(lk):
+        return None
+    try:
+        with open(lk, encoding="utf-8", errors="replace") as fh:
+            first = (fh.read(200).split() or [""])[0]
+        pid = int(first)
+    except (OSError, ValueError):
+        return {"path": lk, "pid": None, "live": None}
+    return {"path": lk, "pid": pid, "live": pid in {q for q, _s in _L().running()}}
+
+
+def _open_places():
+    """(opened, unknown, starting): the normalized place each running edit Studio opened with -localPlaceFile -> its pid,
+    the pids whose place cannot be known (command line unreadable, or no local file), and the places of launches still
+    starting. Play-test processes are skipped."""
+    L = _L()
+    opened, unknown = {}, []
+    for pid, _start in L.running():
+        args = L.CMD_ARGS(pid)
+        if args is None:
+            unknown.append(pid)
+            continue
+        if "-playTestSessionGuid" in args:
+            continue
+        place = L._place_arg(args)
+        if place is None:
+            unknown.append(pid)
+        else:
+            opened[_norm(place)] = pid
+    starting = set()
+    try:
+        now = time.time()
+        for r in L._read_records():
+            if r.get("pending") and now - r.get("t0", 0) <= L.PENDING_SECONDS and r.get("place"):
+                starting.add(_norm(r["place"]))
+    except Exception:  # noqa: BLE001 - unreadable records: no launch is known to be starting
+        pass
+    return opened, sorted(unknown), starting
+
+
+def _rows(sub, port):
+    """(port, path) of every file under places/<port>/<sub> (copies, or copies_removed/<when>)."""
+    root, out = _places_root(), []
+    if not os.path.isdir(root):
+        return out
+    for p in sorted(os.listdir(root)):
+        if not p.isdigit() or (port is not None and int(p) != int(port)):
+            continue
+        base = os.path.join(root, p, sub)
+        if not os.path.isdir(base):
+            continue
+        for dirpath, _dirs, files in os.walk(base):
+            names = set(files)
+            for f in sorted(files):
+                if f.lower().endswith(".lock") and f[:-5] in names:
+                    continue                     # a copy's lock travels in its copy's row
+                out.append((int(p), os.path.join(dirpath, f)))
+    return out
+
+
+def _describe(port, path, opened, starting):
+    if path.lower().endswith(PLACE_EXTS):
+        mp, launched, note = _markers(path)
+    else:
+        mp, launched, note = None, None, "not a place file"
+    row = {"path": path, "port": port, "name": os.path.basename(path), "bytes": os.path.getsize(path),
+           "modified": _stamp(path), "markerPort": mp, "launched": launched,
+           "openBy": opened.get(_norm(path)), "launchStarting": _norm(path) in starting, "lock": _lock(path)}
+    if row["openBy"] is None and row["lock"] and row["lock"]["live"]:
+        row["openBy"] = row["lock"]["pid"]
+    if mp is not None and mp != port and port != _default_port():
+        row["markerMismatch"] = "the file carries MifBridgePort = %s but sits in port %d's folder" % (mp, port)
+    if note:
+        row["note"] = note
+    return row
+
+
+def _check_paths(paths, sub):
+    """(rows, refusal): each path an existing file directly in places/<port>/copies (sub copies) or in
+    places/<port>/copies_removed/<when> (sub copies_removed)."""
+    if isinstance(paths, str):
+        paths = [paths]
+    if not isinstance(paths, list) or not paths or not all(isinstance(p, str) and p for p in paths):
+        return None, _no("paths is a list of 1-%d file paths from the list action" % MAX_PATHS)
+    if len(paths) > MAX_PATHS:
+        return None, _no("%d paths is more than %d" % (len(paths), MAX_PATHS), refusedRule="too-many")
+    root, rows, seen = _norm(_places_root()), [], set()
+    want = 3 if sub == "copies" else 4
+    for p in paths:
+        n = _norm(p)
+        if n in seen:
+            return None, _no("%s is named twice" % p, refusedRule="duplicate-path")
+        seen.add(n)
+        rel = os.path.relpath(n, root).split(os.sep) if n.startswith(root + os.sep) else None
+        if not rel or len(rel) != want or not rel[0].isdigit() or rel[1] != os.path.normcase(sub):
+            return None, _no("%s is not a file in MifBridge's places/<port>/%s folder" % (
+                p, sub if sub == "copies" else sub + "/<when>"), refusedRule="not-a-copy")
+        if not os.path.isfile(p):
+            return None, _no("%s does not exist" % p, refusedRule="missing")
+        rows.append((int(rel[0]), os.path.abspath(p)))
+    return rows, None
+
+
+@_tool
+def rbx_place_copies(action: str = "list", port: int = None, paths: Any = None, confirm: bool = False) -> dict:
+    """Roblox Studio: list the marked copies rbx_launch(place_file=...) left in MifBridge's places/<port>/copies folders,
+    and move ones no Studio has open aside, or back. No Studio or daemon is needed: this reads and moves files only.
+
+    rbx_launch opens a person's place as a copy in places/<port>/copies/, carrying ServerStorage.MifBridgePort (on a lane
+    port) and MifBridgeLaunched. A copy stays after its Studio closes, and a later rbx_launch of a place with that file
+    name refuses (copy-exists) when the copy differs from a fresh one, because a save in a lane Studio lands in the copy.
+    So a stale copy blocks the next launch until it is opened as itself, replaced with fresh true, or moved aside here.
+
+    action "list" (the default): every file under places/<port>/copies and places/<port>/copies_removed (all ports, or
+    port's), each with path, port, name, bytes, modified, markerPort and launched (read from the file; .rbxlx and binary
+    .rbxl), openBy (the pid of a running edit Studio that opened it with -localPlaceFile, else null), launchStarting (a
+    launch still starting names it, or a lock naming a running Studio), lock (Studio's <name>.lock beside it: the pid of
+    the last Studio that opened it, and whether that pid is a running Studio; Studio leaves the lock after it exits), and
+    markerMismatch when the marker names another lane port. unknownStudios lists
+    running Studios whose place cannot be known (command line unreadable, or a place opened from inside Studio).
+
+    action "remove": paths (1-50 files from the list's copies) are MOVED to places/<port>/copies_removed/<when>/, never
+    deleted, each with its lock, and each move is read back (gone from copies, there with the same size). Needs confirm true, since a copy
+    may hold work saved in a lane Studio. Refused whole, before anything moves: a copy a running Studio has open or a
+    launch still starting names (open-in-studio); any running Studio whose place cannot be known (studio-place-unknown:
+    it could have the copy open); a copy in the default port's folder (default-port: the person's own Studio opened it,
+    so the person moves it); a path not directly in a places/<port>/copies folder (not-a-copy).
+
+    action "restore": paths from the list's removed rows are moved back into places/<port>/copies; refused whole when a
+    file of that name is already there (copy-exists), so nothing is written over.
+
+    Answers ok, action, copies and removed (list), or moved [{from, to, bytes}] (remove, restore), with unknownStudios."""
+    if action not in ("list", "remove", "restore"):
+        return _no("action is list, remove or restore")
+    if port is not None and (not isinstance(port, int) or isinstance(port, bool) or port <= 0):
+        return _no("port is a positive whole number, or omitted for every port")
+    opened, unknown, starting = _open_places()
+    if action == "list":
+        copies = [_describe(p, f, opened, starting) for p, f in _rows("copies", port)]
+        removed = [_describe(p, f, opened, starting) for p, f in _rows("copies_removed", port)]
+        return {"ok": True, "action": "list", "count": len(copies), "copies": copies, "removed": removed,
+                "unknownStudios": unknown, "folder": _places_root()}
+    if confirm is not True:
+        return _no("%s moves files in MifBridge's places folder: pass confirm true (a copy may hold work saved in a lane "
+                   "Studio; remove moves it aside and restore brings it back)" % action, refusedRule="needs-confirm")
+    rows, bad = _check_paths(paths, "copies" if action == "remove" else "copies_removed")
+    if bad:
+        return bad
+    if port is not None and any(p != port for p, _f in rows):
+        return _no("a path is not in port %d's folder" % port, refusedRule="other-port")
+    plan = []
+    if action == "remove":
+        dp = _default_port()
+        for p, f in rows:
+            if p == dp:
+                return _no("%s is in the default port's folder (%d): the person's own Studio opened it, so the person "
+                           "moves it; nothing was moved" % (f, dp), refusedRule="default-port")
+            lk = _lock(f)
+            by = opened.get(_norm(f)) or (lk["pid"] if lk and lk["live"] else None)
+            if by is not None or _norm(f) in starting:
+                return _no("%s is open in Studio pid %s (or a launch naming it is starting): close that Studio first; "
+                           "nothing was moved" % (f, by or "starting"), refusedRule="open-in-studio", openBy=by)
+        if unknown:
+            return _no("running Studio pid(s) %s opened a place this cannot read, so any of them could have a copy "
+                       "open; nothing was moved" % ", ".join(str(x) for x in unknown),
+                       refusedRule="studio-place-unknown", unknownStudios=unknown)
+        when = time.strftime("%Y%m%d-%H%M%S")
+        for p, f in rows:
+            plan.append((f, os.path.join(_places_root(), str(p), "copies_removed", when, os.path.basename(f))))
+    else:
+        for p, f in rows:
+            dest = os.path.join(_places_root(), str(p), "copies", os.path.basename(f))
+            if os.path.exists(dest) or os.path.exists(dest + ".lock"):
+                return _no("%s already exists, so %s was not moved back over it; nothing was moved" % (dest, f),
+                           refusedRule="copy-exists", copy=dest)
+            plan.append((f, dest))
+        if len({_norm(d) for _s, d in plan}) != len(plan):
+            return _no("two of the paths would restore to one file name; nothing was moved", refusedRule="copy-exists")
+    plan = plan + [(a + ".lock", b + ".lock") for a, b in plan if os.path.isfile(a + ".lock")]
+    moved = []
+    for src, dest in plan:
+        size = os.path.getsize(src)
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        try:
+            os.replace(src, dest)
+        except OSError as exc:
+            return {"ok": False, "ran": True, "action": action, "moved": moved,
+                    "error": "moving %s to %s failed (%s); %d moved before it" % (src, dest, exc, len(moved))}
+        if os.path.exists(src) or not os.path.isfile(dest) or os.path.getsize(dest) != size:
+            return {"ok": False, "ran": True, "action": action, "moved": moved,
+                    "error": "%s did not read back at %s with %d bytes" % (src, dest, size)}
+        moved.append({"from": src, "to": dest, "bytes": size})
+    return {"ok": True, "ran": True, "action": action, "moved": moved, "verified": True, "unknownStudios": unknown}

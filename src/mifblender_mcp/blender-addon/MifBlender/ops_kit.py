@@ -2504,7 +2504,7 @@ _RULES = ("up", "height", "cavity", "random", "dirt", "fromWeight", "adjust", "n
           "fromMaterial")
 _ATTR_TYPES = ("BYTE_COLOR", "FLOAT_COLOR", "FLOAT")
 _NOISE_KEYS = {"scale", "seed", "amount", "octaves"}
-_ADJUST_KEYS = {"levels", "hsv", "brightnessContrast"}
+_ADJUST_KEYS = {"levels", "hsv", "brightnessContrast", "smooth", "useMask"}
 
 
 def _dirt_tones(mesh, blur_strength, blur_iterations, clean, dirt, dirt_only, normalize):
@@ -2550,11 +2550,30 @@ def _dirt_tones(mesh, blur_strength, blur_iterations, clean, dirt, dirt_only, no
 
 
 def _adjust_plan(spec):
-    """adjust {levels {offset, gain}, hsv {hue, saturation, value}, brightnessContrast {brightness, contrast}}, checked."""
-    if not isinstance(spec, dict) or not spec or set(spec) - _ADJUST_KEYS:
+    """adjust {levels {offset, gain}, hsv {hue, saturation, value}, brightnessContrast {brightness, contrast},
+    smooth {iterations, strength}, useMask}, checked."""
+    if not isinstance(spec, dict) or not spec or set(spec) - _ADJUST_KEYS or set(spec) == {"useMask"}:
         raise MifOpError("adjust is {levels: {offset, gain}, hsv: {hue, saturation, value}, brightnessContrast: "
-                         "{brightness, contrast}} - one or more; got %r. NOTHING was changed." % (spec,))
+                         "{brightness, contrast}, smooth: {iterations, strength}} - one or more - and useMask; got %r. "
+                         "NOTHING was changed." % (spec,))
     plan = {}
+    sm = spec.get("smooth")
+    if sm is not None:
+        if sm is True:
+            sm = {}
+        if not isinstance(sm, dict) or set(sm) - {"iterations", "strength"}:
+            raise MifOpError("adjust.smooth is true or {iterations, strength}, got %r. NOTHING was changed." % (sm,))
+        its = take_int(sm, "iterations", default=1)
+        st = finite_float(sm.get("strength", 0.5), "adjust.smooth.strength")
+        if not 1 <= its <= 100 or not 0.0 < st <= 1.0:
+            raise MifOpError("adjust.smooth.iterations is 1-100 and strength above 0 to 1, got %r and %r. NOTHING was "
+                             "changed." % (its, st))
+        plan["smooth"] = (its, st)
+    if spec.get("useMask") is not None:
+        if not isinstance(spec["useMask"], bool):
+            raise MifOpError("adjust.useMask is true or false, got %r. NOTHING was changed." % (spec["useMask"],))
+        if spec["useMask"]:
+            plan["useMask"] = True
     for key, fields, defaults in (("levels", ("offset", "gain"), (0.0, 1.0)),
                                   ("hsv", ("hue", "saturation", "value"), (0.5, 1.0, 1.0)),
                                   ("brightnessContrast", ("brightness", "contrast"), (0.0, 0.0))):
@@ -2571,6 +2590,66 @@ def _adjust_plan(spec):
         raise MifOpError("adjust.hsv.hue is 0 to 1 (0.5 leaves it), as Blender's Hue/Saturation/Value. NOTHING was "
                          "changed.")
     return plan
+
+
+def _vc_smooth(mesh, cur, chans, corner_vert, iterations, strength):
+    """adjust.smooth, the sculpt Color Filter's SMOOTH: each vertex's colour moves `strength` of the way to the mean of
+    its edge neighbours', `iterations` times, all at once per pass, on the channels asked. On face corners the vertex's
+    colour is its corners' mean, and each corner moves by its vertex's change, so a sharp split between faces keeps its
+    step. cur (RGBA x elements) is changed in place."""
+    nv = len(mesh.vertices)
+    ev = [0] * (2 * len(mesh.edges))
+    mesh.edges.foreach_get("vertices", ev)
+    nbr = [[] for _ in range(nv)]
+    for k in range(0, len(ev), 2):
+        nbr[ev[k]].append(ev[k + 1])
+        nbr[ev[k + 1]].append(ev[k])
+    if corner_vert is None:
+        per_v = [[cur[4 * i + c] for c in chans] for i in range(nv)]
+    else:
+        sums = [[0.0] * len(chans) for _ in range(nv)]
+        cnt = [0] * nv
+        for li, vi in enumerate(corner_vert):
+            cnt[vi] += 1
+            for k, c in enumerate(chans):
+                sums[vi][k] += cur[4 * li + c]
+        per_v = [[x / cnt[i] for x in sums[i]] if cnt[i] else [0.0] * len(chans) for i in range(nv)]
+    start = [list(p) for p in per_v]
+    for _ in range(iterations):
+        nxt = []
+        for i in range(nv):
+            if not nbr[i]:
+                nxt.append(per_v[i])
+                continue
+            mean = [sum(per_v[j][k] for j in nbr[i]) / len(nbr[i]) for k in range(len(chans))]
+            nxt.append([per_v[i][k] + strength * (mean[k] - per_v[i][k]) for k in range(len(chans))])
+        per_v = nxt
+    if corner_vert is None:
+        for i in range(nv):
+            for k, c in enumerate(chans):
+                cur[4 * i + c] = per_v[i][k]
+    else:
+        for li, vi in enumerate(corner_vert):
+            for k, c in enumerate(chans):
+                cur[4 * li + c] = min(1.0, max(0.0, cur[4 * li + c] + per_v[vi][k] - start[vi][k]))
+
+
+def _vc_mask_blend(mesh, cur, orig, corner_vert, obj_name):
+    """adjust.useMask: each element keeps (mask) of its old colour - new = old + (1 - mask) x (adjusted - old), the
+    sculpt mask's own weighting (a masked vertex is protected). Refused when the mesh has no mask."""
+    from .ops_sculpt import _mask_read                               # noqa: PLC0415
+    mask, where = _mask_read(mesh)
+    if where is None:
+        raise MifOpError("adjust.useMask weights by the sculpt mask, and '%s' has none - sculpt_mask makes one. NOTHING "
+                         "was changed." % obj_name)
+    n = len(cur) // 4
+    for i in range(n):
+        m = min(1.0, max(0.0, mask[i if corner_vert is None else corner_vert[i]]))
+        f = 1.0 - m
+        for c in range(4):
+            cur[4 * i + c] = orig[4 * i + c] + f * (cur[4 * i + c] - orig[4 * i + c])
+    return {"storage": where, "maskedVertices": sum(1 for x in mask if x >= 0.5),
+            "partlyMasked": sum(1 for x in mask if 0.0 < x < 0.5)}
 
 
 def _bc_coeffs(brightness, contrast):
@@ -2880,7 +2959,11 @@ def op_set_vertex_color_by_rule(params):
       adjust    change what the attribute already holds, no mask computed: adjust {levels {offset, gain}: gain x (value +
                 offset); hsv {hue (0.5 leaves it), saturation, value}: RGB only; brightnessContrast {brightness,
                 contrast} -100 to 100} - Blender's Levels, Hue/Saturation/Value and Brightness/Contrast, in that order,
-                then invert; the attribute must exist
+                then invert; the attribute must exist. SMOOTH AND THE MASK (2026-12-02), the sculpt Color Filter's other
+                two: smooth {iterations (1-100, default 1), strength (0-1, default 0.5)} runs first - each vertex's
+                colour moves strength of the way to its edge neighbours' mean per pass, on the channels asked (a
+                corner moves by its vertex's change) - and useMask true weights the whole adjustment by 1 - the
+                sculpt mask (sculpt_mask makes it; refused without one), so masked vertices keep their colour
       noise     (2026-11-25) a breakup term: noise {scale (m per feature, default a tenth of the largest side), seed,
                 amount (0-1, default 1), octaves (1-8, default 3)} gives 1 - amount x (1 - n), n a fractal Perlin 0-1 at
                 the world position - combine multiply breaks up a mask, amount 0 leaves it
@@ -3171,6 +3254,13 @@ def op_set_vertex_color_by_rule(params):
         chans = _CHANNELS[channel]
         lv, hsv, bc = adjust.get("levels"), adjust.get("hsv"), adjust.get("brightnessContrast")
         ab = _bc_coeffs(*bc) if bc else None
+        orig = list(cur)
+        corner_vert = None
+        if domain == "CORNER":
+            corner_vert = [0] * len(mesh.loops)
+            mesh.loops.foreach_get("vertex_index", corner_vert)
+        if adjust.get("smooth"):
+            _vc_smooth(mesh, cur, chans, corner_vert, *adjust["smooth"])
         for i in range(n):
             px = cur[4 * i:4 * i + 4]
             for c in chans:
@@ -3187,6 +3277,8 @@ def op_set_vertex_color_by_rule(params):
                     px[c] = 1.0 - px[c]
                 px[c] = min(1.0, max(0.0, px[c]))
             cur[4 * i:4 * i + 4] = px
+        if adjust.get("useMask"):
+            mask_row = _vc_mask_blend(mesh, cur, orig, corner_vert, obj.name)
         vals = [None] * n
     elif domain == "CORNER":
         loop_v = [0] * len(mesh.loops)
@@ -3296,7 +3388,9 @@ def op_set_vertex_color_by_rule(params):
         out["group"] = groups[0] if isinstance(group, str) else groups
         out["weightCombine"] = weight_combine
     if rule == "adjust":
-        out["adjust"] = {k: list(v) for k, v in adjust.items()}
+        out["adjust"] = {k: (list(v) if isinstance(v, tuple) else v) for k, v in adjust.items()}
+        if adjust.get("useMask"):
+            out["adjust"]["mask"] = mask_row
         out.pop("range", None)
         out.pop("combine", None)
     return out

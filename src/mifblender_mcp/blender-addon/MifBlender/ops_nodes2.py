@@ -7,7 +7,7 @@ ships no scatter asset (Blender's bundled Scatter on Surface is in the essential
 
   build_node_graph         a graph spec (what list_group_nodes spec:true returns) built into a NEW node group, or into a
                            tree the one resolver reaches, replacing what it holds - then read back against the spec
-  arrange_nodes            every top-level node put in columns by its distance from the tree's output, links untouched
+  arrange_nodes            every node put in columns by its distance from the tree's output, a Frame as one block, links untouched
   node_group_input_usage   each group input: read inside or not, reaching the output or not, through nested groups, and
                            what every modifier and group node using the group sets it to
   scatter_on_surface       a Geometry Nodes scatter (Distribute Points on Faces, Instance on Points) on a mesh, measured
@@ -109,6 +109,72 @@ def _iface_spec(tree):
     return rows
 
 
+def _iface_sockets(tree):
+    """The interface SOCKET items in the order _iface_spec lists them (4.0+ only; [] on 3.6)."""
+    if not hasattr(tree, "interface"):
+        return []
+    return [it for it in tree.interface.items_tree if getattr(it, "item_type", "SOCKET") == "SOCKET"]
+
+
+def _panels_spec(tree):
+    """The group's interface panels (4.0+) as [{name, open, description, parent, sockets}] - sockets are indexes into
+    the spec's interface list, parent the name of the panel holding this one (4.4.0 and later nest panels; 4.2.17 keeps one at the root).
+    Added 2026-12-02: a spec carried the sockets in order and not the panels holding them, so a copy came out flat."""
+    if not hasattr(tree, "interface"):
+        return []
+    index = {it.as_pointer(): k for k, it in enumerate(_iface_sockets(tree))}
+    rows = []
+    for it in tree.interface.items_tree:
+        if getattr(it, "item_type", None) != "PANEL":
+            continue
+        row = {"name": it.name, "open": not bool(getattr(it, "default_closed", False)),
+               "sockets": [index[c.as_pointer()] for c in getattr(it, "interface_items", [])
+                           if getattr(c, "item_type", None) == "SOCKET" and c.as_pointer() in index]}
+        if getattr(it, "description", ""):
+            row["description"] = it.description
+        par = getattr(it, "parent", None)
+        if par is not None and par.name and getattr(par, "parent", None) is not None:
+            row["parent"] = par.name                  # the root panel has an empty name and no parent
+        rows.append(row)
+    return rows
+
+
+def _build_panels(tree, panels, socks, tail):
+    """Panels from a spec onto a tree whose interface sockets `socks` were just made in spec order. Each panel is made,
+    nested under its parent, and given its sockets in the listed order; every step is read back and a build that will
+    not hold it (4.2 keeps a panel inside a panel at the root) is refused by name."""
+    if not panels:
+        return
+    if not hasattr(tree, "interface"):
+        raise MifOpError("the spec carries %d interface panel(s) and Blender %s has none - panels arrived in 4.0; drop "
+                         "the spec's panels to build the sockets flat. %s"
+                         % (len(panels), bpy.app.version_string, tail))
+    iface = tree.interface
+    made = {}
+    for p in panels:
+        try:
+            panel = iface.new_panel(p["name"], description=str(p.get("description") or ""),
+                                    default_closed=not bool(p.get("open", True)))
+        except (TypeError, RuntimeError) as exc:
+            raise MifOpError("Blender would not make interface panel '%s': %s. %s" % (p["name"], exc, tail))
+        made[p["name"]] = panel
+    for p in panels:
+        if p.get("parent"):
+            outer = made[p["parent"]]
+            panel = made[p["name"]]
+            iface.move_to_parent(panel, outer, len(outer.interface_items))
+            if panel.parent is None or panel.parent.name != outer.name:
+                raise MifOpError("Blender %s would not put panel '%s' inside panel '%s' - a panel in a panel is "
+                                 "measured on 4.4.0 and later (4.2.17 keeps it at the root). %s" % (bpy.app.version_string, p["name"], p["parent"], tail))
+    for p in panels:
+        panel = made[p["name"]]
+        for k in p.get("sockets") or []:
+            sock = socks[k]
+            iface.move_to_parent(sock, panel, len(panel.interface_items))
+            if sock.parent is None or sock.parent.name != panel.name:
+                raise MifOpError("Blender would not put socket '%s' in panel '%s'. %s" % (sock.name, p["name"], tail))
+
+
 def graph_spec(tree, groups=None):
     """A tree as data build_node_graph takes back: interface, nodes (type, place, settings, socket values, items, zone
     pairing, nested group) and links by socket index. Nested groups are added to `groups` once each."""
@@ -176,6 +242,9 @@ def graph_spec(tree, groups=None):
     spec = {"format": SPEC_FORMAT, "treeType": tree.bl_idname, "blender": bpy.app.version_string,
             "interface": _iface_spec(tree) if tree.bl_idname in _TREE_TYPES and _has_interface(tree) else [],
             "nodes": nodes, "links": links}
+    panels = _panels_spec(tree) if spec["interface"] else []
+    if panels:
+        spec["panels"] = panels
     if top and groups:
         spec["groups"] = groups
     return spec
@@ -202,7 +271,7 @@ def _check_spec(spec, tail, what="spec"):
     if not isinstance(spec, dict):
         raise MifOpError("%s is a graph spec {format, treeType, interface, nodes, links, groups} - what "
                          "list_group_nodes spec:true returns; got %r. %s" % (what, type(spec).__name__, tail))
-    bad = sorted(set(spec) - {"format", "treeType", "blender", "interface", "nodes", "links", "groups"})
+    bad = sorted(set(spec) - {"format", "treeType", "blender", "interface", "panels", "nodes", "links", "groups"})
     if bad:
         raise MifOpError("%s has unknown key(s) %s. %s" % (what, bad, tail))
     if spec.get("format") not in (None, SPEC_FORMAT):
@@ -238,6 +307,41 @@ def _check_spec(spec, tail, what="spec"):
                 or not isinstance(it.get("socketType"), str):
             raise MifOpError("%s interface[%d] is {name, inOut INPUT|OUTPUT, socketType, default, min, max}, got "
                              "%r. %s" % (what, k, it, tail))
+    panels = spec.get("panels") or []
+    if not isinstance(panels, list):
+        raise MifOpError("%s panels is a list of {name, open, description, parent, sockets}. %s" % (what, tail))
+    pnames = [p.get("name") for p in panels if isinstance(p, dict)]
+    n_iface = len(spec.get("interface") or [])
+    held = []
+    for k, p in enumerate(panels):
+        if not isinstance(p, dict) or not isinstance(p.get("name"), str) or not p["name"]:
+            raise MifOpError("%s panels[%d] is {name, open, description, parent, sockets [interface index]}, got %r. %s"
+                             % (what, k, p, tail))
+        extra = sorted(set(p) - {"name", "open", "description", "parent", "sockets"})
+        if extra:
+            raise MifOpError("%s panel '%s' has unknown key(s) %s. %s" % (what, p["name"], extra, tail))
+        if pnames.count(p["name"]) > 1:
+            raise MifOpError("%s names panel '%s' more than once. %s" % (what, p["name"], tail))
+        if p.get("parent") is not None and (p["parent"] not in pnames or p["parent"] == p["name"]):
+            raise MifOpError("%s panel '%s' names parent %r, which is not another panel in the spec. %s"
+                             % (what, p["name"], p["parent"], tail))
+        socks = p.get("sockets") or []
+        if not isinstance(socks, list) or any(not isinstance(i, int) or isinstance(i, bool) or not 0 <= i < n_iface
+                                              for i in socks):
+            raise MifOpError("%s panel '%s' sockets are indexes into the spec's %d interface socket(s), got %r. %s"
+                             % (what, p["name"], n_iface, socks, tail))
+        held.extend(socks)
+    twice = sorted({i for i in held if held.count(i) > 1})
+    if twice:
+        raise MifOpError("%s puts interface socket(s) %s in more than one panel. %s" % (what, twice, tail))
+    seen_chain = {p["name"]: p.get("parent") for p in panels}
+    for name in seen_chain:
+        trail, cur = set(), name
+        while cur is not None:
+            if cur in trail:
+                raise MifOpError("%s panel parents loop through '%s'. %s" % (what, name, tail))
+            trail.add(cur)
+            cur = seen_chain.get(cur)
     groups = spec.get("groups") or {}
     if not isinstance(groups, dict):
         raise MifOpError("%s groups is {name: spec}. %s" % (what, tail))
@@ -343,11 +447,16 @@ def _fill(tree, spec, group_map, tail):
     """Build spec into an EMPTY tree. Raises MifOpError naming what would not go in; the caller rolls back."""
     made = {}
     if _has_interface(tree):
+        socks = []
         for it in spec.get("interface") or []:
             sock = N._iface_new(tree, it["name"], it["socketType"], it["inOut"])
+            socks.append(sock)
             for k, attr in (("min", "min_value"), ("max", "max_value")):
                 if it.get(k) is not None and hasattr(sock, attr):
-                    setattr(sock, attr, float(it[k]))
+                    # an Int socket's bounds are ints: float() was refused with a TypeError, so an Int input read by
+                    # graph_spec (min -2147483648.0) would not build back (found 2026-12-02)
+                    cast = int if isinstance(getattr(sock, attr), int) else float
+                    setattr(sock, attr, cast(it[k]))
             if it.get("default") is not None and hasattr(sock, "default_value"):
                 try:
                     cur = sock.default_value
@@ -361,6 +470,7 @@ def _fill(tree, spec, group_map, tail):
                         sock.default_value = tuple(val) if isinstance(val, list) else val
                 except (TypeError, ValueError, AttributeError):
                     pass                               # a pointer default naming nothing in this file stays empty
+        _build_panels(tree, spec.get("panels") or [], socks, tail)
     for row in spec["nodes"]:
         try:
             node = tree.nodes.new(row["type"])
@@ -502,11 +612,35 @@ def spec_differences(want, got):
         diffs.append("link %s %s" % (list(lk), "missing" if lk in wl else "not in the spec"))
     for io in ("INPUT", "OUTPUT"):
         # per direction: 3.6 lists a group's inputs before its outputs whatever order they were made in
-        wi = [(i.get("name"), i.get("socketType")) for i in want.get("interface") or [] if i.get("inOut") == io]
-        gi = [(i.get("name"), i.get("socketType")) for i in got.get("interface") or [] if i.get("inOut") == io]
+        wi = [(i.get("name"), i.get("socketType")) for i in _canon_iface(want) if i.get("inOut") == io]
+        gi = [(i.get("name"), i.get("socketType")) for i in _canon_iface(got) if i.get("inOut") == io]
         if wi != gi:
             diffs.append("interface %ss read %s, spec %s" % (io.lower(), gi, wi))
+    wp, gp = _panel_rows(want), _panel_rows(got)
+    if wp != gp:
+        diffs.append("interface panels read %s, spec %s" % (gp, wp))
     return diffs
+
+
+def _canon_iface(spec):
+    """A spec's interface in the order Blender holds it: sockets in no panel first, then each panel's in panel order.
+    Blender keeps a group's loose sockets above its panels, so a hand-written spec that lists a loose socket after a
+    panel's sockets is built in this order (measured 2026-12-02 on 5.3.0)."""
+    iface = spec.get("interface") or []
+    panels = spec.get("panels") or []
+    held = [i for p in panels for i in p.get("sockets") or [] if 0 <= i < len(iface)]
+    return [s for k, s in enumerate(iface) if k not in held] + [iface[i] for i in held]
+
+
+def _panel_rows(spec):
+    """A spec's panels as comparable rows: (name, open, parent, the held sockets as (name, inOut)) - by socket name, not
+    index, since 3.6-style input-before-output ordering may differ while the panel holds the same sockets."""
+    iface = spec.get("interface") or []
+    rows = []
+    for p in spec.get("panels") or []:
+        held = [(iface[i].get("name"), iface[i].get("inOut")) for i in p.get("sockets") or [] if 0 <= i < len(iface)]
+        rows.append((p.get("name"), bool(p.get("open", True)), p.get("parent"), sorted(held)))
+    return sorted(rows)
 
 
 # ------------------------------------------------------------------------------------------------ build_node_graph
@@ -518,7 +652,8 @@ def op_build_node_graph(params):
     """Build a graph spec - what list_group_nodes spec:true returns - in one call, then read it back against the spec.
 
     params:
-      spec (dict)      {format, treeType, interface [{name, inOut, socketType, default, min, max}], nodes [{name,
+      spec (dict)      {format, treeType, interface [{name, inOut, socketType, default, min, max}], panels [{name,
+                       open, description, parent, sockets [interface index]}] (4.0+; nested panels 4.4+), nodes [{name,
                        type (bl_idname), location, width, label, parent, mute, hide, properties, nodeGroup,
                        pairedOutput, items {collection: [{name, type}]}, inputs [{i, id, value}], outputs [{i,
                        value}] (a Value or RGB node's own value), colorRamp, curveMapping}], links [[fromNode, outputIndex, toNode, inputIndex]], groups {name: spec}}
@@ -530,6 +665,10 @@ def op_build_node_graph(params):
     whether it matches the spec's copy), else built from spec.groups. Socket identifiers on group, group input/output
     and zone nodes are counters a new tree restarts, so links and values address sockets by index.
     Reply: tree, nodes, links, groupsBuilt, groupsReused, matchesSpec and differences (from the built tree's own spec).
+    2026-12-02: a spec carried a group's sockets and not the 4.0+ panels holding them, so a copied group came out with
+    its sockets ungrouped. spec.panels now carries each panel (name, open, description, its parent panel, the sockets it
+    holds) both ways; a spec with panels is refused on 3.6 (no panels) and a nested panel on a build that keeps it at
+    the root (4.2), each by name, and matchesSpec compares the panels too.
     """
     reject_unknown(params, BUILD_NODE_GRAPH_PARAMS, "build_node_graph")
     tail = "NOTHING was changed."
@@ -645,19 +784,144 @@ def _boxes_overlap(a, b):
     return a[0] < b[2] and b[0] < a[2] and a[3] < b[1] and b[3] < a[1]
 
 
+_FRAME_PAD = 30.0         # design choice: the space between a frame's edge and the nodes it holds
+_FRAME_LABEL = 40.0       # design choice: room for a frame's label above the nodes it holds
+
+
+def _abs_loc(node):
+    """A node's location in the tree's own space. node.location is relative to its parent Frame on every build
+    (measured 2026-12-02 on 3.6.23, 4.2.17, 4.4.0, 5.0.1 and 5.3.0); location_absolute is read-only help from 4.4."""
+    x, y = float(node.location[0]), float(node.location[1])
+    p = node.parent
+    while p is not None:
+        x += float(p.location[0])
+        y += float(p.location[1])
+        p = p.parent
+    return x, y
+
+
+def _set_abs(node, xy):
+    px, py = _abs_loc(node.parent) if node.parent is not None else (0.0, 0.0)
+    node.location = (xy[0] - px, xy[1] - py)
+
+
+def _columns(units, feeds, fed_by, gx, gy):
+    """Units {key: (width, height, sortY)} in columns by distance from the output side. Returns (top-left positions
+    with the first column-0 unit at (0, its y), column of each linked unit, loose keys, the anchor key)."""
+    loose = [k for k in units if not feeds[k] and not fed_by[k]]
+    placed = [k for k in units if k not in loose]
+    col = {}
+
+    def depth(name, trail=()):
+        if name in col:
+            return col[name]
+        if name in trail or len(trail) > 512:
+            return 0
+        col[name] = 0 if not feeds[name] else 1 + max(depth(m, trail + (name,)) for m in feeds[name])
+        return col[name]
+    for k in placed:
+        depth(k)
+    ncols = (max(col.values()) + 1) if col else 0
+    by_col = [[k for k in placed if col[k] == c] for c in range(ncols)]
+    rank = {}
+    for c, members in enumerate(by_col):
+        if c == 0:
+            members.sort(key=lambda k: -units[k][2])
+        else:
+            members.sort(key=lambda k: (sum(rank[m] for m in feeds[k] if m in rank) /
+                                        max(1, sum(1 for m in feeds[k] if m in rank)), -units[k][2]))
+        for i, k in enumerate(members):
+            rank[k] = i
+    pos = {}
+    x = 0.0
+    for c, members in enumerate(by_col):
+        if c > 0:
+            x -= max(units[k][0] for k in members) + gx
+        total = sum(units[k][1] for k in members) + gy * (len(members) - 1)
+        y = total / 2.0
+        for k in members:
+            pos[k] = (x, y)
+            y -= units[k][1] + gy
+    anchor = by_col[0][0] if by_col and by_col[0] else None
+    if pos:
+        bottom = min(p[1] - units[k][1] for k, p in pos.items())
+        left = min(p[0] for p in pos.values())
+        lx, ly = left, bottom - 2 * gy - 40.0
+    else:
+        lx, ly = 0.0, 0.0
+    for k in sorted(loose):
+        pos[k] = (lx, ly)
+        lx += units[k][0] + gx
+    if anchor is None and loose:
+        anchor = sorted(loose)[0]
+    return pos, col, sorted(loose), anchor
+
+
+def _block(tree, container, gx, gy, empty):
+    """Lay out the nodes whose parent is `container` (None: the top level), a Frame among them as ONE unit holding its
+    own laid-out block. Returns (positions {node name: top-left relative to the block's top-left}, width, height,
+    columns, loose, anchor, units) or None when the container holds no node that is not a Frame."""
+    children = [n for n in tree.nodes if n.parent == container]
+    units, inner = {}, {}
+    for n in children:
+        if n.bl_idname == "NodeFrame":
+            sub = _block(tree, n, gx, gy, empty)
+            if sub is None:
+                empty.append(n.name)
+                continue
+            ys = [_abs_loc(tree.nodes[k])[1] for k in sub[0] if tree.nodes[k].bl_idname != "NodeFrame"]
+            units[n.name] = (sub[1], sub[2], max(ys) if ys else _abs_loc(n)[1])
+            inner[n.name] = sub[0]
+        else:
+            units[n.name] = (float(n.width), _height(n), _abs_loc(n)[1])
+    if not units:
+        return None
+
+    def unit_of(node):
+        while node is not None and node.parent != container:
+            node = node.parent
+        return node.name if node is not None and node.name in units else None
+    feeds = {k: set() for k in units}
+    fed_by = {k: set() for k in units}
+    for lk in tree.links:
+        a, b = unit_of(lk.from_node), unit_of(lk.to_node)
+        if a and b and a != b:
+            feeds[a].add(b)
+            fed_by[b].add(a)
+    pos, col, loose, anchor = _columns(units, feeds, fed_by, gx, gy)
+    left = min(p[0] for p in pos.values())
+    top = max(p[1] for p in pos.values())
+    right = max(p[0] + units[k][0] for k, p in pos.items())
+    bottom = min(p[1] - units[k][1] for k, p in pos.items())
+    pad, label = (_FRAME_PAD, _FRAME_LABEL) if container is not None else (0.0, 0.0)
+    out = {}
+    for k, (x, y) in pos.items():
+        rx, ry = x - left + pad, y - top - pad - label
+        out[k] = (rx, ry)
+        for d, (dx, dy) in inner.get(k, {}).items():
+            out[d] = (rx + dx, ry + dy)
+    return out, (right - left) + 2 * pad, (top - bottom) + 2 * pad + label, col, loose, anchor, units
+
+
 def op_arrange_nodes(params):
     """Lay out a node tree in columns by each node's distance from the output, links untouched.
 
     params:
       group / tree (str)  a node group, or scene:compositor, scene:world, material:<name>, world:<name>, light:<name>
       gap [x, y]          the space between columns and between nodes in a column, node units, default [80, 30]
-    Every top-level node that is not a Frame is placed: a node no link leaves is column 0 (the output side, kept where
-    the first such node was); every other node one column left of the furthest node it feeds. In a column, nodes keep
-    the order of the nodes they feed. Nodes with no link at all go in a row under the graph. Nodes inside a Frame stay
-    where they are (their location is the frame's to keep). Heights are estimated - Blender sizes a node only when the
-    editor draws it - from its sockets and settings (a design choice, named in the reply).
-    Reply: moved [{node, from, to}], columns, loose, framedKept, overlaps (of the estimated boxes, 0 when nothing
-    touches) and linksUnchanged.
+    Every node that is not a Frame is placed: a node no link leaves is column 0 (the output side, kept where the first
+    such node was); every other node one column left of the furthest node it feeds. In a column, nodes keep the order of
+    the nodes they feed. Nodes with no link at all go in a row under the graph. A Frame is ONE block: the nodes inside it
+    are laid out the same way among themselves, the frame placed around them (30 units of padding, 40 for its label - a
+    design choice) and the block placed in the outer layout by the links leaving and entering it; frames in frames
+    nest. Heights are estimated - Blender sizes a node only when the editor draws it - from its sockets and settings (a
+    design choice, named in the reply).
+    2026-12-02: nodes inside a Frame used to be left where they were. A child's location is relative to its frame on
+    every build (3.6.23, 4.2.17, 4.4.0, 5.0.1, 5.3.0 measured; location_absolute is 4.4+ read help), so positions are
+    worked in the tree's own space and written back relative to each parent.
+    Reply: moved [{node, from, to, column, frame}] (tree-space locations), columns, loose, frames [{frame, nodes, box
+    [left, top, right, bottom]}], emptyFrames (left where they are), overlaps (of the estimated boxes of the nodes,
+    0 when nothing touches), outsideFrame (nodes whose box leaves their frame's) and linksUnchanged.
     """
     reject_unknown(params, ARRANGE_NODES_PARAMS, "arrange_nodes")
     tail = "NOTHING was moved."
@@ -668,85 +932,71 @@ def op_arrange_nodes(params):
     gx, gy = finite_floats(list(gap), "gap")
     if not (0.0 <= gx <= 2000.0 and 0.0 <= gy <= 2000.0):
         raise MifOpError("gap is 0-2000 node units on each axis, got [%g, %g]. %s" % (gx, gy, tail))
-    nodes = [n for n in tree.nodes if n.parent is None and n.bl_idname != "NodeFrame"]
-    framed = sorted(n.name for n in tree.nodes if n.parent is not None)
+    nodes = [n for n in tree.nodes if n.bl_idname != "NodeFrame"]
     if not nodes:
-        raise MifOpError("'%s' has no top-level node to arrange (%d in frames). %s" % (tree.name, len(framed), tail))
-    names = {n.name for n in nodes}
-    feeds = {n.name: set() for n in nodes}
-    fed_by = {n.name: set() for n in nodes}
-    for lk in tree.links:
-        a, b = lk.from_node.name, lk.to_node.name
-        if a in names and b in names and a != b:
-            feeds[a].add(b)
-            fed_by[b].add(a)
+        raise MifOpError("'%s' has no node to arrange (only %d frame(s)). %s" % (tree.name, len(tree.nodes), tail))
     links_before = N._link_sig(tree)
-    loose = [n for n in nodes if not feeds[n.name] and not fed_by[n.name]]
-    placed = [n for n in nodes if n not in loose]
-    col = {}
+    empty = []
+    rel, _w, _h, col, loose, anchor, units = _block(tree, None, gx, gy, empty)
+    ax, ay = _abs_loc(tree.nodes[anchor])
+    dx, dy = ax - rel[anchor][0], ay - rel[anchor][1]
+    target = {k: (v[0] + dx, v[1] + dy) for k, v in rel.items()}
+    before = {n.name: _abs_loc(n) for n in tree.nodes}
 
-    def depth(name, trail=()):
-        if name in col:
-            return col[name]
-        if name in trail or len(trail) > 512:
-            return 0
-        col[name] = 0 if not feeds[name] else 1 + max(depth(m, trail + (name,)) for m in feeds[name])
-        return col[name]
-    for n in placed:
-        depth(n.name)
-    ncols = (max(col.values()) + 1) if col else 0
-    by_col = [[n for n in placed if col[n.name] == c] for c in range(ncols)]
-    rank = {}
-    for c, members in enumerate(by_col):
-        if c == 0:
-            members.sort(key=lambda n: -n.location[1])
-        else:
-            members.sort(key=lambda n: (sum(rank[m] for m in feeds[n.name] if m in rank) /
-                                        max(1, sum(1 for m in feeds[n.name] if m in rank)), -n.location[1]))
-        for k, n in enumerate(members):
-            rank[n.name] = k
-    anchor = by_col[0][0] if by_col and by_col[0] else nodes[0]
-    ax, ay = float(anchor.location[0]), float(anchor.location[1])
-    new = {}
-    x = 0.0
-    for c, members in enumerate(by_col):
-        width = max(float(n.width) for n in members)
-        if c > 0:
-            x -= width + gx
-        heights = [_height(n) for n in members]
-        total = sum(heights) + gy * (len(members) - 1)
-        y = total / 2.0
-        for n, h in zip(members, heights):
-            new[n.name] = (x, y)
-            y -= h + gy
-    if by_col:
-        dx, dy = ax - new[anchor.name][0], ay - new[anchor.name][1]
-        new = {k: (v[0] + dx, v[1] + dy) for k, v in new.items()}
-        bottom = min(v[1] - _height(tree.nodes[k]) for k, v in new.items())
-        left = min(v[0] for v in new.values())
-    else:
-        bottom, left = ay, ax
-    lx = left
-    for n in sorted(loose, key=lambda n: n.name):
-        new[n.name] = (lx, bottom - 2 * gy - 40.0)
-        lx += float(n.width) + gx
-    moved = []
+    def top_unit(node):
+        while node.parent is not None:
+            node = node.parent
+        return node.name
+
+    def frame_depth(node):
+        d, p = 0, node.parent
+        while p is not None:
+            d, p = d + 1, p.parent
+        return d
+    # outer frames first: a child's relative location is worked from its parent's NEW place
+    for n in sorted((tree.nodes[k] for k in target), key=frame_depth):
+        _set_abs(n, target[n.name])
+    moved, frames = [], []
     for n in nodes:
-        old = [round(n.location[0], 2), round(n.location[1], 2)]
-        n.location = new[n.name]
-        moved.append({"node": n.name, "from": old, "to": [round(n.location[0], 2), round(n.location[1], 2)],
-                      "column": col.get(n.name)})
-    boxes = {n.name: (n.location[0], n.location[1], n.location[0] + n.width, n.location[1] - _height(n))
-             for n in nodes}
+        old, now = before[n.name], _abs_loc(n)
+        row = {"node": n.name, "from": [round(old[0], 2), round(old[1], 2)], "to": [round(now[0], 2), round(now[1], 2)],
+               "column": col.get(top_unit(n))}
+        if n.parent is not None:
+            row["frame"] = n.parent.name
+        moved.append(row)
+    boxes = {}
+    for n in nodes:
+        x, y = _abs_loc(n)
+        boxes[n.name] = (x, y, x + float(n.width), y - _height(n))
+    outside = []
+    for f in [n for n in tree.nodes if n.bl_idname == "NodeFrame" and n.name in target]:
+        held = [n for n in nodes if any(p == f for p in _parents(n))]
+        x, y = _abs_loc(f)
+        sub = [boxes[n.name] for n in held]
+        right = max(b[2] for b in sub) + _FRAME_PAD
+        bottom = min(b[3] for b in sub) - _FRAME_PAD
+        box = [round(x, 2), round(y, 2), round(right, 2), round(bottom, 2)]
+        if not f.shrink:
+            f.width, f.height = right - x, y - bottom   # a frame that does not shrink keeps its own size: fit it
+        frames.append({"frame": f.name, "nodes": len(held), "box": box})
+        outside.extend(n.name for n in held if boxes[n.name][0] < x or boxes[n.name][1] > y)
     keys = sorted(boxes)
     overlaps = [[a, b] for i, a in enumerate(keys) for b in keys[i + 1:] if _boxes_overlap(boxes[a], boxes[b])]
-    return {"tree": tree.name, "treeType": tree.bl_idname, "arranged": len(nodes), "columns": ncols,
-            "moved": moved, "loose": sorted(n.name for n in loose), "framedKept": framed,
+    return {"tree": tree.name, "treeType": tree.bl_idname, "arranged": len(nodes),
+            "columns": (max(col.values()) + 1) if col else 0, "moved": moved, "loose": loose, "frames": frames,
+            "emptyFrames": sorted(empty), "outsideFrame": sorted(outside),
             "overlaps": overlaps[:20], "overlapCount": len(overlaps), "linksUnchanged": N._link_sig(tree) == links_before,
             "gap": [gx, gy],
             "heightRule": ("estimated: %g header + %g per shown socket + %g per drawn setting (at most %d) + 160 for a "
                            "ramp or curve - a design choice; node.dimensions is 0 until the editor draws the node"
                            % (_HEADER_H, _ROW_H, _SETTING_H, _SETTINGS_SHOWN))}
+
+
+def _parents(node):
+    p = node.parent
+    while p is not None:
+        yield p
+        p = p.parent
 
 
 # ------------------------------------------------------------------------------------------ node_group_input_usage
@@ -1186,7 +1436,7 @@ def op_scatter_on_surface(params):
         scales = [max(s) for _l, s in sample]
         out["scaleRange"] = [round(min(scales), 4), round(max(scales), 4)]
         if len(sample) > 1:
-            locs = [l for l, _s in sample]
+            locs = [loc for loc, _s in sample]
             best = min((locs[i] - locs[j]).length for i in range(len(locs)) for j in range(i + 1, min(len(locs),
                                                                                                       i + 200)))
             out["minSpacing"] = round(best, 6)

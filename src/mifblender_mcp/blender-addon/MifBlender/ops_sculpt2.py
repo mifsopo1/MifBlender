@@ -359,6 +359,17 @@ def _unified(ts, sculpt):
     return ups if ups is not None else ts.unified_paint_settings
 
 
+def _toggles(b, ups):
+    """Where the unified-size and unified-strength toggles in force live. MEASURED 2026-12-02: 5.3.0 gives Brush its
+    own use_unified_size / use_unified_strength / _weight / _color / _input_samples ("toggles are now stored per brush
+    rather than per scene", the 5.3 notes) - setting the brush's left UnifiedPaintSettings.use_unified_size as it was
+    (False from factory settings, where 5.2.1's read True), so reading the scene's answered the wrong toggle. 3.6-5.2
+    keep them on the unified settings."""
+    if b is not None and "use_unified_size" in b.bl_rna.properties:
+        return b, "Brush (per brush, 5.3+)"
+    return ups, "UnifiedPaintSettings (per scene)"
+
+
 def _available_brushes(api):
     if not api["assets"]:
         return sorted(b.name for b in bpy.data.brushes if getattr(b, "use_paint_sculpt", False))
@@ -374,15 +385,19 @@ def _available_brushes(api):
 def _brush_reply(ts, sculpt, api):
     b = sculpt.brush
     ups = _unified(ts, sculpt)
+    tg, tg_from = _toggles(b, ups)
     k = 0.5 if api["diameter"] else 1.0
-    size_src = ups if ups.use_unified_size else b
-    str_src = ups if ups.use_unified_strength else b
+    size_src = ups if tg.use_unified_size else b
+    str_src = ups if tg.use_unified_strength else b
     lib = getattr(b, "library", None)
     return {"brush": b.name, "type": getattr(b, api["typeField"], None),
             "from": ("asset library %s" % lib.name) if lib is not None else "this file",
             "radius": round(size_src.size * k, 4), "radiusWorld": round(getattr(size_src, api["worldField"]) * k, 6),
-            "radiusUnit": b.use_locked_size, "unifiedSize": bool(ups.use_unified_size),
-            "strength": round(str_src.strength, 6), "unifiedStrength": bool(ups.use_unified_strength),
+            "radiusUnit": b.use_locked_size, "unifiedSize": bool(tg.use_unified_size),
+            "strength": round(str_src.strength, 6), "unifiedStrength": bool(tg.use_unified_strength),
+            "unifiedTogglesOn": tg_from,
+            "radiusFrom": "unified settings" if tg.use_unified_size else "the brush",
+            "strengthFrom": "unified settings" if tg.use_unified_strength else "the brush",
             "direction": b.direction, "autosmooth": round(b.auto_smooth_factor, 6), "hardness": round(b.hardness, 6),
             "normalRadius": round(b.normal_radius_factor, 6), "frontFaceOnly": bool(b.use_frontface),
             "falloff": getattr(b, api["falloffField"], None),
@@ -416,7 +431,9 @@ def op_sculpt_brush_settings(params):
       strength (0-10), direction ADD | SUBTRACT, autosmooth (0-1), hardness (0-1), normalRadius (0-2),
       frontFaceOnly (bool), falloff SMOOTH | SMOOTHER | SPHERE | ROOT | SHARP | LIN | POW4 | INVSQUARE | CONSTANT
       unifiedSize, unifiedStrength (bool)   share size / strength across brushes; radius and strength go to whichever
-                           holds them (the unified settings when on)
+                           holds them (the unified settings when on). The toggles are the BRUSH's own on 5.3+ (stored
+                           per brush there - 2026-12-02), the scene's unified settings before; unifiedTogglesOn,
+                           radiusFrom and strengthFrom in each block say which was read
       detail {type RELATIVE | CONSTANT | BRUSH | MANUAL, size (pixels), resolution (CONSTANT, per unit), percent,
               refine SUBDIVIDE | COLLAPSE | SUBDIVIDE_COLLAPSE}   the dynamic-topology detail settings
     These are interactive settings: sculpt_stroke's mesh-space brushes do not read them. Every value is read back.
@@ -519,12 +536,13 @@ def op_sculpt_brush_settings(params):
                 sculpt.brush = bpy.data.brushes[name]
         b = sculpt.brush
         ups = _unified(ts, sculpt)
+        tg = _toggles(b, ups)[0]
         if "unifiedSize" in want:
-            ups.use_unified_size = want["unifiedSize"]
+            tg.use_unified_size = want["unifiedSize"]
         if "unifiedStrength" in want:
-            ups.use_unified_strength = want["unifiedStrength"]
+            tg.use_unified_strength = want["unifiedStrength"]
         k = 2.0 if api["diameter"] else 1.0
-        size_dst = ups if ups.use_unified_size else b
+        size_dst = ups if tg.use_unified_size else b
         if "radius" in want:
             size_dst.size = int(round(want["radius"] * k))
         if "radiusWorld" in want:
@@ -534,7 +552,7 @@ def op_sculpt_brush_settings(params):
             if hasattr(ups, "use_locked_size"):
                 ups.use_locked_size = want["radiusUnit"]
         if "strength" in want:
-            (ups if ups.use_unified_strength else b).strength = want["strength"]
+            (ups if tg.use_unified_strength else b).strength = want["strength"]
         for key, attr in (("direction", "direction"), ("autosmooth", "auto_smooth_factor"), ("hardness", "hardness"),
                           ("normalRadius", "normal_radius_factor"), ("frontFaceOnly", "use_frontface"),
                           ("falloff", api["falloffField"])):
@@ -575,8 +593,195 @@ def op_sculpt_brush_settings(params):
     return out
 
 
+# ------------------------------------------------------------------------------------------------- multires manage
+
+MULTIRES_MANAGE_PARAMS = ("object", "name", "action", "modifier", "levels", "mode", "source")
+_MR_ACTIONS = ("ADD", "APPLY_BASE", "RESHAPE", "REBUILD")
+_MR_MODES = ("CATMULL_CLARK", "SIMPLE", "LINEAR")
+
+
+def _mr_eval_world(obj, np):
+    ev = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    me = ev.to_mesh()
+    try:
+        co = np.empty(len(me.vertices) * 3)
+        me.vertices.foreach_get("co", co)
+    finally:
+        ev.to_mesh_clear()
+    mw = np.array(obj.matrix_world)
+    return co.reshape(-1, 3) @ mw[:3, :3].T + mw[:3, 3]
+
+
+def _mr_state(obj, mod_name, np):
+    """A Multires modifier's levels and its displacement, read off the object: the top level as it evaluates against
+    the base mesh's own smooth subdivision to the same level (a temporary Subdivision Surface with the modifier's
+    quality, UV and boundary smoothing and creases), vertex for vertex, in WORLD units. Every other modifier, and the
+    Multires itself for the reference, is switched off for the reading and put back after."""
+    mod = obj.modifiers[mod_name]
+    out = {"modifier": mod_name, "levels": mod.levels, "sculptLevels": mod.sculpt_levels,
+           "renderLevels": mod.render_levels, "totalLevels": mod.total_levels,
+           "baseVertices": len(obj.data.vertices)}
+    if mod.total_levels == 0:
+        out.update(topVertices=len(obj.data.vertices), maxDisplacement=0.0, meanDisplacement=0.0)
+        return out
+    # BY NAME: a modifier read off the stack is a new Python wrapper each time, so `is` never matches it (a probe that
+    # compared by `is` switched the Multires off too and read the 8-vertex cage as the top level)
+    shown = [(m.name, m.show_viewport) for m in obj.modifiers]
+    view = mod.levels
+    tmp = None
+    try:
+        for m in obj.modifiers:
+            if m.name != mod_name:
+                m.show_viewport = False
+        mod.levels = mod.total_levels
+        top = _mr_eval_world(obj, np)
+        mod.show_viewport = False
+        tmp = obj.modifiers.new("MifMultiresReference", "SUBSURF")
+        tmp.levels = mod.total_levels
+        for k in ("quality", "uv_smooth", "boundary_smooth", "use_creases", "use_custom_normals"):
+            if hasattr(tmp, k) and hasattr(mod, k):
+                setattr(tmp, k, getattr(mod, k))
+        ref = _mr_eval_world(obj, np)
+    finally:
+        if tmp is not None:
+            obj.modifiers.remove(tmp)
+        mod = obj.modifiers[mod_name]
+        mod.levels = view
+        for n, v in shown:
+            obj.modifiers[n].show_viewport = v
+    out["topVertices"] = len(top)
+    if len(top) != len(ref):
+        out.update(maxDisplacement=None, meanDisplacement=None,
+                   displacementNote="the top level has %d vertices and the base's own subdivision %d, so no vertex "
+                                    "pairs up and the displacement is not read" % (len(top), len(ref)))
+        return out
+    d = np.linalg.norm(top - ref, axis=1)
+    out.update(maxDisplacement=round(float(d.max()), 6) if len(d) else 0.0,
+               meanDisplacement=round(float(d.mean()), 6) if len(d) else 0.0)
+    return out
+
+
+def op_multires_manage(params):
+    """Manage a mesh's Multiresolution modifier, each action read back as the levels and the displacement between the
+    base and the top level, before and after (2026-12-04).
+
+    action:
+      ADD         levels (default 1) more levels by mode CATMULL_CLARK (default) | SIMPLE | LINEAR; the modifier is
+                  added first when the mesh has none (removed again if the subdivide is refused).
+      REBUILD     rebuild every lower level from a dense mesh that is itself a subdivision; the modifier must have no
+                  level yet, and a mesh that is not one is refused by name.
+      APPLY_BASE  fit the base mesh to the top level's shape (object.multires_base_apply); the levels are kept.
+      RESHAPE     copy the shape of source (a mesh object with exactly the top level's vertex count) into the levels
+                  (object.multires_reshape).
+    ADD and REBUILD run subdivide_multires itself (its memory estimate and refusals; its reply is under `subdivide`),
+    so there is one subdivide in the add-on. modifier names the Multires (default the first). OBJECT mode only.
+
+    THE DISPLACEMENT (maxDisplacement, meanDisplacement, world units): every top-level vertex against the same vertex
+    of the base mesh's own smooth subdivision to the same level - what the levels hold beyond a plain subdivision of the
+    base. A fresh CATMULL_CLARK ADD reads 0 (3.6.23, 4.2.17, 5.0.1: under 4e-15 on a cube at 2 levels); a RESHAPE from
+    a copy of the top level with one vertex raised 0.3 reads 0.3.
+
+    Blender's multires operators read the object from the context: APPLY_BASE and RESHAPE run under a context override
+    (object, active_object, selected_objects, selected_editable_objects - temp_override, 3.2 and later; RESHAPE reads
+    the source as the other selected object), measured the same on 3.6.23, 4.2.17 and 5.0.1 (2026-12-04)."""
+    tail = "NOTHING was changed."
+    reject_unknown(params, MULTIRES_MANAGE_PARAMS, "multires_manage")
+    obj = get_object(take(params, "object", "name", required=True, kind=str), want_mesh=True)
+    require_editable(obj, "subdivided")
+    action = str(take(params, "action", required=True, kind=str)).upper()
+    if action not in _MR_ACTIONS:
+        raise MifOpError("action must be one of %s, got %r. %s" % (", ".join(_MR_ACTIONS), params.get("action"), tail))
+    for key, only in (("levels", "ADD"), ("mode", "ADD"), ("source", "RESHAPE")):
+        if params.get(key) is not None and action != only:
+            raise MifOpError("%s is for action %s, not %s. %s" % (key, only, action, tail))
+    if obj.mode != "OBJECT":
+        raise MifOpError("'%s' is in %s mode; Multires is managed in OBJECT mode. %s" % (obj.name, obj.mode, tail))
+    want = take(params, "modifier", default=None, kind=str)
+    mrs = [m.name for m in obj.modifiers if m.type == "MULTIRES"]
+    if want is not None:
+        if want not in mrs:
+            raise MifOpError("'%s' has no Multires modifier '%s'; it has %s. %s"
+                             % (obj.name, want, ", ".join(mrs) or "none", tail))
+        mod_name = want
+    elif mrs:
+        mod_name = mrs[0]
+    elif action == "ADD":
+        mod_name = None
+    else:
+        raise MifOpError("'%s' has no Multires modifier to %s - action ADD adds one. %s"
+                         % (obj.name, action.lower().replace("_", " "), tail))
+    import numpy as np                            # noqa: PLC0415
+
+    before = _mr_state(obj, mod_name, np) if mod_name else None
+    out = {"object": obj.name, "action": action, "modifierCreated": False}
+    if action in ("ADD", "REBUILD"):
+        sub = {"object": obj.name}
+        if action == "ADD":
+            mode = str(take(params, "mode", default="CATMULL_CLARK", kind=str)).upper()
+            if mode not in _MR_MODES:
+                raise MifOpError("mode must be one of %s, got %r. %s" % (", ".join(_MR_MODES), params.get("mode"),
+                                                                        tail))
+            sub.update(mode=mode, levels=take_int(params, "levels", default=1))
+        else:
+            if before["totalLevels"] != 0:
+                raise MifOpError("'%s' already has %d level(s); REBUILD makes levels from a dense base and needs none. "
+                                 "%s" % (mod_name, before["totalLevels"], tail))
+            sub["mode"] = "REBUILD"
+        if mod_name is None:
+            mod_name = obj.modifiers.new("Multires", "MULTIRES").name
+            out["modifierCreated"] = True
+        sub["modifier"] = mod_name
+        from .ops_topology import op_subdivide_multires   # noqa: PLC0415 - the add-on's one Multires subdivide
+        try:
+            out["subdivide"] = op_subdivide_multires(sub)
+        except MifOpError:
+            if out["modifierCreated"]:
+                obj.modifiers.remove(obj.modifiers[mod_name])
+            raise
+    else:
+        sel = [obj]
+        if action == "RESHAPE":
+            src = get_object(take(params, "source", required=True, kind=str), want_mesh=True)
+            if src.name == obj.name:
+                raise MifOpError("source is the object being reshaped; name another mesh. %s" % tail)
+            if before["totalLevels"] == 0:
+                raise MifOpError("'%s' has no level to reshape - ADD levels first. %s" % (mod_name, tail))
+            n_src = len(_mr_eval_world(src, np))
+            if n_src != before["topVertices"]:
+                raise MifOpError("source '%s' has %d vertices and the top level of '%s' has %d; a reshape pairs them "
+                                 "one to one. %s" % (src.name, n_src, obj.name, before["topVertices"], tail))
+            sel = [obj, src]
+            out["source"] = src.name
+        elif before["totalLevels"] == 0:
+            raise MifOpError("'%s' has no level, so the base has nothing to fit - ADD levels first. %s"
+                             % (mod_name, tail))
+        op = bpy.ops.object.multires_base_apply if action == "APPLY_BASE" else bpy.ops.object.multires_reshape
+        base0 = np.empty(len(obj.data.vertices) * 3)
+        obj.data.vertices.foreach_get("co", base0)
+        try:
+            with bpy.context.temp_override(object=obj, active_object=obj, selected_objects=sel,
+                                           selected_editable_objects=sel):
+                res = op(modifier=mod_name)
+        except RuntimeError as exc:
+            raise MifOpError("Blender refused %s on '%s': %s. %s"
+                             % (action, obj.name, str(exc).replace("Error: ", "").strip(), tail)) from None
+        if "FINISHED" not in res:
+            raise MifOpError("Blender answered %s to %s on '%s'. %s" % (sorted(res), action, obj.name, tail))
+    after = _mr_state(obj, mod_name, np)
+    out.update(modifier=mod_name, before=before, after=after)   # READ BACK: levels and displacement, before and after
+    if action in ("APPLY_BASE", "RESHAPE"):
+        # READ BACK: how far the base mesh's vertices moved (object units) - APPLY_BASE moves them, RESHAPE should not
+        base1 = np.empty(len(obj.data.vertices) * 3)
+        obj.data.vertices.foreach_get("co", base1)
+        out["baseMaxMove"] = (round(float(np.linalg.norm((base1 - base0).reshape(-1, 3), axis=1).max()), 6)
+                              if len(base1) == len(base0) and len(base1) else None)
+    out.update(shared_data_note(obj))
+    return out
+
+
 OPS = {
     "sculpt_detail_flood_fill": op_sculpt_detail_flood_fill,
     "sculpt_line_project": op_sculpt_line_project,
     "sculpt_brush_settings": op_sculpt_brush_settings,
+    "multires_manage": op_multires_manage,
 }

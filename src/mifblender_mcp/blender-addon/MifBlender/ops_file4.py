@@ -296,6 +296,8 @@ def op_list_exr_layers(params):
                                             for pas, d in sorted(passes.items())]}
                   for lay, passes in sorted(layers.items())]
     named = any(r["layer"] or any(p["pass"] for p in r["passes"]) for r in layer_rows)
+    from .ops_common import empty_listing        # noqa: PLC0415 - the list ops' empty-result rule
+    empty_listing("EXR parts", len(parts), len(parts), refuse_unscanned="'%s' has no header part. %s" % (path, tail))
     return {"file": path, "bytes": os.path.getsize(path), **flags, "partCount": len(parts), "parts": rows,
             "layers": layer_rows, "layerCount": len(layer_rows),
             "passCount": sum(len(r["passes"]) for r in layer_rows),

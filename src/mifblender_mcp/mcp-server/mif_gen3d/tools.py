@@ -40,18 +40,41 @@ class Gen3dOptions(TypedDict, total=False):
     ai_model: str               # meshy
     pose_mode: str              # meshy
     texture_prompt: str         # meshy
-    model: str                  # stability
-    texture_resolution: str     # stability
+    images: list[str]           # meshy multi-image: 1 to 4 image paths
+    input_task_id: str          # meshy remesh, tripo retopology: the finished task to work on
+    model_url: str              # meshy remesh: a model by url instead of a task
+    model: str                  # stability, hunyuan, fal (each adapter's own list)
+    texture_resolution: str     # stability, sloyd
     foreground_ratio: float     # stability
     guidance_scale: float       # stability
     texture_quality: str        # tripo
     smart_low_poly: bool        # tripo
     negative_prompt: str        # tripo
+    views: dict[str, str]       # tripo multiview: {front, left, back, right: image path}
+    retopo_model: str           # tripo retopology
+    smart_uv: bool              # tripo retopology
+    image_url: str              # fal: an https image url (fal's TRELLIS page documents no local file)
+    texture_size: int           # fal
+    mesh_simplify: float        # fal
+    ss_guidance_strength: float     # fal TRELLIS
+    ss_sampling_steps: int          # fal TRELLIS
+    slat_guidance_strength: float   # fal TRELLIS
+    slat_sampling_steps: int        # fal TRELLIS
+    enable_safety_checker: bool     # fal
+    region: str                 # hunyuan: the Tencent Cloud region (required, no default is invented)
+    generate_type: str          # hunyuan
+    tier: str                   # rodin
+    texture_mode: str           # rodin
+    geometry_file_format: str   # rodin
+    uhd_texture: bool           # rodin
+    gen_style_id: str           # sloyd
+    t_pose: bool                # sloyd
 
 
 @with_config(ConfigDict(extra="forbid"))
 class Gen3dRequest(TypedDict, total=False):
-    mode: Literal["text", "image"]
+    # Every adapter's modes; each adapter refuses one it does not take, naming the ones it does (base.normalize).
+    mode: Literal["text", "image", "multi-image", "remesh", "multiview", "retopology", "image-url"]
     prompt: str
     image: str
     faceTarget: int

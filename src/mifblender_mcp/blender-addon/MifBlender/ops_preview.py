@@ -985,7 +985,9 @@ def op_list_previews(params):
     pid = params.get("previewId")
     if pid is None:
         rows = [preview_row(p, r) for p, r in sorted(cap._PREVIEWS.items(), key=lambda kv: -kv[1]["created"])]
-        return {"pid": os.getpid(), "previews": rows, "count": len(rows)}
+        from .ops_common import empty_listing        # noqa: PLC0415 - the list ops' empty-result rule
+        return dict({"pid": os.getpid(), "previews": rows, "count": len(rows)},
+                    **empty_listing("previews", len(rows), len(rows)))
     rec = cap._PREVIEWS.get(pid)
     if rec is None:
         raise MifOpError("previewId %s is not held by this Blender (pid %d) - it was never made here, Blender restarted, "

@@ -533,7 +533,7 @@ class Backend:
         if got.get("modeBefore") in ("read", "edit", "full") and mode != got.get("modeBefore"):
             bad.append("the write mode was %s before the install and is %s after" % (got.get("modeBefore"), mode))
         return {"ok": not bad, "pid": own["epicPid"], "port": self.port, "version": got.get("version"),
-                "panel": got.get("panel"), "logCarried": got.get("carried"), "mismatch": bad,
+                "panel": got.get("panel"), "menu": got.get("menu"), "logCarried": got.get("carried"), "mismatch": bad,
                 "writeMode": mode, "writeModeBefore": got.get("modeBefore"),
                 "writeModeFrom": (ping.get("result") or {}).get("writeModeFrom", got.get("writeModeFrom")),
                 "level": (ping.get("result") or {}).get("level"),
@@ -797,6 +797,7 @@ try:
     pmod = importlib.util.module_from_spec(pspec)
     pspec.loader.exec_module(pmod)
     sys.modules["mifbridge_uefn_panel"] = pmod
+    out["menu"] = pmod.register_menu()
     if MIF["open_panel"] or was_open:
         out["panel"] = pmod.open_panel(geom)
     else:

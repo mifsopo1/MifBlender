@@ -39,7 +39,7 @@ import time
 
 import bpy
 
-from .ops_common import (abs_output_path, MifOpError, assign_id_name, check_output_path, exclude_rows, finite_float, finite_floats, get_object, 
+from .ops_common import (set_data_colorspace, colorspace_set, abs_output_path, MifOpError, assign_id_name, check_output_path, exclude_rows, finite_float, finite_floats, get_object, 
                          jsonable, limit_rows, reject_unknown, rnd, select_only, selection_restore, 
                          selection_snapshot, take, take_bool, take_float, take_int)
 # IMPORTED RATHER THAN REIMPLEMENTED, and the direction of this dependency is deliberate:
@@ -94,7 +94,12 @@ PRINCIPLED_ALIASES = {
 # is right, because an unverifiable parameter list is where drift hides.
 SET_MATERIAL_PROPERTY_PARAMS = {"material", "name", "rename", "viewportColor", "viewportMetallic",
                                 "viewportRoughness", "subsurfaceMethod", "weathering",
-                                "baseColorFromAttribute"} | set(PRINCIPLED_ALIASES)
+                                "baseColorFromAttribute", "preset"} | set(PRINCIPLED_ALIASES)
+
+# LOOK-DEV PRESETS (2026-12-02, spec "Extend bl_set_material_properties: a cloth look-dev default"): values for an
+# untextured material, each written through PRINCIPLED_ALIASES like an explicit key, which wins over the preset.
+# STARTING VALUES TO CONFIRM BY MEASUREMENT against a render - none is a citation.
+MATERIAL_PRESETS = {"CLOTH": {"roughness": 0.75, "specular": 0.0, "sheen": 0.5}}
 
 # BASE COLOR FROM A COLOR ATTRIBUTE (2026-11-26): one Attribute node, by this name, feeding Base Color - found building
 # the material-region soft mask, where the node recipe was three calls. Re-sent, the same node is repointed.
@@ -311,7 +316,7 @@ def _material_json(mat, deep=False, nodes=False):
             try:
                 val = sock.default_value
                 props[prop] = rnd(list(val)) if hasattr(val, "__len__") else round(float(val), 6)
-            except Exception:  # noqa: BLE001
+            except Exception:  # noqa: BLE001 - a read: a socket value that will not read is left out
                 continue
         if "subsurface_method" in bsdf.bl_rna.properties:
             # NOT A SOCKET: a property of the node, the read twin of set_material_properties' subsurfaceMethod
@@ -1799,6 +1804,11 @@ def op_set_material_properties(params):
     whatever layers are on; the masks are MifWear Wear, Grime, Rust and Scratch; MifWear MetalMix and MetalOut are always
     built (a constant pass-through when nothing exposes metal), so a graph built against them works on every material.
 
+    PRESET (2026-12-02): preset CLOTH fills roughness 0.75, specular 0 and sheen 0.5 for untextured cloth - each resolved
+    through the alias lists above (Sheen / Sheen Weight, Specular / Specular IOR Level), an explicit key winning; the
+    reply's preset names the values and the keys that overrode them. STARTING VALUES TO CONFIRM BY MEASUREMENT against a
+    render, none is a citation.
+
     COAT (2026-11-25): clearcoat is the coat's weight; coatRoughness, coatIor and coatTint [r, g, b] are its other
     sockets (Coat Roughness, Coat IOR, Coat Tint on 4.0 and later; 3.6 has Clearcoat Roughness and refuses the other two
     by name). describe_material reads each back.
@@ -1841,6 +1851,19 @@ def op_set_material_properties(params):
 
     viewport = _viewport_plan(params)
     wanted = {k: params[k] for k in PRINCIPLED_ALIASES if k in params}
+    preset_name = take(params, "preset", kind=str)
+    preset_out = None
+    if preset_name is not None:
+        preset_name = preset_name.strip().upper()
+        if preset_name not in MATERIAL_PRESETS:
+            raise MifOpError("preset must be one of %s, got %r. NOTHING was changed."
+                             % (", ".join(sorted(MATERIAL_PRESETS)), params.get("preset")))
+        pv = MATERIAL_PRESETS[preset_name]
+        preset_out = {"name": preset_name, "values": dict(pv), "overridden": sorted(k for k in pv if k in wanted),
+                      "note": "starting values to confirm by measurement against a render, none is a citation; "
+                              "an explicit key wins"}
+        for k, v in pv.items():
+            wanted.setdefault(k, v)
     # THE SUBSURFACE METHOD IS A NODE PROPERTY, not a socket (Burley, Random Walk, Random Walk Skin; 5.2 adds Random
     # Walk Legacy) - resolved against the node's own enum below, before the first write.
     method = take(params, "subsurfaceMethod", kind=str)
@@ -1979,6 +2002,8 @@ def op_set_material_properties(params):
     if wear_out is not None:
         out["weathering"] = wear_out
         out["applied"].append("weathering")
+    if preset_out is not None:
+        out["preset"] = preset_out
     out["blenderVersion"] = bpy.app.version_string
     return out
 
@@ -2013,6 +2038,10 @@ def op_list_materials(params):
     rows = exclude_rows(rows, params)
     matched = len(rows)
     rows, extra = limit_rows(rows, params, "material(s)")
+    from .ops_common import empty_listing        # noqa: PLC0415 - the list ops' empty-result rule
+    extra.update(empty_listing("materials", matched, len(bpy.data.materials), present=bpy.data.materials.keys(),
+                               filters={"nameContains": contains, "usedOnly": used_only or None,
+                                        "nameExcludes": params.get("nameExcludes")}))
     out = dict({"materials": rows, "count": matched, "unused": unused}, **extra)
     if unused:
         out["unusedNote"] = ("%d material(s) are on nothing (no users, or only a fake user). A material on nothing "
@@ -2413,7 +2442,7 @@ def _drop_image(image, into, original):
             bpy.data.images.remove(image)
         elif original is not None:
             _write_px(image, original)
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001 - cleanup before the refusal is raised: it must not mask that refusal
         pass
 
 
@@ -2675,7 +2704,7 @@ def _bake_height(params):
         out_img[..., 0] = out_img[..., 1] = out_img[..., 2] = np.where(baked, val, 0.5)
         out_img[..., 3] = 1.0
         im = bpy.data.images.new(image_name, size_px[0], size_px[1], alpha=False, float_buffer=True)
-        im.colorspace_settings.name = "Non-Color"
+        set_data_colorspace(im.colorspace_settings)
         im.pixels.foreach_set(out_img.ravel())
         im.update()
         saved = None
@@ -2963,6 +2992,13 @@ def op_bake_texture(params):
     THE SETUP IS RESTORED. Render engine, device, sample count and the whole selection state belong
     to whoever is using this Blender; a bake that leaves the scene on CYCLES with 4096 samples is a
     side effect nobody asked for.
+
+    coverage (2026-12-02): BLENDER (default) keeps the texels the build writes - 5.3.0 writes one ring past each
+    island's low u and v sides, evaluated off the face, and grows the margin from it; TEXEL_CENTRE keeps only the
+    texels whose centre a UV triangle holds and grows the margin from them (bake_dilate_margin's EXTEND rule). Reply
+    coverage {mode, texelsInside, texelsOutsideReplaced, adjacentTexelsReplaced (one texel from an island: at margin 0
+    the build's ring alone), marginPasses, marginRule}. Measured at a seam (the comment at the parse): on 5.3 it halves
+    the level-1 mip error at an island's border; on 3.6-5.2 Blender's own ADJACENT_FACES margin is better, keep BLENDER.
     """
     reject_unknown(params, ("object", "name", "type", "bakeType", "width", "height", "imageName",
                             "filepath", "uvLayer", "margin", "samples", "keepNode", "device", "aoDistance",
@@ -2975,7 +3011,9 @@ def op_bake_texture(params):
                             # 1.5: a NORMAL bake's space, and the light passes a DIFFUSE or GLOSSY bake keeps
                             "normalSpace", "passFilter", "vertexColor",
                             # and what a lit high-to-low bake's light rays may hit
-                            "litAgainst"),
+                            "litAgainst",
+                            # 1.5 (2026-12-02): which texels an island owns - Blender's, or texel centres only
+                            "coverage"),
                    "bake_texture")
     # PER PIECE (2026-10-06): pieces [{object, source, cage}] bakes each low part from its OWN high part into the one
     # image - each pass selects only that pair, so a ray from one part cannot land on a neighbour's high. explode
@@ -3185,6 +3223,26 @@ def op_bake_texture(params):
         raise MifOpError("litAgainst chooses what a lit high-to-low bake's light rays may hit (%s with a source) - this is "
                          "%s%s. %s" % ("/".join(sorted(_LIT_BAKES)), bake_type, "" if sources else " with no source", tail))
     check_islands = take_bool(params, "checkIslands", default=False)
+    # COVERAGE (EXTENDED 2026-12-02). 5.3.0's Cycles bakes one ring of texels past each island on its low u and v sides
+    # ("baking quality improved ... near margins") and grows the margin from it. Measured through this op on two quads
+    # of a plane split in UV (16 x 16 texels each, a one-texel gap, an EMIT gradient with a step of 1.0 at the seam,
+    # 64 px): margin 0 wrote 578 texels on 5.3.0 against the 512 whose centres the islands hold (512 on 3.6.23, 5.0.1,
+    # 5.2.1), and the right island's ring filled the gap with its own value. Under box-filtered mips the left island's
+    # border blocks erred from that island's own mean, at margin 4, by 0.506 / 0.259 / 0.656 at levels 1 / 2 / 3 on
+    # 5.3.0, against 0.062 / 0.100 / 0.529 on 3.6.23-5.2.1 (Blender's ADJACENT_FACES margin, no ring). TEXEL_CENTRE
+    # clears every texel outside the islands' texel centres (to the bake's clear value, or what an existing image held)
+    # and grows the margin from the islands by bake_dilate_margin's EXTEND rule: 0.254 / 0.157 / 0.593 on every build -
+    # half 5.3's level-1 error, but not 3.6-5.2's own margin, so it is for builds that bake the ring. BLENDER (default)
+    # keeps what the build wrote.
+    coverage = str(take(params, "coverage", default="BLENDER", kind=str)).upper().replace("-", "_")
+    if coverage not in ("BLENDER", "TEXEL_CENTRE", "TEXEL_CENTER"):
+        raise MifOpError("coverage is BLENDER (default: the texels this build writes) or TEXEL_CENTRE (only texels whose "
+                         "centre a UV triangle holds, the margin grown from them), got %r. %s"
+                         % (params.get("coverage"), tail))
+    texel_centre = coverage != "BLENDER"
+    coverage_out = None
+    if texel_centre and target == "COLOR_ATTRIBUTE":
+        raise MifOpError("coverage chooses an image's texels, and target COLOR_ATTRIBUTE writes the mesh. %s" % tail)
     if check_islands and target == "COLOR_ATTRIBUTE":
         raise MifOpError("checkIslands reads the image's UV islands, and target COLOR_ATTRIBUTE writes the mesh. %s" % tail)
     blob_rule = _parse_blob_fix(params.get("blobFix"), tail)
@@ -3573,7 +3631,8 @@ def op_bake_texture(params):
         # piece wrote takes the bake's own clear value (Blender's: the flat normal for NORMAL, black for the rest).
         import numpy as np                                      # noqa: PLC0415 - Blender ships numpy
         isl_maps = []
-        masks = (_piece_masks(plan, width, height, isl_maps) if (pieces or into is not None or check_islands)
+        masks = (_piece_masks(plan, width, height, isl_maps) if (pieces or into is not None or check_islands
+                                                                  or texel_centre)
                  and target != "COLOR_ATTRIBUTE" else None)
         written_all = [None] * len(plan)
         original = _read_px(image) if masks is not None else None
@@ -3679,13 +3738,31 @@ def op_bake_texture(params):
                 fin[left] = (0.5, 0.5, 1.0, 1.0) if bake_type == "NORMAL" else (0.0, 0.0, 0.0, 1.0)
             else:
                 fin[left] = original[left]
+            if texel_centre:
+                from .ops_bakeplus import dilate_from                # noqa: PLC0415
+                own = np.zeros(masks[0].shape, dtype=bool)
+                for m_ in masks:
+                    own |= m_
+                base = (original if into is not None else
+                        np.broadcast_to(np.array(clear_px, dtype=np.float32), fin.shape))
+                moved_out = ~own & (np.abs(fin - base).max(axis=2) > 1e-6)
+                ring_now = moved_out & _grow(own, 1)     # the build's ring, plus a margin's first ring when margin > 0
+                fin[~own] = base[~own]
+                passes = 0
+                if margin > 0:
+                    fin, _reached, passes = dilate_from(fin, own, margin)
+                coverage_out = {"mode": "TEXEL_CENTRE", "texelsInside": int(own.sum()),
+                                "texelsOutsideReplaced": int(moved_out.sum()),
+                                "adjacentTexelsReplaced": int(ring_now.sum()), "marginPasses": passes,
+                                "marginRule": "EXTEND - each pass the mean of the reached 8-neighbours "
+                                              "(bake_dilate_margin's)"}
             _write_px(image, fin)
         after = _pixel_signature(image)
     except Exception as exc:
         for mat, node in added_nodes:
             try:
                 mat.node_tree.nodes.remove(node)
-            except Exception:  # noqa: BLE001
+            except Exception:  # noqa: BLE001 - cleanup before the refusal is raised: it must not mask that refusal
                 pass
         _drop_image(image, into, locals().get("original"))
         raise MifOpError("bake failed on '%s' (%s): %s: %s. NOTHING was written."
@@ -3732,16 +3809,18 @@ def op_bake_texture(params):
         selection_restore(snap)
         try:
             bpy.context.view_layer.objects.active = prev["active"]
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - the active object is a UI pointer, put back best effort
             pass
 
     if target == "COLOR_ATTRIBUTE":
         # THE POSTCONDITION is the attribute's: any corner that left the magenta sentinel
+        ca_warnings = []
         for mat, node in added_nodes:
             try:
                 mat.node_tree.nodes.remove(node)
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001 - the bake stands; a node left in the material is said
+                ca_warnings.append("the bake's image node could not be removed from material '%s' (%s) - delete it "
+                                   "by hand" % (mat.name, exc))
         bpy.data.images.remove(image)
         rows_ca = []
         for low_, ca_name in color_attrs:
@@ -3756,7 +3835,7 @@ def op_bake_texture(params):
                              "nothing was written.")
         return {"object": obj.name, "bakeType": bake_type, "target": "COLOR_ATTRIBUTE", "attributes": rows_ca,
                 "samples": samples, "sources": [o.name for o in sources] or None,
-                "idColors": emit_ctx["idColors"] or None}
+                "idColors": emit_ctx["idColors"] or None, "warnings": ca_warnings or None}
 
     # THE POSTCONDITION. bake returns {'FINISHED'} with no active image-texture node and writes
     # nothing whatsoever - measured, not feared. So the image is asked whether it moved.
@@ -3773,7 +3852,7 @@ def op_bake_texture(params):
         for mat, node in added_nodes:
             try:
                 mat.node_tree.nodes.remove(node)
-            except Exception:  # noqa: BLE001
+            except Exception:  # noqa: BLE001 - cleanup before the refusal is raised: it must not mask that refusal
                 pass
         _drop_image(image, into, original)
         raise MifOpError(
@@ -3854,8 +3933,9 @@ def op_bake_texture(params):
         for mat, node in added_nodes:
             try:
                 mat.node_tree.nodes.remove(node)
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001 - the bake stands; a node left in the material is said
+                warnings.append("the bake's image node could not be removed from material '%s' (%s) - delete it by "
+                                "hand" % (mat.name, exc))
 
     result = {
         "object": obj.name,
@@ -3932,6 +4012,8 @@ def op_bake_texture(params):
             "overlap, the later face's texels overwrite the earlier's. Deliberate for MIRRORED or STACKED UVs sharing "
             "one texture; a defect for a unique bake such as a lightmap or a game-ready atlas. uv_info reads the "
             "layer; uv_unwrap, or recipe_game_ready with forceUnwrap, lays it out again." % (baked_layer, uv_pairs))
+    if coverage_out is not None:
+        result["coverage"] = coverage_out
     result["note"] = (
         "the image is IN MEMORY%s. Nothing else references it - the bake target node was %s - so "
         "it is lost on file reload unless it was saved."
@@ -4586,7 +4668,7 @@ def op_set_material_texture(params):
                              % (img.name, img.colorspace_settings.name, chosen, img.colorspace_settings.name))
         if chosen is not None:
             try:
-                img.colorspace_settings.name = chosen
+                colorspace_set(img.colorspace_settings, chosen)
             except TypeError:
                 valid = [i.identifier for i in
                          img.colorspace_settings.bl_rna.properties["name"].enum_items]
@@ -4771,22 +4853,22 @@ def op_set_material_texture(params):
         for _from, _to in _removed_links:
             try:
                 mat.node_tree.links.new(_from, _to)
-            except Exception:  # noqa: BLE001
+            except Exception:  # noqa: BLE001 - rollback before the re-raise: it must not mask the real failure
                 pass
         if reuse is not None:
             try:
                 reuse.image = bpy.data.images.get(swapped_from) if swapped_from else None
-            except Exception:  # noqa: BLE001
+            except Exception:  # noqa: BLE001 - rollback before the re-raise: it must not mask the real failure
                 pass
         try:
             if img.colorspace_settings.name != cs_before:
                 img.colorspace_settings.name = cs_before
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - rollback before the re-raise: it must not mask the real failure
             pass
         if loaded_now:
             try:
                 bpy.data.images.remove(img)
-            except Exception:  # noqa: BLE001
+            except Exception:  # noqa: BLE001 - rollback before the re-raise: it must not mask the real failure
                 pass
         raise
 
@@ -6507,6 +6589,9 @@ def op_list_images(params):
     rows = exclude_rows(rows, params)
     matched = len(rows)
     rows, extra = limit_rows(rows, params, "image(s)")
+    from .ops_common import empty_listing        # noqa: PLC0415 - the list ops' empty-result rule
+    extra.update(empty_listing("images", matched, len(bpy.data.images), present=bpy.data.images.keys(),
+                               filters={"source": want, "nameExcludes": params.get("nameExcludes")}))
     return dict({"images": rows, "count": matched,
             "filteredBy": want or None,
             "totalInFile": len(bpy.data.images)}, **extra)

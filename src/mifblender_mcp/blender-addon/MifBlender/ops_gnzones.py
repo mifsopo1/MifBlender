@@ -6,7 +6,7 @@ items (set_node_property items); ops_physics bakes a simulation zone; ops_nodes2
 What nothing did:
 
   modifier_to_geometry_nodes  turn a run of modifiers (Subdivision Surface, Triangulate, Weld, Edge Split, Boolean,
-                              Mirror, Array) into ONE Geometry Nodes group in their place, then evaluate the object both
+                              Mirror, Array, Displace, Smooth) into ONE Geometry Nodes group in their place, then evaluate the object both
                               ways and keep the group only when every vertex and every face (centre and facing) matches
   node_graph_cost             a Nodes modifier's graph weighed (nodes with nested groups expanded, zones and their
                               iterations, dead nodes, realize nodes) and timed node by node along its geometry chain,
@@ -49,7 +49,13 @@ from . import ops_nodes2 as N2
 
 _TAIL = "NOTHING was changed."
 _TAIL_M = "NOTHING was measured."
-_CONVERTIBLE = ("SUBSURF", "TRIANGULATE", "WELD", "EDGE_SPLIT", "BOOLEAN", "MIRROR", "ARRAY")
+_CONVERTIBLE = ("SUBSURF", "TRIANGULATE", "WELD", "EDGE_SPLIT", "BOOLEAN", "MIRROR", "ARRAY", "DISPLACE", "SMOOTH")
+# Asked for and not converted (2026-12-02), each with why - refused by name rather than built unequal.
+_NOT_CONVERTED = {
+    "SOLIDIFY": "no node offsets a shell with the Solidify modifier's rim, even-thickness and crease rules - Extrude "
+                "Mesh drops the faces it extrudes from, so the shell would differ",
+    "WIREFRAME": "no node builds the Wireframe modifier's per-edge struts and corner joins",
+}
 _FLAT = ("NodeFrame", "NodeReroute", "NodeGroupInput", "NodeGroupOutput")
 _LIMIT_SPINE = 200
 
@@ -118,6 +124,9 @@ def _plan_one(obj, mod, tail):
     t = mod.type
     who = "modifier '%s' (%s)" % (mod.name, t)
     notes = []
+    if t in _NOT_CONVERTED:
+        raise MifOpError("%s has no conversion here: %s. This converts %s. %s"
+                         % (who, _NOT_CONVERTED[t], ", ".join(_CONVERTIBLE), tail))
     if t not in _CONVERTIBLE:
         raise MifOpError("%s has no conversion here - this converts %s. %s" % (who, ", ".join(_CONVERTIBLE), tail))
     if not mod.show_viewport:
@@ -149,9 +158,22 @@ def _plan_one(obj, mod, tail):
         if mod.vertex_group and mod.vertex_group not in obj.vertex_groups:
             raise MifOpError("%s names vertex group '%s', which '%s' does not have. %s"
                              % (who, mod.vertex_group, obj.name, tail))
+    elif t == "BOOLEAN" and mod.operand_type == "COLLECTION":
+        if mod.collection is None or not len(mod.collection.all_objects):
+            raise MifOpError("%s has no operand collection or an empty one - it does nothing, and a node group would "
+                             "do nothing. %s" % (who, tail))
+        if obj.name in mod.collection.all_objects:
+            raise MifOpError("%s cuts the object with a collection holding it. %s" % (who, tail))
+        if mod.operation == "INTERSECT" and len(mod.collection.all_objects) > 1:
+            raise MifOpError("%s intersects with each of %d objects in turn; the node takes the collection as one "
+                             "operand (measured unequal), so a collection INTERSECT of more than one object is not "
+                             "converted. %s" % (who, len(mod.collection.all_objects), tail))
+        solver = _node_solver(mod.solver)
+        have = _node_solvers()
+        if solver not in have:
+            raise MifOpError("%s uses the %s solver, and the Mesh Boolean node on Blender %s has %s. %s"
+                             % (who, mod.solver, bpy.app.version_string, ", ".join(have), tail))
     elif t == "BOOLEAN":
-        if mod.operand_type != "OBJECT":
-            raise MifOpError("%s takes a collection operand; this converts an OBJECT operand. %s" % (who, tail))
         if mod.object is None:
             raise MifOpError("%s has no operand object - it does nothing, and a node group would do nothing. %s"
                              % (who, tail))
@@ -165,22 +187,60 @@ def _plan_one(obj, mod, tail):
     elif t == "MIRROR":
         if any(mod.use_bisect_axis):
             raise MifOpError("%s bisects, which this does not convert. %s" % (who, tail))
-        if mod.mirror_object is not None:
-            raise MifOpError("%s mirrors about object '%s'; this converts a mirror about the object's own origin. %s"
-                             % (who, mod.mirror_object.name, tail))
+        if mod.mirror_object == obj:
+            raise MifOpError("%s mirrors about the object itself. %s" % (who, tail))
         if not any(mod.use_axis):
             raise MifOpError("%s mirrors on no axis. %s" % (who, tail))
         if mod.use_mirror_vertex_groups and len(obj.vertex_groups):
             notes.append("vertex groups are not swapped by side (.L / .R) on the mirrored half")
         if mod.use_mirror_u or mod.use_mirror_v or mod.offset_u or mod.offset_v:
             notes.append("UVs are not mirrored or offset on the mirrored half")
+    elif t == "DISPLACE":
+        if mod.texture is not None:
+            raise MifOpError("%s reads texture '%s'; Geometry Nodes have no node that samples a legacy texture "
+                             "datablock, so it is not converted (a Displace with no texture is). %s"
+                             % (who, mod.texture.name, tail))
+        if mod.direction == "RGB_TO_XYZ":
+            raise MifOpError("%s displaces by a texture's colour (RGB to XYZ) and has no texture; with none it is not "
+                             "the uniform shift the other directions make (measured), so it is not converted. %s"
+                             % (who, tail))
+        if mod.direction == "CUSTOM_NORMAL":
+            raise MifOpError("%s displaces along custom normals, which this does not convert. %s" % (who, tail))
+        if mod.direction != "NORMAL" and mod.space == "GLOBAL":
+            raise MifOpError("%s displaces along a GLOBAL axis, which moves with the object's own transform; this "
+                             "converts LOCAL axes and the normal. %s" % (who, tail))
+        if mod.vertex_group and mod.vertex_group not in obj.vertex_groups:
+            raise MifOpError("%s names vertex group '%s', which '%s' does not have. %s"
+                             % (who, mod.vertex_group, obj.name, tail))
+    elif t == "SMOOTH":
+        if mod.iterations > _SMOOTH_UNROLL_MAX:
+            raise MifOpError("%s runs %d iterations; this builds one node chain per iteration and stops at %d. %s"
+                             % (who, mod.iterations, _SMOOTH_UNROLL_MAX, tail))
+        if mod.vertex_group and mod.vertex_group not in obj.vertex_groups:
+            raise MifOpError("%s names vertex group '%s', which '%s' does not have. %s"
+                             % (who, mod.vertex_group, obj.name, tail))
     elif t == "ARRAY":
         if mod.fit_type != "FIXED_COUNT":
             raise MifOpError("%s fits by %s; this converts a FIXED_COUNT array. %s" % (who, mod.fit_type, tail))
-        if mod.use_object_offset:
-            raise MifOpError("%s offsets by an object; this converts relative and constant offsets. %s" % (who, tail))
-        if mod.start_cap is not None or mod.end_cap is not None:
-            raise MifOpError("%s has caps, which this does not convert. %s" % (who, tail))
+        if mod.use_object_offset and mod.offset_object is not None:
+            if mod.count > _ARRAY_UNROLL_MAX:
+                raise MifOpError("%s makes %d copies by an offset object; this builds one Transform per copy and stops "
+                                 "at %d. %s" % (who, mod.count, _ARRAY_UNROLL_MAX, tail))
+            if mod.use_merge_vertices:
+                raise MifOpError("%s merges copies placed by an offset object; the merge is converted for relative "
+                                 "and constant offsets only (each copy then is the first one moved). %s" % (who, tail))
+            if mod.start_cap is not None or mod.end_cap is not None:
+                raise MifOpError("%s has caps on an offset-object array, which needs the offset matrix inverted; caps "
+                                 "are converted with relative and constant offsets. %s" % (who, tail))
+            if mod.offset_object == obj:
+                raise MifOpError("%s offsets by the object itself. %s" % (who, tail))
+        if (mod.start_cap is not None or mod.end_cap is not None) and mod.use_merge_vertices:
+            raise MifOpError("%s merges its caps into the copies, which this does not convert (caps without a merge "
+                             "are). %s" % (who, tail))
+        for cap in (mod.start_cap, mod.end_cap):
+            if cap is not None and cap.type != "MESH":
+                raise MifOpError("%s caps with '%s', a %s; a cap is a mesh object here. %s" % (who, cap.name,
+                                                                                              cap.type, tail))
         if mod.use_merge_vertices and mod.use_merge_vertices_cap:
             raise MifOpError("%s merges its first and last copies, which this does not convert. %s" % (who, tail))
         if mod.offset_u or mod.offset_v:
@@ -297,9 +357,22 @@ def _build_edge_split(tree, geo, mod, obj, x, tail):
 
 def _build_boolean(tree, geo, mod, obj, x, tail):
     lk = tree.links.new
-    info = _new(tree, "GeometryNodeObjectInfo", x - 200, -260)
-    info.transform_space = "RELATIVE"
-    info.inputs["Object"].default_value = mod.object
+    if mod.operand_type == "COLLECTION":
+        # 2026-12-02: a collection operand - Collection Info in the object's space, every child as one operand
+        info = _new(tree, "GeometryNodeCollectionInfo", x - 200, -260)
+        info.transform_space = "RELATIVE"
+        info.inputs["Collection"].default_value = mod.collection
+        sep = _live(info.inputs, "Separate Children")
+        if sep is not None:
+            sep.default_value = False
+        # the operand is instances; 5.3.0's Mesh Boolean ignored them unrealized (measured: the cube came out uncut)
+        real = _new(tree, "GeometryNodeRealizeInstances", x - 100, -260)
+        lk(info.outputs[0], real.inputs[0])
+        info = real
+    else:
+        info = _new(tree, "GeometryNodeObjectInfo", x - 200, -260)
+        info.transform_space = "RELATIVE"
+        info.inputs["Object"].default_value = mod.object
     node = _new(tree, "GeometryNodeMeshBoolean", x)
     node.operation = mod.operation
     if "solver" in node.bl_rna.properties:
@@ -308,7 +381,7 @@ def _build_boolean(tree, geo, mod, obj, x, tail):
         lk(geo, node.inputs["Mesh 1"])
     else:
         lk(geo, node.inputs["Mesh 2"])
-    lk(info.outputs["Geometry"], node.inputs["Mesh 2"])
+    lk(info.outputs[0], node.inputs["Mesh 2"])
     for sname, val in (("Self Intersection", bool(mod.use_self)), ("Hole Tolerant", bool(mod.use_hole_tolerant))):
         s = _live(node.inputs, sname)
         if s is not None:
@@ -316,9 +389,82 @@ def _build_boolean(tree, geo, mod, obj, x, tail):
     return node.outputs["Mesh"], [node.name]
 
 
+def _mirror_plane(tree, mod, axis, x, y):
+    """(a point on the mirror plane, its unit normal) as vector outputs, from the mirror object's place and turn in the
+    object's own space (Object Info, relative) - 2026-12-02. A scaled mirror object mirrors the same (a diagonal scale
+    commutes with the flip); a shear from the object's own non-uniform scale is caught by the comparison."""
+    lk = tree.links.new
+    info = _new(tree, "GeometryNodeObjectInfo", x - 720, y)
+    info.transform_space = "RELATIVE"
+    info.inputs["Object"].default_value = mod.mirror_object
+    rot = info.outputs["Rotation"]
+    unit = [0.0, 0.0, 0.0]
+    unit[axis] = 1.0
+    if rot.type == "ROTATION":
+        rv = _new(tree, "FunctionNodeRotateVector", x - 540, y)
+        rv.inputs["Vector"].default_value = unit
+        lk(rot, rv.inputs["Rotation"])
+        normal = rv.outputs[0]
+    else:
+        rv = _new(tree, "ShaderNodeVectorRotate", x - 540, y)
+        rv.rotation_type = "EULER_XYZ"
+        rv.inputs["Vector"].default_value = unit
+        rv.inputs["Center"].default_value = (0.0, 0.0, 0.0)
+        lk(rot, _live(rv.inputs, "Rotation"))
+        normal = rv.outputs[0]
+    return info.outputs["Location"], normal
+
+
+def _plane_distance(tree, point, normal, x, y):
+    """(position - point) . normal as a float output."""
+    lk = tree.links.new
+    pos = _new(tree, "GeometryNodeInputPosition", x - 360, y)
+    rel = _new(tree, "ShaderNodeVectorMath", x - 180, y)
+    rel.operation = "SUBTRACT"
+    lk(pos.outputs[0], rel.inputs[0])
+    lk(point, rel.inputs[1])
+    dot = _new(tree, "ShaderNodeVectorMath", x, y)
+    dot.operation = "DOT_PRODUCT"
+    lk(rel.outputs[0], dot.inputs[0])
+    lk(normal, dot.inputs[1])
+    return _live(dot.outputs, "Value")
+
+
 def _build_mirror(tree, geo, mod, obj, x, tail):
     lk = tree.links.new
     made = []
+    if mod.mirror_object is not None:
+        for axis in range(3):
+            if not mod.use_axis[axis]:
+                continue
+            point, normal = _mirror_plane(tree, mod, axis, x, -200)
+            d = _plane_distance(tree, point, normal, x + 180, -380)
+            k = _new(tree, "ShaderNodeMath", x + 360, -380)
+            k.operation = "MULTIPLY"
+            lk(d, k.inputs[0])
+            k.inputs[1].default_value = -2.0
+            off = _new(tree, "ShaderNodeVectorMath", x + 540, -380)
+            off.operation = "SCALE"
+            lk(normal, off.inputs[0])
+            lk(k.outputs[0], _live(off.inputs, "Scale"))
+            sp = _new(tree, "GeometryNodeSetPosition", x + 720, -200)
+            lk(geo, sp.inputs["Geometry"])
+            lk(off.outputs[0], sp.inputs["Offset"])
+            ff = _new(tree, "GeometryNodeFlipFaces", x + 900, -200)
+            lk(sp.outputs["Geometry"], ff.inputs["Mesh"])
+            jn = _new(tree, "GeometryNodeJoinGeometry", x + 1080)
+            lk(geo, jn.inputs["Geometry"])
+            lk(ff.outputs["Mesh"], jn.inputs["Geometry"])
+            geo = jn.outputs["Geometry"]
+            made += [sp.name, ff.name, jn.name]
+            x += 1260
+            if mod.use_mirror_merge:
+                point, normal = _mirror_plane(tree, mod, axis, x, -560)
+                d = _plane_distance(tree, point, normal, x - 720, -300)
+                geo, mg = _merge_near_plane(tree, geo, d, mod.merge_threshold, x, tail)
+                made.append(mg)
+                x += 900
+        return geo, made
     for axis in range(3):
         if not mod.use_axis[axis]:
             continue
@@ -349,9 +495,15 @@ def _merge_on_plane(tree, geo, axis, threshold, x, tail):
     pos = _new(tree, "GeometryNodeInputPosition", x - 720, -300)
     sep = _new(tree, "ShaderNodeSeparateXYZ", x - 540, -300)
     lk(pos.outputs[0], sep.inputs[0])
+    return _merge_near_plane(tree, geo, sep.outputs[axis], threshold, x, tail)
+
+
+def _merge_near_plane(tree, geo, signed, threshold, x, tail):
+    """Merge by Distance over the vertices whose signed distance to the mirror plane is within threshold / 2."""
+    lk = tree.links.new
     ab = _new(tree, "ShaderNodeMath", x - 360, -300)
     ab.operation = "ABSOLUTE"
-    lk(sep.outputs[axis], ab.inputs[0])
+    lk(signed, ab.inputs[0])
     cmp_ = _new(tree, "FunctionNodeCompare", x - 180, -300)
     cmp_.data_type = "FLOAT"
     cmp_.operation = "LESS_EQUAL"
@@ -381,30 +533,291 @@ def _build_array(tree, geo, mod, obj, x, tail):
     add.operation = "ADD"
     lk(rel.outputs[0], add.inputs[0])
     add.inputs[1].default_value = tuple(mod.constant_offset_displace) if mod.use_constant_offset else (0.0, 0.0, 0.0)
+    if mod.use_object_offset:
+        out, made = _array_object_chain(tree, geo, mod, add.outputs[0], x)
+        return out, made
     line = _new(tree, "GeometryNodeMeshLine", x, -260)
     line.mode = "OFFSET"
     line.inputs["Count"].default_value = mod.count
     line.inputs["Start Location"].default_value = (0.0, 0.0, 0.0)
     lk(add.outputs[0], line.inputs["Offset"])
     iop = _new(tree, "GeometryNodeInstanceOnPoints", x + 180)
-    lk(line.outputs["Mesh"], iop.inputs["Points"])
-    lk(geo, iop.inputs["Instance"])
+    if not mod.use_merge_vertices:
+        lk(line.outputs["Mesh"], iop.inputs["Points"])
+    made = [line.name, iop.name]
+    if mod.use_merge_vertices:
+        # 2026-12-02: the modifier merges a copy's vertices only into the copy BEFORE it; Merge by Distance merges any
+        # pair, the mesh's own edges too, so a distance as long as an edge was refused as unequal. Every copy is the
+        # first one moved by k x the step, so the copy before a vertex q + k.step holds r + (k-1).step for each vertex r
+        # of the input: the target is the input's vertex nearest q + step. Each copy past the first is moved onto its
+        # target (when it is within the distance), then only the points that now coincide are merged.
+        disp, made_m = _array_merge_targets(tree, geo, add.outputs[0], mod.merge_threshold, x - 360, -620)
+        lk(disp, iop.inputs["Instance"])
+        st = _new(tree, "GeometryNodeStoreNamedAttribute", x - 180, -260)
+        st.data_type = "INT"
+        st.domain = "POINT"
+        lk(line.outputs["Mesh"], st.inputs["Geometry"])
+        _live(st.inputs, "Name").default_value = _ARRAY_COPY_ATTR
+        idx = _new(tree, "GeometryNodeInputIndex", x - 360, -420)
+        lk(idx.outputs[0], _live(st.inputs, "Value"))
+        lk(st.outputs["Geometry"], iop.inputs["Points"])
+        made += made_m + [st.name]
+    else:
+        lk(geo, iop.inputs["Instance"])
     rz = _new(tree, "GeometryNodeRealizeInstances", x + 360)
     lk(iop.outputs["Instances"], rz.inputs["Geometry"])
     out = rz.outputs["Geometry"]
-    made = [line.name, iop.name, rz.name]
+    made.append(rz.name)
     if mod.use_merge_vertices:
-        mg = _new(tree, "GeometryNodeMergeByDistance", x + 540)
-        lk(out, mg.inputs["Geometry"])
-        _choose(mg, "mode", "Mode", "ALL", "All", tail)
-        _live(mg.inputs, "Distance").default_value = mod.merge_threshold
-        out = mg.outputs["Geometry"]
-        made.append(mg.name)
+        out, made_s = _array_merge_apply(tree, out, x + 540, tail)
+        made += made_s
+    if mod.start_cap is not None or mod.end_cap is not None:
+        out, made_c = _array_caps(tree, out, mod, add.outputs[0], x + 900)
+        made += made_c
     return out, made
 
 
-_BUILDERS = {"SUBSURF": _build_subsurf, "TRIANGULATE": _build_triangulate, "WELD": _build_weld,
-             "EDGE_SPLIT": _build_edge_split, "BOOLEAN": _build_boolean, "MIRROR": _build_mirror,
+_ARRAY_UNROLL_MAX = 64    # design choice: an object-offset Array of more copies is refused rather than built longer
+
+
+def _array_object_chain(tree, geo, mod, step, x):
+    """2026-12-02. An Array with an offset object: each copy is the one before it moved by the offset object's place,
+    turn and scale in the object's own space (Object Info, relative) and then by the relative and constant offsets -
+    the modifier's offset matrix, applied once per copy. One Transform per copy, joined; live while the offset object
+    moves. A shear (a non-uniform scale under a turn) is not a place, turn and scale: the comparison catches it."""
+    lk = tree.links.new
+    info = _new(tree, "GeometryNodeObjectInfo", x - 360, -500)
+    info.transform_space = "RELATIVE"
+    info.inputs["Object"].default_value = mod.offset_object
+    move = _new(tree, "ShaderNodeVectorMath", x - 180, -500)
+    move.operation = "ADD"
+    lk(info.outputs["Location"], move.inputs[0])
+    lk(step, move.inputs[1])
+    jn = _new(tree, "GeometryNodeJoinGeometry", x + 360)
+    lk(geo, jn.inputs["Geometry"])
+    made, cur = [jn.name], geo
+    for k in range(1, mod.count):
+        tr = _new(tree, "GeometryNodeTransform", x + 180 * (k % 2), -260 - 160 * k)
+        lk(cur, tr.inputs["Geometry"])
+        lk(move.outputs[0], tr.inputs["Translation"])
+        lk(info.outputs["Rotation"], tr.inputs["Rotation"])
+        lk(info.outputs["Scale"], tr.inputs["Scale"])
+        lk(tr.outputs["Geometry"], jn.inputs["Geometry"])
+        cur = tr.outputs["Geometry"]
+        made.append(tr.name)
+    return jn.outputs["Geometry"], made
+
+
+def _array_caps(tree, geo, mod, step, x):
+    """2026-12-02. The start cap's mesh (in its own space - the cap object's transform is not applied, as the modifier
+    reads it) one step before the first copy, the end cap's one step after the last."""
+    lk = tree.links.new
+    jn = _new(tree, "GeometryNodeJoinGeometry", x + 360)
+    lk(geo, jn.inputs["Geometry"])
+    made = [jn.name]
+    for cap, k, y in ((mod.start_cap, -1.0, -300), (mod.end_cap, float(mod.count), -600)):
+        if cap is None:
+            continue
+        info = _new(tree, "GeometryNodeObjectInfo", x - 180, y)
+        info.transform_space = "ORIGINAL"
+        info.inputs["Object"].default_value = cap
+        at = _new(tree, "ShaderNodeVectorMath", x - 180, y - 160)
+        at.operation = "SCALE"
+        lk(step, at.inputs[0])
+        _live(at.inputs, "Scale").default_value = k
+        tr = _new(tree, "GeometryNodeTransform", x, y)
+        lk(info.outputs["Geometry"], tr.inputs["Geometry"])
+        lk(at.outputs[0], tr.inputs["Translation"])
+        lk(tr.outputs["Geometry"], jn.inputs["Geometry"])
+        made.append(tr.name)
+    return jn.outputs["Geometry"], made
+
+
+_ARRAY_COPY_ATTR = "mif_array_copy"         # design choice: scratch attributes the group removes before its output
+_ARRAY_SNAP_ATTR = "mif_array_snap"
+
+
+def _array_merge_targets(tree, geo, step, dist, x, y):
+    """The input mesh with a vector attribute: how far each vertex q must move, in every copy past the first, to land on
+    the vertex of the copy before it that the modifier merges it into (the input's vertex r nearest q + step, when
+    |q + step - r| <= dist; zero otherwise)."""
+    lk = tree.links.new
+    pos = _new(tree, "GeometryNodeInputPosition", x - 720, y)
+    shifted = _new(tree, "ShaderNodeVectorMath", x - 540, y)
+    shifted.operation = "ADD"
+    lk(pos.outputs[0], shifted.inputs[0])
+    lk(step, shifted.inputs[1])
+    near = _new(tree, "GeometryNodeSampleNearest", x - 360, y)
+    lk(geo, near.inputs["Geometry"])
+    lk(shifted.outputs[0], _live(near.inputs, "Sample Position"))
+    smp = _new(tree, "GeometryNodeSampleIndex", x - 180, y)
+    smp.data_type = "FLOAT_VECTOR"
+    smp.domain = "POINT"
+    lk(geo, smp.inputs["Geometry"])
+    lk(pos.outputs[0], _live(smp.inputs, "Value"))
+    lk(near.outputs["Index"], smp.inputs["Index"])
+    diff = _new(tree, "ShaderNodeVectorMath", x, y)
+    diff.operation = "SUBTRACT"
+    lk(_live(smp.outputs, "Value"), diff.inputs[0])
+    lk(shifted.outputs[0], diff.inputs[1])
+    ln = _new(tree, "ShaderNodeVectorMath", x + 180, y - 160)
+    ln.operation = "LENGTH"
+    lk(diff.outputs[0], ln.inputs[0])
+    cmp_ = _new(tree, "FunctionNodeCompare", x + 360, y - 160)
+    cmp_.data_type = "FLOAT"
+    cmp_.operation = "LESS_EQUAL"
+    lk(_live(ln.outputs, "Value"), _live(cmp_.inputs, "A"))
+    _live(cmp_.inputs, "B").default_value = dist
+    sw = _new(tree, "GeometryNodeSwitch", x + 540, y)
+    sw.input_type = "VECTOR"
+    lk(_live(cmp_.outputs, "Result"), _live(sw.inputs, "Switch"))
+    lk(diff.outputs[0], _live(sw.inputs, "True"))
+    st = _new(tree, "GeometryNodeStoreNamedAttribute", x + 720, y)
+    st.data_type = "FLOAT_VECTOR"
+    st.domain = "POINT"
+    lk(geo, st.inputs["Geometry"])
+    _live(st.inputs, "Name").default_value = _ARRAY_SNAP_ATTR
+    lk(_live(sw.outputs, "Output"), _live(st.inputs, "Value"))
+    return st.outputs["Geometry"], [near.name, smp.name, st.name]
+
+
+def _array_merge_apply(tree, geo, x, tail):
+    """Every point of a copy past the first moved by its snap vector, the points that now coincide merged, and the two
+    scratch attributes removed."""
+    lk = tree.links.new
+    ca = _new(tree, "GeometryNodeInputNamedAttribute", x - 360, -260)
+    ca.data_type = "INT"
+    _live(ca.inputs, "Name").default_value = _ARRAY_COPY_ATTR
+    gt = _new(tree, "FunctionNodeCompare", x - 180, -260)
+    gt.data_type = "INT"
+    gt.operation = "GREATER_THAN"
+    lk(_live(ca.outputs, "Attribute"), _live(gt.inputs, "A"))
+    _live(gt.inputs, "B").default_value = 0
+    sa = _new(tree, "GeometryNodeInputNamedAttribute", x - 180, -420)
+    sa.data_type = "FLOAT_VECTOR"
+    _live(sa.inputs, "Name").default_value = _ARRAY_SNAP_ATTR
+    sp = _new(tree, "GeometryNodeSetPosition", x)
+    lk(geo, sp.inputs["Geometry"])
+    lk(_live(gt.outputs, "Result"), sp.inputs["Selection"])
+    lk(_live(sa.outputs, "Attribute"), sp.inputs["Offset"])
+    mg = _new(tree, "GeometryNodeMergeByDistance", x + 180)
+    lk(sp.outputs["Geometry"], mg.inputs["Geometry"])
+    _choose(mg, "mode", "Mode", "ALL", "All", tail)
+    _live(mg.inputs, "Distance").default_value = _COINCIDENT
+    out = mg.outputs["Geometry"]
+    made = [sp.name, mg.name]
+    for k, name in enumerate((_ARRAY_COPY_ATTR, _ARRAY_SNAP_ATTR)):
+        rm = _new(tree, "GeometryNodeRemoveAttribute", x + 360 + 180 * k)
+        lk(out, rm.inputs["Geometry"])
+        _live(rm.inputs, "Name").default_value = name
+        out = rm.outputs["Geometry"]
+        made.append(rm.name)
+    return out, made
+
+
+_COINCIDENT = 1.0e-6      # design choice: two points this close after the snap are the same point
+
+
+def _weight(tree, mod, x, y):
+    """The modifier's vertex group as a float field (0 off the group, as the modifier reads it), inverted when the
+    modifier inverts it; None when it names none."""
+    if not mod.vertex_group:
+        return None
+    lk = tree.links.new
+    w = _named_attr(tree, mod.vertex_group, x - 180, y)
+    if getattr(mod, "invert_vertex_group", False):
+        inv = _new(tree, "ShaderNodeMath", x, y)
+        inv.operation = "SUBTRACT"
+        inv.inputs[0].default_value = 1.0
+        lk(w, inv.inputs[1])
+        w = inv.outputs[0]
+    return w
+
+
+def _build_displace(tree, geo, mod, obj, x, tail):
+    """2026-12-02. A Displace with no texture moves every vertex by (1 - midlevel) x strength (the texture value is 1
+    without one) along the vertex normal or a local axis, scaled by its vertex group."""
+    lk = tree.links.new
+    delta = (1.0 - mod.mid_level) * mod.strength
+    sp = _new(tree, "GeometryNodeSetPosition", x)
+    lk(geo, sp.inputs["Geometry"])
+    if mod.direction == "NORMAL":
+        nrm = _new(tree, "GeometryNodeInputNormal", x - 540, -220)
+        vec = nrm.outputs[0]
+    else:
+        cst = _new(tree, "FunctionNodeInputVector", x - 540, -220)
+        v = [0.0, 0.0, 0.0]
+        v["XYZ".index(mod.direction)] = 1.0
+        cst.vector = v
+        vec = cst.outputs[0]
+    sc = _new(tree, "ShaderNodeVectorMath", x - 360, -220)
+    sc.operation = "SCALE"
+    lk(vec, sc.inputs[0])
+    w = _weight(tree, mod, x - 540, -420)
+    if w is None:
+        _live(sc.inputs, "Scale").default_value = delta
+    else:
+        mul = _new(tree, "ShaderNodeMath", x - 360, -420)
+        mul.operation = "MULTIPLY"
+        lk(w, mul.inputs[0])
+        mul.inputs[1].default_value = delta
+        lk(mul.outputs[0], _live(sc.inputs, "Scale"))
+    lk(sc.outputs[0], sp.inputs["Offset"])
+    return sp.outputs["Geometry"], [sp.name]
+
+
+_SMOOTH_UNROLL_MAX = 64     # design choice: a Smooth of more iterations is refused rather than built as a longer chain
+
+
+def _build_smooth(tree, geo, mod, obj, x, tail):
+    """2026-12-02. One Set Position per iteration, as the modifier runs: every vertex moves toward the mean of the
+    midpoints of its edges by factor (x its vertex group weight), on the axes the modifier allows - an edge's value
+    read on the point domain is that mean. A loose vertex has no edge, reads 0, and moves toward the origin: the
+    modifier does the same (measured on 3.6.23 and 5.3.0)."""
+    lk = tree.links.new
+    made = []
+    axes = (1.0 if mod.use_x else 0.0, 1.0 if mod.use_y else 0.0, 1.0 if mod.use_z else 0.0)
+    for _it in range(mod.iterations):
+        pos = _new(tree, "GeometryNodeInputPosition", x - 900, -260)
+        on_e = _new(tree, "GeometryNodeFieldOnDomain", x - 720, -260)
+        on_e.data_type = "FLOAT_VECTOR"
+        on_e.domain = "EDGE"
+        lk(pos.outputs[0], _live(on_e.inputs, "Value"))
+        on_p = _new(tree, "GeometryNodeFieldOnDomain", x - 540, -260)
+        on_p.data_type = "FLOAT_VECTOR"
+        on_p.domain = "POINT"
+        lk(_live(on_e.outputs, "Value"), _live(on_p.inputs, "Value"))
+        step2 = _new(tree, "ShaderNodeVectorMath", x - 180, -420)
+        step2.operation = "SUBTRACT"
+        lk(_live(on_p.outputs, "Value"), step2.inputs[0])
+        lk(pos.outputs[0], step2.inputs[1])
+        mask = _new(tree, "ShaderNodeVectorMath", x - 180, -580)
+        mask.operation = "MULTIPLY"
+        lk(step2.outputs[0], mask.inputs[0])
+        mask.inputs[1].default_value = axes
+        sc = _new(tree, "ShaderNodeVectorMath", x, -420)
+        sc.operation = "SCALE"
+        lk(mask.outputs[0], sc.inputs[0])
+        w = _weight(tree, mod, x - 180, -740)
+        if w is None:
+            _live(sc.inputs, "Scale").default_value = mod.factor
+        else:
+            mul = _new(tree, "ShaderNodeMath", x, -740)
+            mul.operation = "MULTIPLY"
+            lk(w, mul.inputs[0])
+            mul.inputs[1].default_value = mod.factor
+            lk(mul.outputs[0], _live(sc.inputs, "Scale"))
+        sp = _new(tree, "GeometryNodeSetPosition", x + 180)
+        lk(geo, sp.inputs["Geometry"])
+        lk(sc.outputs[0], sp.inputs["Offset"])
+        geo = sp.outputs["Geometry"]
+        made.append(sp.name)
+        x += 1200
+    return geo, made
+
+
+_BUILDERS = {"SUBSURF": _build_subsurf, "DISPLACE": _build_displace, "SMOOTH": _build_smooth,
+             "TRIANGULATE": _build_triangulate, "WELD": _build_weld, "EDGE_SPLIT": _build_edge_split, "BOOLEAN": _build_boolean, "MIRROR": _build_mirror,
              "ARRAY": _build_array}
 
 
@@ -485,9 +898,18 @@ def op_modifier_to_geometry_nodes(params):
       modifiers (list[str])   the modifiers to convert, a run with no other modifier between them; default the whole
                               stack. Converted: SUBSURF (Catmull-Clark or simple, levels with the render level through
                               an Is Viewport switch, creases, UV and boundary smoothing), TRIANGULATE, WELD (mode,
-                              distance, vertex group), EDGE_SPLIT (angle, sharp edges), BOOLEAN (an object operand,
-                              the solver the node has), MIRROR (axes about the origin, merge) and ARRAY (fixed count,
-                              relative and constant offsets, merge)
+                              distance, vertex group), EDGE_SPLIT (angle, sharp edges), BOOLEAN (an object or a
+                              collection operand, the solver the node has), MIRROR (axes about the origin or a mirror
+                              object, merge), ARRAY (fixed count, relative, constant and object offsets, caps, merge
+                              into the copy before as the modifier does), DISPLACE (no texture: normal or a local
+                              axis, strength, midlevel, vertex group) and SMOOTH (factor, iterations, axes, vertex
+                              group). SOLIDIFY and WIREFRAME are refused by name.
+                              2026-12-02: Displace, Smooth, a collection operand, a mirror object, an Array's object
+                              offset and caps were added, and an Array's merge now joins a copy's vertices only into
+                              the copy before it (Merge by Distance alone merged any pair, the mesh's own edges too) -
+                              each measured equal on 3.6.23, 5.0.1 and 5.3.0. Still refused by name: a textured or
+                              RGB-to-XYZ or GLOBAL-axis Displace, a collection INTERSECT of more than one object, an
+                              offset-object Array that merges or has caps, caps with a merge
       groupName (str)         the new node group, default "<object>_Modifiers"; refused when it exists
       modifierName (str)      the new Nodes modifier, default "GeometryNodes"; refused when the object has one
       keepOriginals (bool)    leave the converted modifiers on the stack, off in the viewport and the render (default
@@ -754,6 +1176,91 @@ def _time(tmp, repeat):
     return counts, statistics.median(times)
 
 
+_STORE_TYPES = {"VALUE": "FLOAT", "INT": "INT", "VECTOR": "FLOAT_VECTOR", "RGBA": "FLOAT_COLOR", "BOOLEAN": "BOOLEAN",
+                "ROTATION": "QUATERNION", "MATRIX": "FLOAT4X4"}
+_BRANCH_ATTR = "mif_cost_branch"     # design choice: the scratch attribute a branch is stored to on the copy
+
+
+def _upstream(node, stop):
+    """Names of the nodes feeding `node` (itself included), not passing through any node named in `stop`."""
+    seen, todo = set(), [node]
+    while todo:
+        n = todo.pop()
+        if n.name in seen or n.name in stop:
+            continue
+        seen.add(n.name)
+        for s in n.inputs:
+            for lk in s.links:
+                todo.append(lk.from_node)
+    return seen
+
+
+def _time_field_branches(g2, tmp, n2, chain_names, prev_ms, repeat, route, back):
+    """2026-12-02. Each field branch feeding chain node n2 timed on its own: a Store Named Attribute on the geometry
+    entering n2 evaluates the branch's output, the Group Output is routed to it, and the cut is timed."""
+    geo_in = next((s for s in n2.inputs if s.type == "GEOMETRY" and s.is_linked and getattr(s, "enabled", True)), None)
+    if geo_in is None:
+        return []
+    src_geo = geo_in.links[0].from_socket
+    rows = []
+    for sock in n2.inputs:
+        if sock.type == "GEOMETRY" or not sock.is_linked or not getattr(sock, "enabled", True):
+            continue
+        lk = sock.links[0]
+        f = lk.from_node
+        if f.name in chain_names or f.bl_idname in ("NodeGroupInput", "NodeReroute"):
+            continue
+        row = {"reads": n2.name, "input": sock.name, "node": f.name, "type": f.bl_idname,
+               "nodes": len(_upstream(f, chain_names | {n2.name}))}
+        dtype = _STORE_TYPES.get(lk.from_socket.type)
+        st = None
+        try:
+            if dtype is None:
+                raise MifOpError("a %s value is not one a Store Named Attribute holds" % lk.from_socket.type)
+            st = g2.nodes.new("GeometryNodeStoreNamedAttribute")
+            try:
+                st.data_type = dtype
+            except TypeError as exc:
+                raise MifOpError("this build stores no %s attribute (%s)" % (dtype, exc))
+            st.domain = "POINT"
+            _live(st.inputs, "Name").default_value = _BRANCH_ATTR
+            g2.links.new(src_geo, st.inputs["Geometry"])
+            g2.links.new(lk.from_socket, _live(st.inputs, "Value"))
+            route(st.outputs["Geometry"])
+            _counts, ms = _time(tmp, repeat)
+            row.update(stackMs=round(ms, 3), ms=round(max(0.0, ms - prev_ms), 3), domain="POINT")
+        except MifOpError as exc:
+            row["notTimed"] = str(exc)
+        finally:
+            if st is not None:
+                g2.nodes.remove(st)
+            route(back)
+        rows.append(row)
+    return rows
+
+
+def _time_zone_inside(g2, tmp, zone, zout2, back, whole_ms, repeat, route):
+    """2026-12-02. A zone on the chain timed with its inside bypassed - the zone input's geometry linked straight to
+    the zone output - so the inside's own time is the whole zone's less that."""
+    row = {"kind": zone["kind"], "input": zone["input"], "output": zone["output"], "nodesInside": zone["nodesInside"],
+           "stackMs": round(whole_ms, 3)}
+    zin2 = g2.nodes[zone["input"]]
+    dst = next((s for s in zout2.inputs if s.type == "GEOMETRY" and s.is_linked and getattr(s, "enabled", True)), None)
+    src = next((s for s in zin2.outputs if s.type == "GEOMETRY" and getattr(s, "enabled", True)), None)
+    if dst is None or src is None:
+        row["notTimed"] = "the zone passes no geometry from its input to its output to bypass"
+        return row
+    old = dst.links[0].from_socket
+    try:
+        g2.links.new(src, dst)
+        route(back)
+        _counts, ms = _time(tmp, repeat)
+        row.update(emptyMs=round(ms, 3), insideMs=round(max(0.0, whole_ms - ms), 3))
+    finally:
+        g2.links.new(old, dst)
+    return row
+
+
 def op_node_graph_cost(params):
     """Weigh a Geometry Nodes graph and time it node by node along its geometry chain, on copies. Read only.
 
@@ -766,8 +1273,13 @@ def op_node_graph_cost(params):
     no Group Output), realizeNodes, evaluationWeight (a design choice, named). Measured (object): the chain into the
     Group Output's geometry - each node's first linked geometry input followed back - and the copy's Group Output
     linked to each node of it in turn; per step the counts there (vertices, faces, instances), stackMs and ms (that
-    less the step before). A field node off the chain is timed in the step that reads it; a zone's inside with its
-    output. Reply also base (the Group Input passed straight through), final, totalMs, heaviest, largestGrowth.
+    less the step before). Reply also base (the Group Input passed straight through), final, totalMs, heaviest,
+    largestGrowth.
+    2026-12-02: a field node off the chain was timed only inside the step that read it, and a zone's nodes only with
+    its output. fieldBranches [{reads, input, node, type, nodes, stackMs, ms, domain}] now times each branch feeding a
+    chain node's non-geometry input on its own (a Store Named Attribute on the geometry entering that node, POINT
+    domain), and zoneInsides [{kind, input, output, nodesInside, stackMs, emptyMs, insideMs}] times each zone on the
+    chain with its inside bypassed. A branch whose value no attribute holds carries notTimed with why.
     """
     reject_unknown(params, NODE_GRAPH_COST_PARAMS, "node_graph_cost")
     tail = _TAIL_M
@@ -840,6 +1352,8 @@ def op_node_graph_cost(params):
             route(gin_geo)
             base, base_ms = _time(tmp, repeat)
         prev, prev_ms = base, base_ms
+        branches, insides = [], []
+        chain_names = {n.name for n, _s in chain}
         for n, sock in chain:
             n2 = g2.nodes[n.name]
             s2 = next(s for s in n2.outputs if s.identifier == sock.identifier)
@@ -853,6 +1367,8 @@ def op_node_graph_cost(params):
             zone = next((z for z in out["zones"] if z["output"] == n.name), None)
             if zone is not None:
                 row["zone"] = zone["kind"]
+                insides.append(_time_zone_inside(g2, tmp, zone, n2, s2, ms, repeat, route))
+            branches.extend(_time_field_branches(g2, tmp, n2, chain_names, prev_ms, repeat, route, s2))
             steps.append(row)
             prev, prev_ms = counts, ms
     finally:
@@ -863,6 +1379,12 @@ def op_node_graph_cost(params):
         s["shareOfTime"] = round(s["ms"] / total, 4) if total > 0 else None
     h = max(steps, key=lambda s: s["ms"])
     gr = max(steps, key=lambda s: s.get("addedVertices", 0))
+    out.update(fieldBranches=branches, zoneInsides=insides,
+               branchRule=("a field branch is the nodes feeding a chain node's non-geometry input from off the chain, "
+                           "timed by a Store Named Attribute on the POINT domain of the geometry entering that node "
+                           "(a design choice: the domain the reading node evaluates it on is not known) - ms is that "
+                           "cut less the step before; a zone's inside is timed by bypassing it (the zone input's "
+                           "geometry straight to its output) - insideMs is the whole zone less that"))
     out.update(base=base, baseMs=round(base_ms, 3), steps=steps, final=steps[-1]["after"], totalMs=round(total, 3),
                heaviest={"node": h["node"], "ms": h["ms"]},
                largestGrowth={"node": gr["node"], "addedVertices": gr.get("addedVertices")},
@@ -895,6 +1417,12 @@ def _link_row(lk, names):
         if key in names:
             row[side] = names[key]
     return row
+
+
+def _panel_dict(row):
+    if row is None:
+        return None
+    return {"name": row[0], "open": row[1], "parent": row[2], "sockets": [list(x) for x in row[3]]}
 
 
 def _diff_specs(a, b, layout, names_a, names_b):
@@ -947,6 +1475,11 @@ def _diff_specs(a, b, layout, names_a, names_b):
             if x is None or y is None or any(N2._norm(x.get(f)) != N2._norm(y.get(f))
                                              for f in ("name", "socketType", "default", "min", "max")):
                 iface.append({"inOut": io, "index": k, "a": x, "b": y})
+    pa = {r[0]: r for r in N2._panel_rows(a)}
+    pb = {r[0]: r for r in N2._panel_rows(b)}
+    for name in sorted(set(pa) | set(pb)):
+        if pa.get(name) != pb.get(name):
+            iface.append({"inOut": "PANEL", "panel": name, "a": _panel_dict(pa.get(name)), "b": _panel_dict(pb.get(name))})
     return {"onlyInA": only_a, "onlyInB": only_b, "changed": rows, "linksOnlyInA": links_a, "linksOnlyInB": links_b,
             "interface": iface}
 
@@ -963,7 +1496,8 @@ def op_diff_node_graphs(params):
     Nodes are matched by name. Reply: identical, treeTypes, onlyInA / onlyInB (node names), changed [{kind type |
     property | input | output | label | parent | mute | hide | nodeGroup | pairedOutput | items | colorRamp |
     curveMapping | location | width, node, field, a, b}], linksOnlyInA / linksOnlyInB [{from, output, to, input,
-    fromSocket, toSocket}], interface [{inOut, index, a, b}], nestedGroups (against a spec: each nested group the spec
+    fromSocket, toSocket}], interface [{inOut, index, a, b}] (and {inOut PANEL, panel, a, b} for an interface panel
+    that differs, 2026-12-02), nestedGroups (against a spec: each nested group the spec
     carries compared with the file's group of that name), counts and truncated.
     """
     reject_unknown(params, DIFF_NODE_GRAPHS_PARAMS, "diff_node_graphs")

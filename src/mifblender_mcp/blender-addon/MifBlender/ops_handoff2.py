@@ -62,7 +62,9 @@ def _list_limit(params, tail, default=50):
 
 # Unity's human bones this check maps: (name, human parent, required). The REQUIRED set and the parent of each are
 # Unity's (HumanTrait.RequiredBone and HumanTrait.GetParentBone in the Unity scripting API; the Avatar Mapping tab draws
-# the required ones as solid circles). Fingers are left out - they are optional to Unity, and listed in notChecked.
+# the required ones as solid circles). FINGERS (2026-12-02, found 2026-11-29 - they were named in notChecked): each
+# finger's three phalanges, Unity's Proximal, Intermediate and Distal, optional, the Proximal's human parent the Hand and
+# each next one's the one before (HumanTrait.GetParentBone), so the same hierarchy rule holds them.
 _HUMAN = (
     ("Hips", None, True),
     ("LeftUpperLeg", "Hips", True), ("RightUpperLeg", "Hips", True),
@@ -76,7 +78,9 @@ _HUMAN = (
     ("LeftLowerArm", "LeftUpperArm", True), ("RightLowerArm", "RightUpperArm", True),
     ("LeftHand", "LeftLowerArm", True), ("RightHand", "RightLowerArm", True),
     ("LeftEye", "Head", False), ("RightEye", "Head", False), ("Jaw", "Head", False),
-)
+) + tuple((side + finger + phal, side + (finger + prev if prev else "Hand"), False)
+          for side in ("Left", "Right") for finger in ("Thumb", "Index", "Middle", "Ring", "Little")
+          for prev, phal in ((None, "Proximal"), ("Proximal", "Intermediate"), ("Intermediate", "Distal")))
 _HUMAN_PARENT = {h: p for h, p, _r_ in _HUMAN}
 _HUMAN_REQUIRED = [h for h, _p, req in _HUMAN if req]
 # THE NAME GUESS - a design choice, not Unity's: the bone's name with a rig prefix and its side taken off (ops_retarget's
@@ -89,6 +93,14 @@ _SIDED = {"shoulder": "Shoulder", "clavicle": "Shoulder", "collar": "Shoulder", 
           "calf": "LowerLeg", "foot": "Foot", "ankle": "Foot", "toe": "Toes", "toes": "Toes", "toebase": "Toes",
           "ball": "Toes", "eye": "Eye"}
 _SPINE = re.compile(r"^spine\d*$")
+# A FINGER BONE'S NAME, side and prefix off (the same design choice as the rest of the guess): Mixamo's HandIndex1,
+# Rigify's f_index.01 and thumb.01, the UE mannequin's index_01, or Unity's own IndexProximal; 1, 2 and 3 are the
+# Proximal, Intermediate and Distal phalanges (a 4th, Mixamo's end bone, and a 0 or metacarpal are not mapped).
+_FINGER = re.compile(r"^(?:hand|f)?(thumb|index|middle|ring|pinky|little)(?:finger)?(?:0?([123])|(proximal|intermediate|"
+                     r"distal))$")
+_FINGERS = ("Thumb", "Index", "Middle", "Ring", "Little")
+_PHALANX = {"1": "Proximal", "2": "Intermediate", "3": "Distal", "proximal": "Proximal",
+            "intermediate": "Intermediate", "distal": "Distal"}
 _TPOSE_DEFAULT = 10.0       # design choice: degrees a limb may sit off the T-pose before it is named
 
 UNITY_HUMANOID_CHECK_PARAMS = ("object", "name", "map", "tPoseTolerance")
@@ -106,6 +118,10 @@ def _human_guess(bone_name):
             break
     base = re.sub(r"[^a-z0-9]", "", s.lower())
     if side:
+        m = _FINGER.match(base)
+        if m:
+            finger = "Little" if m.group(1) == "pinky" else m.group(1).capitalize()
+            return finger + _PHALANX[m.group(2) or m.group(3)], side
         kind = _SIDED.get(base)
         return (kind, side) if kind else (None, None)
     if _SPINE.match(base):
@@ -141,6 +157,8 @@ def _angle(a, b):
 def op_unity_humanoid_check(params):
     """Check an armature against Unity's Humanoid avatar: every bone mapped to a human bone by name (or a map), the 15
     bones Unity requires, each mapped bone under its human parent's bone, and the rest pose against a T-pose. Read-only.
+    Fingers too since 2026-12-02: the three phalanges of each (LeftIndexProximal ... RightLittleDistal), optional, held
+    to the same hierarchy rule; fingersMapped counts them.
 
     params:
       object / name (str)    the armature
@@ -272,8 +290,9 @@ def op_unity_humanoid_check(params):
             "alternatives": alternatives or None, "unmappedSpineBones": [b.name for b in spine[3:]] or None,
             "pose": poses, "tPoseTolerance": tol, "findings": findings, "counts": counts,
             "follows": not any(f["severity"] == "fail" for f in findings),
-            "notChecked": ["fingers (optional to Unity)", "Unity's own Avatar Configure: muscle limits and retarget "
-                           "quality are measured in Unity"],
+            "fingersMapped": sum(1 for h in mapping if h.replace("Left", "", 1).replace("Right", "", 1)
+                                 .startswith(_FINGERS)),
+            "notChecked": ["Unity's own Avatar Configure: muscle limits and retarget quality are measured in Unity"],
             "rule": "the 15 required bones and the human hierarchy are Unity's (HumanTrait); the name guess and the "
                     "T-pose tolerance are this op's; export with bl_export_mesh profile unity"}
 
@@ -473,27 +492,221 @@ def _ref(fnd, doc, key, idx, where):
     return True
 
 
-def _accessor_data(np, doc, buffers, i):
-    """(array (count, ncomp)) of accessor i, or None (no bufferView, sparse, or data missing)."""
+def _accessor_data(np, doc, buffers, i, good_sparse=None):
+    """(array (count, ncomp)) of accessor i, or None (data missing, or a sparse accessor not in good_sparse).
+
+    A SPARSE accessor (2026-12-02) reads as the spec says a reader sees it: its bufferView's data, or zeros without one,
+    with sparse.values written at sparse.indices - only when _gltf_sparse found its indices and values whole."""
     a = doc["accessors"][i]
-    if a.get("sparse") is not None or a.get("bufferView") is None:
-        return None
-    bv = doc["bufferViews"][a["bufferView"]]
-    buf = buffers.get(bv.get("buffer"))
-    if buf is None:
+    sparse = a.get("sparse")
+    if sparse is not None and (good_sparse is None or i not in good_sparse):
         return None
     code, size, _n = _CT[a["componentType"]]
     nc = _NCOMP[a["type"]]
-    stride = bv.get("byteStride") or size * nc
-    off = int(bv.get("byteOffset", 0)) + int(a.get("byteOffset", 0))
-    return np.ndarray(shape=(int(a["count"]), nc), dtype=np.dtype("<" + code), buffer=buf, offset=off,
-                      strides=(stride, size))
+    if a.get("bufferView") is None:
+        if sparse is None:
+            return None
+        base = np.zeros((int(a["count"]), nc), dtype=np.dtype("<" + code))
+    else:
+        bv = doc["bufferViews"][a["bufferView"]]
+        buf = buffers.get(bv.get("buffer"))
+        if buf is None:
+            return None
+        stride = bv.get("byteStride") or size * nc
+        off = int(bv.get("byteOffset", 0)) + int(a.get("byteOffset", 0))
+        base = np.ndarray(shape=(int(a["count"]), nc), dtype=np.dtype("<" + code), buffer=buf, offset=off,
+                          strides=(stride, size))
+    if sparse is None:
+        return base
+    out = np.array(base)
+    idx = _sparse_part(np, doc, buffers, sparse["indices"], _CT[sparse["indices"]["componentType"]], 1,
+                       int(sparse["count"]))
+    vals = _sparse_part(np, doc, buffers, sparse["values"], (code, size, _n), nc, int(sparse["count"]))
+    out[idx[:, 0].astype("i8")] = vals
+    return out
+
+
+def _sparse_part(np, doc, buffers, part, ct, nc, count):
+    """sparse.indices or sparse.values as (count, nc) - tightly packed, as the spec has them."""
+    bv = doc["bufferViews"][part["bufferView"]]
+    off = int(bv.get("byteOffset", 0)) + int(part.get("byteOffset", 0))
+    return np.ndarray(shape=(count, nc), dtype=np.dtype("<" + ct[0]), buffer=buffers[bv["buffer"]], offset=off)
+
+
+def _gltf_sparse(np, doc, buffers, fnd, check_data):
+    """The sparse accessors' rules (glTF 2.0, Sparse Accessors) -> {accessor index} whose indices and values are whole.
+
+    FOUND 2026-11-29, BUILT 2026-12-02 (it was in notChecked): sparse.count 1..count; indices an unsigned SCALAR type,
+    values the accessor's own; each part's bufferView in range, without byteStride or target, and holding count
+    elements; with checkData the indices strictly increasing and below the accessor's count."""
+    good = set()
+    for i, a in enumerate(_arr(doc, "accessors")):
+        sp = a.get("sparse")
+        if sp is None or a.get("componentType") not in _CT or a.get("type") not in _NCOMP:
+            continue
+        where = "accessors[%d].sparse" % i
+        rule = _SPEC + ", Sparse Accessors"
+        n = sp.get("count") if isinstance(sp, dict) else None
+        if not isinstance(n, int) or isinstance(n, bool) or n < 1 or not isinstance(a.get("count"), int) \
+                or n > a["count"]:
+            fnd.add("error", "sparseCount", where + ".count", "%r is not 1 to the accessor's count %r" % (
+                n, a.get("count")), rule + ": sparse.count MUST be at least 1 and at most the accessor's count")
+            continue
+        whole = True
+        for part in ("indices", "values"):
+            pw = "%s.%s" % (where, part)
+            q = sp.get(part)
+            if not isinstance(q, dict) or not _ref(fnd, doc, "bufferViews", q.get("bufferView"), pw + ".bufferView"):
+                whole = False
+                continue
+            if part == "indices":
+                ct = q.get("componentType")
+                if ct not in (5121, 5123, 5125):
+                    fnd.add("error", "sparseIndicesType", pw + ".componentType", "%r is not UNSIGNED_BYTE, "
+                            "UNSIGNED_SHORT or UNSIGNED_INT" % ct, rule + ": indices MUST be an unsigned integer type")
+                    whole = False
+                    continue
+                esize = _CT[ct][1]
+            else:
+                esize = _CT[a["componentType"]][1] * _NCOMP[a["type"]]
+            bv = doc["bufferViews"][q["bufferView"]]
+            for k in ("byteStride", "target"):
+                if bv.get(k) is not None:
+                    fnd.add("error", "sparseBufferView", pw + ".bufferView", "bufferViews[%d] defines %s" % (
+                        q["bufferView"], k), rule + ": the buffer view of sparse %s MUST NOT define byteStride or "
+                        "target" % part)
+            need = int(q.get("byteOffset", 0)) + n * esize
+            if need > int(bv.get("byteLength", 0)):
+                fnd.add("error", "sparseOutOfView", pw, "%d %s need %d bytes of a %d-byte buffer view" % (
+                    n, part, need, bv.get("byteLength", 0)), rule + ": the %s MUST fit their buffer view" % part)
+                whole = False
+            elif bv.get("buffer") not in buffers or int(bv.get("byteOffset", 0)) + int(bv.get("byteLength", 0)) > len(
+                    buffers[bv["buffer"]]):
+                whole = False
+        if not whole:
+            continue
+        if check_data:
+            idx = _sparse_part(np, doc, buffers, sp["indices"], _CT[sp["indices"]["componentType"]], 1, n)[:, 0]
+            idx = idx.astype("i8")
+            if n > 1 and not bool((idx[1:] > idx[:-1]).all()):
+                k = int(np.argmax(~(idx[1:] > idx[:-1])))
+                fnd.add("error", "sparseIndicesOrder", where + ".indices", "index %d (%d) is not above the one before "
+                        "(%d)" % (k + 1, int(idx[k + 1]), int(idx[k])), rule + ": indices MUST strictly increase")
+                continue
+            if int(idx.max()) >= a["count"]:
+                fnd.add("error", "sparseIndexPastCount", where + ".indices", "index %d of an accessor of %d" % (
+                    int(idx.max()), a["count"]), rule + ": an index MUST be less than the accessor's count")
+                continue
+        good.add(i)
+    return good
+
+
+# Animation channel paths and the output type each takes (glTF 2.0, Animations): rotation a quaternion, weights one
+# SCALAR a morph target, translation and scale VEC3.
+_ANIM_PATH_TYPE = {"translation": "VEC3", "rotation": "VEC4", "scale": "VEC3", "weights": "SCALAR"}
+
+
+def _gltf_animations(np, doc, buffers, fnd, check_data, good_acc, good_sparse):
+    """The animation samplers' rules (glTF 2.0, Animations). FOUND 2026-11-29, BUILT 2026-12-02 (it was in notChecked).
+
+    Each channel's sampler and target node in range and its path known; each sampler's interpolation LINEAR, STEP or
+    CUBICSPLINE; its input a FLOAT SCALAR with min and max; its output's type the channel's path takes and its count the
+    input's (times three for CUBICSPLINE, times the morph target count for weights). With checkData the input times start
+    at 0 or later, strictly increase, and match the declared min and max."""
+    rule = _SPEC + ", Animations"
+    for ai, an in enumerate(_arr(doc, "animations")):
+        samplers = an.get("samplers") if isinstance(an.get("samplers"), list) else []
+        for si, sm in enumerate(samplers):
+            where = "animations[%d].samplers[%d]" % (ai, si)
+            interp = sm.get("interpolation", "LINEAR")
+            if interp not in ("LINEAR", "STEP", "CUBICSPLINE"):
+                fnd.add("error", "samplerInterpolation", where + ".interpolation", "%r" % interp,
+                        rule + ": interpolation is LINEAR, STEP or CUBICSPLINE")
+            ii = sm.get("input")
+            if not _ref(fnd, doc, "accessors", ii, where + ".input"):
+                continue
+            ia = doc["accessors"][ii]
+            if ia.get("componentType") != 5126 or ia.get("type") != "SCALAR":
+                fnd.add("error", "samplerInputType", where + ".input", "accessors[%d] is %r %r" % (
+                    ii, ia.get("componentType"), ia.get("type")), rule + ": the input MUST be a FLOAT SCALAR (seconds)")
+                continue
+            if ia.get("min") is None or ia.get("max") is None:
+                fnd.add("error", "samplerInputMinMax", where + ".input", "accessors[%d] has no min and max" % ii,
+                        rule + ": an animation input accessor MUST define min and max")
+            if check_data and (ii in good_acc or ii in good_sparse):
+                t = _accessor_data(np, doc, buffers, ii, good_sparse)
+                if t is not None:
+                    t = t[:, 0].astype("f8")
+                    if float(t[0]) < 0.0:
+                        fnd.add("error", "samplerInputNegative", where + ".input", "the first time is %g" % float(t[0]),
+                                rule + ": times start at 0.0 or later")
+                    if len(t) > 1 and not bool((t[1:] > t[:-1]).all()):
+                        k = int(np.argmax(~(t[1:] > t[:-1])))
+                        fnd.add("error", "samplerInputOrder", where + ".input", "time %d (%g) is not after time %d (%g)"
+                                % (k + 1, float(t[k + 1]), k, float(t[k])), rule + ": times MUST strictly increase")
+                    for key, got in (("min", float(t.min())), ("max", float(t.max()))):
+                        want = ia.get(key)
+                        if isinstance(want, list) and len(want) == 1 and abs(got - float(want[0])) > \
+                                _MINMAX_REL * max(1.0, abs(float(want[0]))):
+                            fnd.add("error", "minMaxMismatch", "accessors[%d].%s" % (ii, key), "declares %s, the data's "
+                                    "is %s" % (_r(want[0]), _r(got)), _SPEC + ", Accessors: min and max MUST be the "
+                                    "data's own")
+            if not _ref(fnd, doc, "accessors", sm.get("output"), where + ".output"):
+                continue
+        for ci, ch in enumerate(an.get("channels") or []):
+            where = "animations[%d].channels[%d]" % (ai, ci)
+            si = ch.get("sampler")
+            if not isinstance(si, int) or isinstance(si, bool) or not 0 <= si < len(samplers):
+                fnd.add("error", "indexOutOfRange", where + ".sampler", "%r is not an index into this animation's "
+                        "samplers (%d)" % (si, len(samplers)), rule + ": a channel's sampler MUST be one of its "
+                        "animation's")
+                continue
+            tgt = ch.get("target") if isinstance(ch.get("target"), dict) else {}
+            path = tgt.get("path")
+            if path not in _ANIM_PATH_TYPE:
+                fnd.add("error", "channelPath", where + ".target.path", "%r" % path,
+                        rule + ": path is translation, rotation, scale or weights")
+                continue
+            node = tgt.get("node")
+            if node is not None and not _ref(fnd, doc, "nodes", node, where + ".target.node"):
+                continue
+            sm = samplers[si]
+            ii, oi = sm.get("input"), sm.get("output")
+            n_acc = len(_arr(doc, "accessors"))
+            if not all(isinstance(x, int) and not isinstance(x, bool) and 0 <= x < n_acc for x in (ii, oi)):
+                continue
+            ia, oa = doc["accessors"][ii], doc["accessors"][oi]
+            want_t = _ANIM_PATH_TYPE[path]
+            if oa.get("type") != want_t:
+                fnd.add("error", "samplerOutputType", "animations[%d].samplers[%d].output" % (ai, si), "accessors[%d] "
+                        "is %r and the channel animates %s (%s)" % (oi, oa.get("type"), path, want_t),
+                        rule + ": the output's type is the target path's")
+                continue
+            per = 1
+            if path == "weights" and node is not None:
+                mesh = doc["nodes"][node].get("mesh")
+                if isinstance(mesh, int) and 0 <= mesh < len(_arr(doc, "meshes")):
+                    prims = doc["meshes"][mesh].get("primitives") or [{}]
+                    per = max(1, len(prims[0].get("targets") or []))
+            per *= 3 if sm.get("interpolation", "LINEAR") == "CUBICSPLINE" else 1
+            if isinstance(ia.get("count"), int) and oa.get("count") != ia["count"] * per:
+                fnd.add("error", "samplerOutputCount", "animations[%d].samplers[%d].output" % (ai, si),
+                        "%r outputs for %d input times (%s%s wants %d)" % (
+                            oa.get("count"), ia["count"], sm.get("interpolation", "LINEAR"),
+                            ", %d morph targets" % (per // (3 if per % 3 == 0 and sm.get("interpolation") ==
+                                                            "CUBICSPLINE" else 1)) if path == "weights" else "",
+                            ia["count"] * per),
+                        rule + ": the output holds one value a time (three for CUBICSPLINE: in-tangent, value, "
+                        "out-tangent), times the morph target count for weights")
 
 
 def op_gltf_validate(params):
     """Check a .gltf or .glb file against the glTF 2.0 rules this op knows, each finding with its rule and JSON path:
     the GLB header and chunks, asset.version, every index, buffers, buffer views and accessors in range, POSITION's
     min and max, indices, unit normals, weights summing to 1, the node tree, images and extensionsRequired. Read-only.
+    Since 2026-12-02 also animation samplers and channels (interpolation, input times rising from 0 with their min and
+    max, output type and count against the channel's path) and sparse accessors (count, indices and values in their
+    buffer views, indices rising and in range; their data read with the values in place).
 
     params:
       file / filepath / path (str)   the .gltf or .glb
@@ -522,7 +735,7 @@ def op_gltf_validate(params):
             "generator": ((doc or {}).get("asset") or {}).get("generator") if isinstance((doc or {}).get("asset"), dict)
             else None, "extensionsUsed": (doc or {}).get("extensionsUsed"),
             "extensionsRequired": (doc or {}).get("extensionsRequired"), "dataChecked": check_data and doc is not None,
-            "notChecked": ["animation sampler data", "sparse accessor data", "the contents of extensions",
+            "notChecked": ["the contents of extensions",
                            "morph target data ranges", "image bytes beyond their presence"],
             "rule": "each finding names the rule of the %s it applies; the tolerances (unit normals %g, weight sums %g, "
                     "min/max %g relative) are this op's design choices" % (_SPEC, _UNIT_TOL, _SUM_TOL, _MINMAX_REL)}
@@ -598,7 +811,8 @@ def _gltf_rules(np, doc, binc, path, fnd, check_data, counts):
             fnd.add("error", "accessorCount", where, "count %r is not 1 or more" % count, _SPEC + ", Accessors")
             continue
         if a.get("bufferView") is None:
-            good_acc.add(i)
+            if a.get("sparse") is None:
+                good_acc.add(i)
             continue
         if not _ref(fnd, doc, "bufferViews", a.get("bufferView"), where + ".bufferView"):
             continue
@@ -616,8 +830,11 @@ def _gltf_rules(np, doc, binc, path, fnd, check_data, counts):
                 "byteLength", 0)), _SPEC + ", Accessors: the data MUST fit the buffer view")
             continue
         if bv.get("buffer") in buffers and int(bv.get("byteOffset", 0)) + int(bv.get("byteLength", 0)) <= len(
-                buffers[bv["buffer"]]):
+                buffers[bv["buffer"]]) and a.get("sparse") is None:
             good_acc.add(i)
+    # SPARSE ACCESSORS (2026-12-02): checked, and read with their values in place wherever data is checked
+    good_sparse = _gltf_sparse(np, doc, buffers, fnd, check_data)
+    good_acc |= good_sparse
     nverts = ntris = nprims = 0
     for mi, m in enumerate(_arr(doc, "meshes")):
         for pi, p in enumerate(m.get("primitives") or []):
@@ -641,7 +858,7 @@ def _gltf_rules(np, doc, binc, path, fnd, check_data, counts):
                         "min" if a.get("min") is None else "max"),
                             _SPEC + ", Meshes: a POSITION accessor MUST define min and max")
                 if check_data and ai in good_acc:
-                    _attr_data(np, doc, buffers, ai, sem, where, fnd)
+                    _attr_data(np, doc, buffers, ai, sem, where, fnd, good_sparse)
             if "POSITION" not in attrs:
                 fnd.add("warning", "noPosition", where, "no POSITION attribute: nothing is drawn",
                         _SPEC + ", Meshes: without POSITION the behavior is undefined")
@@ -654,7 +871,7 @@ def _gltf_rules(np, doc, binc, path, fnd, check_data, counts):
                     fnd.add("error", "indicesType", where + ".indices", "componentType %r type %r" % (
                         a.get("componentType"), a.get("type")), _SPEC + ", Meshes: indices MUST be unsigned SCALAR")
                 elif check_data and ix in good_acc and vcount:
-                    d = _accessor_data(np, doc, buffers, ix)
+                    d = _accessor_data(np, doc, buffers, ix, good_sparse)
                     if d is not None:
                         hi = int(d.max())
                         if hi >= vcount:
@@ -724,15 +941,18 @@ def _gltf_rules(np, doc, binc, path, fnd, check_data, counts):
         if isinstance(uri, str) and not uri.startswith("data:") and not os.path.isfile(os.path.join(folder,
                                                                                                     unquote(uri))):
             fnd.add("error", "imageFileMissing", where + ".uri", "'%s' is not beside the file" % uri, _SPEC + ", URIs")
-    counts.update({"meshes": len(_arr(doc, "meshes")), "primitives": nprims, "vertices": nverts, "triangles": ntris,
+    _gltf_animations(np, doc, buffers, fnd, check_data, good_acc, good_sparse)
+    counts.update({"sparseAccessors": sum(1 for a in _arr(doc, "accessors") if a.get("sparse") is not None),
+                   "animationSamplers": sum(len(an.get("samplers") or []) for an in _arr(doc, "animations")),
+                   "meshes": len(_arr(doc, "meshes")), "primitives": nprims, "vertices": nverts, "triangles": ntris,
                    "nodes": len(_arr(doc, "nodes")), "materials": len(_arr(doc, "materials")),
                    "textures": len(_arr(doc, "textures")), "images": len(_arr(doc, "images")),
                    "animations": len(_arr(doc, "animations")), "skins": len(_arr(doc, "skins")),
                    "accessors": len(_arr(doc, "accessors")), "buffers": len(_arr(doc, "buffers"))})
 
 
-def _attr_data(np, doc, buffers, ai, sem, where, fnd):
-    d = _accessor_data(np, doc, buffers, ai)
+def _attr_data(np, doc, buffers, ai, sem, where, fnd, good_sparse=None):
+    d = _accessor_data(np, doc, buffers, ai, good_sparse)
     if d is None:
         return
     a = doc["accessors"][ai]

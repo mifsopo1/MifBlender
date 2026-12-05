@@ -522,6 +522,9 @@ def op_save_file(params):
       overwrite (bool)           default False. An existing file is REFUSED without this.
       repointSession (bool)      default False. When false the session keeps its current filepath
                                  and this is a save-a-copy; when true, subsequent saves go here.
+      copy (bool)                Blender's own name for the same choice, the other way round: true is the default
+                                 save-a-copy, false is repointSession true. copy and repointSession that disagree
+                                 (both true, or both false) are refused - the call asks for two different saves.
       compress (bool)            default False, Blender's own default.
       keepUnused (bool|list)     default False. true gives every datablock with no users a fake user before the write,
                                  so the file keeps it (a material made and not yet assigned); a list of type names
@@ -533,8 +536,17 @@ def op_save_file(params):
     disk, naming the missing ones and the ones at absolute paths; externalFilesWarning says so when there are any (the
     file opens elsewhere with them missing) and names manage_external_data.
     """
-    reject_unknown(params, {"filepath", "path", "overwrite", "repointSession", "compress", "keepUnused"},
+    reject_unknown(params, {"filepath", "path", "overwrite", "repointSession", "copy", "compress", "keepUnused"},
                    "save_file")
+    # COPY, BLENDER'S OWN NAME (FOUND 2026-12-04 in a user's error report: `copy` was sent 42 times and refused).
+    # save_as_mainfile(copy=True) is what this op has always done by default; `copy` says it in Blender's words, and
+    # copy false is a Save As. Read before anything is written, so a contradiction leaves the disk untouched.
+    copy_asked = None if params.get("copy") is None else take_bool(params, "copy")
+    repoint_asked = None if params.get("repointSession") is None else take_bool(params, "repointSession")
+    if copy_asked is not None and repoint_asked is not None and copy_asked == repoint_asked:
+        raise MifOpError("copy %s and repointSession %s ask for two different saves: copy true keeps the session on its "
+                         "own file, repointSession true moves it to this one. Send one of them. NOTHING was saved."
+                         % (str(copy_asked).lower(), str(repoint_asked).lower()))
     keep = params.get("keepUnused")
     if isinstance(keep, list):
         bad = [k for k in keep if not isinstance(k, str) or k not in _PURGEABLE]
@@ -587,7 +599,7 @@ def op_save_file(params):
     dirty_before = _is_dirty()
     dirty_before_native = bool(bpy.data.is_dirty)
     was_filepath = bpy.data.filepath or ""
-    repoint = take_bool(params, "repointSession", default=False)
+    repoint = repoint_asked if repoint_asked is not None else copy_asked is False
 
     try:
         bpy.ops.wm.save_as_mainfile(filepath=path,
@@ -652,7 +664,9 @@ def op_save_file(params):
         "compressedOnDisk": compressed_on_disk,
         "overwrote": existed,
         "repointedSession": repoint,
+        "copy": not repoint,
         "sessionFilepath": bpy.data.filepath or "",
+        "sessionFilepathBefore": was_filepath,
         "sessionFilepathUnchanged": (bpy.data.filepath or "") == was_filepath,
         # THE BRIDGE'S COUNT, AS file_info's isDirty (FOUND 2026-11-09): Blender's flag stays true after a save in a
         # background session. A save to the session's own file clears the count (ops_undo.after_write, just after this
@@ -668,10 +682,18 @@ def op_save_file(params):
         "purgeNote": ("A save DELETES datablocks with no users and no fake user. The counts above "
                       "are what this save removed - an unlinked action, an unused image, a node "
                       "group nobody instanced. Give one a fake user first to keep it."),
-        "copyNote": ("copy=True unless repointSession was asked for, so bpy.data.filepath is "
-                     "unchanged and the next save still goes where it did before. This is a "
-                     "save-a-copy, not a Save As."),
+        "copyNote": _copy_note(path, was_filepath, bpy.data.filepath or "", repoint),
     }
+
+
+def _copy_note(written, before, after, repoint):
+    """One sentence naming both paths: the file this save wrote and the file the session is on now."""
+    if repoint:
+        return ("a Save As: wrote %s, and the session is now on %s (it was on %s), so the next save goes there."
+                % (written, after or "(no file)", before or "no file of its own"))
+    return ("a copy: wrote %s, and the session stays on %s, so the next save still goes there. copy false (or "
+            "repointSession true) makes the written file the session's own."
+            % (written, after or "no file of its own (never saved)"))
 
 
 def _session_jobs():
@@ -1166,7 +1188,9 @@ def op_list_asset_libraries(params):
     when it quits if Auto-Save Preferences is on) and on 5.2 useOnlineEssentials.
     """
     reject_unknown(params, (), "list_asset_libraries")
-    return _asset_lib_state()
+    from .ops_common import empty_listing        # noqa: PLC0415 - the list ops' empty-result rule
+    out = _asset_lib_state()
+    return dict(out, **empty_listing("asset libraries", len(out["libraries"]), len(out["libraries"])))
 
 
 def _new_asset_lib(name, path):
@@ -1426,7 +1450,8 @@ def op_list_libraries(params):
     out = {"libraries": [_library_row(lb) for lb in libs], "overrideCount": len(rows), "overrides": rows[:limit]}
     if len(rows) > limit:
         out["overridesTruncated"] = True
-    return out
+    from .ops_common import empty_listing        # noqa: PLC0415 - the list ops' empty-result rule
+    return dict(out, **empty_listing("linked libraries or overrides", len(libs) + len(rows), len(libs) + len(rows)))
 
 
 def _get_library(name):

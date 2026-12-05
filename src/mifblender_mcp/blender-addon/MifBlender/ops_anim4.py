@@ -22,7 +22,7 @@ import math
 import bpy
 from mathutils import Vector
 
-from .ops_common import (MifOpError, assign_id_name, finite_floats, get_object, reject_unknown, require_editable,
+from .ops_common import (MifOpError, fast_key, assign_id_name, finite_floats, get_object, reject_unknown, require_editable,
                          take, take_bool, take_float, take_int)
 
 _TAIL = "NOTHING was changed."
@@ -372,9 +372,14 @@ def op_reverse_action(params):
         err = max((abs(fc.evaluate(pivot - f) - v) for f, v in zip(samples, olds)), default=0.0)
         worst = max(worst, err)
         rows.append({"curve": _label(fc), "keys": len(fc.keyframe_points), "maxError": _r(err)})
+    # ALREADY READ BACK (each curve evaluated after the write against the old one played backwards); the settled key
+    # carries the same measurement, and maxError stays where callers read it.
     return {"action": act.name, "frameStart": _r(lo, 4), "frameEnd": _r(hi, 4), "curves": rows[:limit],
             "curveCount": len(rows), "framesChecked": len(samples), "maxError": _r(worst),
-            "modifiersKept": kept[:limit] or None}
+            "modifiersKept": kept[:limit] or None,
+            "readBack": {"curves": len(rows), "framesChecked": len(samples), "maxError": _r(worst),
+                         "matches": worst <= 1e-4 * max(1.0, max((abs(v) for olds in old_vals for v in olds),
+                                                                 default=1.0))}}
 
 
 # ---------------------------------------------------------------------------------------------------- groups
@@ -415,7 +420,8 @@ def op_group_fcurves(params):
     action | object (its active action); mode LIST (default) | ASSIGN (group, dataPaths: the group made where missing)
     | BY_BONE (dataPaths narrows) | RENAME (group, to) | REMOVE (group: removed, its curves kept, ungrouped) |
     REMOVE_EMPTY. A group lives on the action before 4.4 and on each slot's channelbag from 4.4. Reply: groups
-    [{group, curves}] after, ungrouped, changed.
+    [{group, curves}] after, ungrouped, changed; ASSIGN and BY_BONE add created [{group, action, on, slot}], the
+    groups the call made (2026-12-02) - a group it only filled is not in it.
     """
     tail = _TAIL
     reject_unknown(params, GROUP_FCURVES_PARAMS, "group_fcurves")
@@ -442,7 +448,7 @@ def op_group_fcurves(params):
     if extra:
         raise MifOpError("mode %s takes no %s. %s" % (mode, ", ".join(extra), tail))
     before = _group_rows(act)
-    changed = []
+    changed, made = [], []
     if mode != "LIST":
         _editable_action(act, tail)
     if mode in ("ASSIGN", "BY_BONE"):
@@ -459,7 +465,16 @@ def op_group_fcurves(params):
         for o, fc, gname in pick:
             if fc.group is not None and fc.group.name == gname:
                 continue
-            g = o.groups.get(gname) or o.groups.new(gname)
+            g = o.groups.get(gname)
+            if g is None:
+                # MADE HERE, and said (2026-12-02): the reply listed only the groups after, so a group the call made
+                # read the same as one it filled. `created` names each with where it lives - the action before 4.4,
+                # a slot's channelbag from 4.4.
+                g = o.groups.new(gname)
+                slot = getattr(o, "slot", None)
+                made.append({"group": g.name, "action": act.name,
+                             "on": "action" if o == act else "channelbag",
+                             "slot": getattr(slot, "identifier", None) if slot is not None else None})
             fc.group = g
             changed.append({"curve": _label(fc), "group": gname})
     elif mode == "RENAME":
@@ -498,7 +513,8 @@ def op_group_fcurves(params):
               if k is not None]
     return {"action": act.name, "mode": mode, "groups": groups[:limit], "groupCount": len(groups),
             "ungrouped": len(after.get(None, ())), "changed": changed[:limit], "changeCount": len(changed),
-            "notInGroupAfter": bad or None, "groupsDroppedByBlender": dropped or None}
+            "notInGroupAfter": bad or None, "groupsDroppedByBlender": dropped or None,
+            "created": made[:limit] if mode in ("ASSIGN", "BY_BONE") else None}
 
 
 # ---------------------------------------------------------------------------------------------------- remove curves
@@ -1065,23 +1081,34 @@ def op_convert_rotation_mode(params):
         values.append(v)
     group = bone if bone is not None else None
     removed = [_label(fc) for fc in olds.values()]
-    made = []
-    for i in range(nn):
-        fc, _new = _ensure_curve(obj, prefix + nleaf, i, group)
-        for f, v in zip(frames, values):
-            kp = fc.keyframe_points.insert(f, v[i], options={"FAST"})
-            ip, ease, ktype = interp.get(f, ("BEZIER", None, "KEYFRAME"))
-            kp.interpolation = ip
-            kp.type = ktype     # the old key's: 3.6.23 gives a FAST insert MOVING_HOLD (test_blender_anim4 A4101)
-            if ease is not None and hasattr(kp, "easing"):
-                kp.easing = ease
-        fc.update()
-        made.append(fc)
-    ptrs = {fc.as_pointer() for fc in olds.values()}
-    act = obj.animation_data.action
-    for o, fc, _s in list(_bags(act)):
-        if fc.as_pointer() in ptrs:
-            o.fcurves.remove(fc)
+    # 5.3's OWN CONVERSION (2026-12-02): Object / PoseBone.convert_rotation_mode(rotation_mode, bake) - Blender's
+    # anim.rotation_mode_convert - re-keys the animation itself and removes the old curves (measured on 5.3.0: keys
+    # on the same frames, key error 0). Used where the build has it; the re-key below is the route before 5.3. Both
+    # are measured the same way after, and the refusals above (nothing keyed, modifiers, new path keyed) hold for both.
+    native = hasattr(holder, "convert_rotation_mode")
+    if native:
+        try:
+            holder.convert_rotation_mode(rotation_mode=mode, bake=False)
+        except (TypeError, RuntimeError, ValueError) as exc:
+            raise MifOpError("Blender's convert_rotation_mode refused: %s. %s" % (exc, tail))
+        made = [fc for fc in _fcurves(obj) if fc.data_path == prefix + nleaf]
+    else:
+        made = []
+        for i in range(nn):
+            fc, _new = _ensure_curve(obj, prefix + nleaf, i, group)
+            for f, v in zip(frames, values):
+                ip, ease, ktype = interp.get(f, ("BEZIER", None, "KEYFRAME"))
+                kp = fast_key(fc.keyframe_points, f, v[i], ktype)     # the old key's type (ops_common.fast_key)
+                kp.interpolation = ip
+                if ease is not None and hasattr(kp, "easing"):
+                    kp.easing = ease
+            fc.update()
+            made.append(fc)
+        ptrs = {fc.as_pointer() for fc in olds.values()}
+        act = obj.animation_data.action
+        for o, fc, _s in list(_bags(act)):
+            if fc.as_pointer() in ptrs:
+                o.fcurves.remove(fc)
     holder.rotation_mode = mode
     news = {fc.array_index: fc for fc in _fcurves(obj) if fc.data_path == prefix + nleaf}
 
@@ -1096,7 +1123,8 @@ def op_convert_rotation_mode(params):
             "curvesRemoved": removed, "curvesMade": [_label(fc) for fc in made], "oldCurvesLeft": left or None,
             "keyFrames": len(frames), "frames": [_r(f, 4) for f in frames][:limit],
             "maxKeyErrorDegrees": _r(key_err, 6), "maxBetweenErrorDegrees": _r(mid_err, 4),
-            "framesBetweenChecked": len(between)}
+            "framesBetweenChecked": len(between),
+            "route": "convert_rotation_mode (Blender 5.3+)" if native else "re-keyed by the add-on"}
 
 
 # ---------------------------------------------------------------------------------------------------- scene summary

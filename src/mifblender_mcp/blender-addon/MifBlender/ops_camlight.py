@@ -506,7 +506,8 @@ def op_camera_frame_object(params):
 
 # --------------------------------------------------------------------------------------------- light_exposure_meter
 
-LIGHT_EXPOSURE_METER_PARAMS = ("point", "normal", "lights", "occlusion", "worldSamples", "areaSamples", "albedo")
+LIGHT_EXPOSURE_METER_PARAMS = ("point", "normal", "lights", "occlusion", "worldSamples", "areaSamples", "albedo",
+                               "worldRenderSamples")
 
 _LUMENS_PER_WATT = 683.0        # Blender's glTF exporter's PBR_WATTS_TO_LUMENS (io_scene_gltf2 com/conversion)
 _Y = (0.2126, 0.7152, 0.0722)   # Rec. 709 luminance weights, Blender's scene-linear primaries
@@ -699,11 +700,113 @@ def _light_row(lo, p, nrm, sc, dg, occl, n_area, eps):
     return row
 
 
-def _world_row(sc, dg, p, nrm, k, occl, eps):
+def _hemisphere_dirs(nrm, k):
+    """k cosine-weighted directions about nrm on a golden-angle spiral."""
+    t = nrm.orthogonal().normalized()
+    b = nrm.cross(t)
+    out = []
+    for i in range(k):
+        r = math.sqrt((i + 0.5) / k)
+        ph = i * 2.399963229728653
+        out.append((t * (r * math.cos(ph)) + b * (r * math.sin(ph)) + nrm * math.sqrt(max(0.0, 1.0 - r * r)))
+                   .normalized())
+    return out
+
+
+def _world_render_irradiance(world, nrm, samples):
+    """(irradiance RGB, how) of the world alone on a surface facing nrm, as Cycles renders it: a white Lambert card
+    (albedo 1) facing nrm in a scene of its own under that world, seen by an orthographic camera; a pixel is E / pi.
+    Every datablock made is removed; the file's scenes are not touched."""
+    import os                                                   # noqa: PLC0415
+    import tempfile                                             # noqa: PLC0415
+    import bmesh                                                # noqa: PLC0415
+    import numpy as np                                          # noqa: PLC0415
+    made, img = [], None
+    path = os.path.join(tempfile.gettempdir(), "mif_meter_world_%d.exr" % os.getpid())
+    try:
+        sc = bpy.data.scenes.new("MifMeterWorld")
+        made.append((bpy.data.scenes, sc))
+        sc.world = world
+        me = bpy.data.meshes.new("MifMeterCard")
+        made.append((bpy.data.meshes, me))
+        bm = bmesh.new()
+        bmesh.ops.create_grid(bm, x_segments=1, y_segments=1, size=0.5)
+        bm.to_mesh(me)
+        bm.free()
+        mat = bpy.data.materials.new("MifMeterCard")
+        made.append((bpy.data.materials, mat))
+        mat.use_nodes = True
+        nt = mat.node_tree
+        for n in list(nt.nodes):
+            nt.nodes.remove(n)
+        dif = nt.nodes.new("ShaderNodeBsdfDiffuse")
+        dif.inputs["Color"].default_value = (1.0, 1.0, 1.0, 1.0)
+        dif.inputs["Roughness"].default_value = 0.0
+        out = nt.nodes.new("ShaderNodeOutputMaterial")
+        nt.links.new(dif.outputs[0], out.inputs["Surface"])
+        me.materials.append(mat)
+        rot = nrm.to_track_quat("Z", "Y" if abs(nrm.z) < 0.999 else "X").to_matrix().to_4x4()
+        card = bpy.data.objects.new("MifMeterCard", me)
+        made.append((bpy.data.objects, card))
+        card.matrix_world = rot
+        sc.collection.objects.link(card)
+        cd = bpy.data.cameras.new("MifMeterCam")
+        made.append((bpy.data.cameras, cd))
+        cd.type = "ORTHO"
+        cd.ortho_scale = 0.2
+        cam = bpy.data.objects.new("MifMeterCam", cd)
+        made.append((bpy.data.objects, cam))
+        cam.matrix_world = Matrix.Translation(nrm * 1.0) @ rot
+        sc.collection.objects.link(cam)
+        sc.camera = cam
+        sc.render.engine = "CYCLES"
+        sc.cycles.samples = samples
+        sc.cycles.device = "CPU"
+        if hasattr(sc.cycles, "use_denoising"):
+            sc.cycles.use_denoising = False
+        sc.render.film_transparent = False
+        sc.render.resolution_x = sc.render.resolution_y = 4
+        sc.render.resolution_percentage = 100
+        sc.render.image_settings.file_format = "OPEN_EXR"
+        sc.render.image_settings.color_depth = "32"
+        sc.view_settings.view_transform = "Standard"
+        sc.view_settings.exposure = 0.0
+        sc.render.filepath = path
+        bpy.ops.render.render(write_still=True, scene=sc.name)
+        img = bpy.data.images.load(path, check_existing=False)
+        w, h, ch = img.size[0], img.size[1], img.channels
+        px = np.empty(w * h * ch, dtype=np.float32)
+        img.pixels.foreach_get(px)
+        if w <= 0 or h <= 0:
+            raise MifOpError("the world probe render was read back as 0 x 0 - NOTHING was measured.")
+        rgb = px.reshape(-1, ch)[:, :3].mean(axis=0) * math.pi
+    finally:
+        if img is not None:
+            bpy.data.images.remove(img)
+        for coll, db in reversed(made):
+            try:
+                coll.remove(db)
+            except (ReferenceError, RuntimeError):
+                pass
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+    return Vector([float(x) for x in rgb]), ("rendered: Cycles, %d samples on a white Lambert card facing the normal "
+                                             "under the world alone, pi x pixel" % samples)
+
+
+def _world_row(sc, dg, p, nrm, k, occl, eps, render_samples=64):
+    """The world's irradiance at p on nrm. A uniform Background is pi x L; an equirectangular HDRI or world_gradient
+    sky is integrated over the cosine-weighted hemisphere from world_ambient_probe's field (EXTENDED 2026-12-02); any
+    other world (a Sky Texture, a procedural) is rendered - a white Lambert card facing the normal under that world in
+    Cycles, pi x its pixel - when render_samples > 0. Occlusion: rays over the hemisphere; for a field each ray carries
+    the radiance it looks into (the visible share is radiance-weighted), for a rendered world the share is uniform."""
     w = sc.world
     if w is None:
         return {"measured": True, "radiance": [0.0, 0.0, 0.0], "irradiance": 0.0, "irradianceRgb": [0.0, 0.0, 0.0],
                 "why": "the scene has no world"}
+    L = None
     if not w.use_nodes or w.node_tree is None:
         L = Vector(w.color[:3])
         how = "world color (no nodes)"
@@ -714,31 +817,45 @@ def _world_row(sc, dg, p, nrm, k, occl, eps):
         if src is None:
             return {"measured": True, "radiance": [0.0, 0.0, 0.0], "irradiance": 0.0, "irradianceRgb": [0.0, 0.0, 0.0],
                     "why": "the world output has nothing linked"}
-        if src.type != "BACKGROUND" or src.inputs[0].is_linked or src.inputs[1].is_linked:
-            return {"measured": False, "why": ("the world is not one uniform Background (%s%s) - an HDRI or sky varies "
-                                               "by direction, which this meter does not integrate - world_ambient_probe integrates an HDRI"
-                                               % (src.type, ", its color or strength linked"
-                                                  if src.type == "BACKGROUND" else ""))}
-        L = Vector(src.inputs[0].default_value[:3]) * float(src.inputs[1].default_value)
-        how = "uniform Background node"
-    visible = 1.0
-    if occl and k > 0:
-        # cosine-weighted directions about the normal on a golden-angle spiral: the unblocked share is the visible
-        # share of pi x L
-        t = nrm.orthogonal().normalized()
-        b = nrm.cross(t)
-        hits = 0
-        for i in range(k):
-            r = math.sqrt((i + 0.5) / k)
-            ph = i * 2.399963229728653
-            d = (t * (r * math.cos(ph)) + b * (r * math.sin(ph)) + nrm * math.sqrt(max(0.0, 1.0 - r * r))).normalized()
-            if _blocked(sc, dg, p + nrm * eps, d, 1e9):
-                hits += 1
-        visible = 1.0 - hits / float(k)
-    rgb = L * (math.pi * visible)
-    return {"measured": True, "how": how, "radiance": _r(L, 6), "visibleShare": round(visible, 6),
-            "samples": k if occl else 0, "irradiance": round(sum(c * w for c, w in zip(rgb, _Y)), 6),
-            "irradianceRgb": _r(rgb, 6), "formula": "pi x radiance x the visible share of the hemisphere"}
+        if src.type == "BACKGROUND" and not src.inputs[0].is_linked and not src.inputs[1].is_linked:
+            L = Vector(src.inputs[0].default_value[:3]) * float(src.inputs[1].default_value)
+            how = "uniform Background node"
+    dirs = _hemisphere_dirs(nrm, k) if occl and k > 0 else []
+    vis = [not _blocked(sc, dg, p + nrm * eps, d, 1e9) for d in dirs]
+    if L is not None:
+        visible = (sum(vis) / float(len(vis))) if dirs else 1.0
+        rgb = L * (math.pi * visible)
+        return {"measured": True, "how": how, "radiance": _r(L, 6), "visibleShare": round(visible, 6),
+                "samples": len(dirs), "irradiance": round(sum(c * w_ for c, w_ in zip(rgb, _Y)), 6),
+                "irradianceRgb": _r(rgb, 6), "formula": "pi x radiance x the visible share of the hemisphere"}
+    import numpy as np                                          # noqa: PLC0415
+    from .ops_lightplus import _irradiance, _world_field        # noqa: PLC0415
+    field = _world_field(w, 256, "NOTHING was measured.")
+    if field.get("measured"):
+        full = Vector(_irradiance(field, list(nrm)))
+        visible = 1.0
+        if dirs:
+            fd = field["dirs"].reshape(-1, 3)
+            lum = field["L"].reshape(-1, 3) @ np.array(_Y)
+            wts = [float(lum[int(np.argmax(fd @ np.array(d[:])))]) for d in dirs]
+            tot = sum(wts)
+            visible = (sum(wv for wv, v in zip(wts, vis) if v) / tot) if tot > 0 else sum(vis) / float(len(vis))
+        rgb = full * visible
+        return {"measured": True, "how": field["how"], "integrated": "the field's directions, cosine-weighted",
+                "visibleShare": round(visible, 6), "visibleShareWeighting": "by the radiance each ray looks into",
+                "samples": len(dirs), "irradiance": round(sum(c * w_ for c, w_ in zip(rgb, _Y)), 6),
+                "irradianceRgb": _r(rgb, 6), "unoccludedIrradianceRgb": _r(full, 6),
+                "formula": "sum over directions of L x max(0, d . n) x solid angle, x the visible share"}
+    if render_samples <= 0:
+        return {"measured": False, "why": "%s, and worldRenderSamples 0 turns off rendering it" % field.get("why")}
+    full, how = _world_render_irradiance(w, nrm, render_samples)
+    visible = (sum(vis) / float(len(vis))) if dirs else 1.0
+    rgb = full * visible
+    return {"measured": True, "how": how, "integrated": "rendered (%s)" % field.get("why"),
+            "visibleShare": round(visible, 6), "visibleShareWeighting": "uniform over the cosine-weighted hemisphere",
+            "samples": len(dirs), "irradiance": round(sum(c * w_ for c, w_ in zip(rgb, _Y)), 6),
+            "irradianceRgb": _r(rgb, 6), "unoccludedIrradianceRgb": _r(full, 6),
+            "formula": "pi x the rendered card's pixel, x the visible share"}
 
 
 def op_light_exposure_meter(params):
@@ -754,6 +871,13 @@ def op_light_exposure_meter(params):
       worldSamples (int)    hemisphere rays for the world's visibility, default 64 (0 to 4096)
       areaSamples (int)     an area light is integrated on an n x n grid (n rings for a disk), default 16 (2 to 64)
       albedo (float)        the reflectance the predicted pixel value is for, default 0.18 (a grey card)
+      worldRenderSamples    (2026-12-02) a world neither uniform nor a field world_ambient_probe evaluates (a Sky
+                            Texture, a procedural) is rendered: Cycles at this many samples on a white Lambert card
+                            facing the normal under the world alone, pi x its pixel; default 64, 0 leaves it out
+    THE WORLD (EXTENDED 2026-12-02): it was integrated only when it was one uniform Background; an image or sky world
+    was "not measured" and left out of the totals. Now an equirectangular HDRI (its Mapping rotation and grade) or a
+    world_gradient sky is integrated over the cosine-weighted hemisphere from world_ambient_probe's field, its
+    occlusion weighted by the radiance each ray looks into; anything else is rendered (worldRenderSamples).
     replies lights [{light, type, irradiance, irradianceRgb, occludedShare, formula, ...}], world, irradiance (total,
     luminance-weighted), illuminanceLux, exposureForMidGrey, currentExposure, predictedLinear. Read-only.
     """
@@ -777,6 +901,9 @@ def op_light_exposure_meter(params):
     n_area = take_int(params, "areaSamples", default=16)
     if not 2 <= n_area <= 64:
         raise MifOpError("areaSamples is 2 to 64, not %r. %s" % (n_area, tail))
+    wr_samples = take_int(params, "worldRenderSamples", default=64)
+    if not 0 <= wr_samples <= 4096:
+        raise MifOpError("worldRenderSamples is 0 to 4096, not %r. %s" % (wr_samples, tail))
     albedo = take_float(params, "albedo", default=0.18)
     if not (math.isfinite(albedo) and 0.0 < albedo <= 1.0):
         raise MifOpError("albedo is a reflectance above 0 and at most 1, not %r. %s" % (albedo, tail))
@@ -799,7 +926,7 @@ def op_light_exposure_meter(params):
     dg = bpy.context.evaluated_depsgraph_get()
     eps = 1e-4 * max(1.0, p.length)
     rows = [_light_row(lo, p, nrm, sc, dg, occl, n_area, eps) for lo in lights]
-    world = _world_row(sc, dg, p, nrm, k, occl, eps)
+    world = _world_row(sc, dg, p, nrm, k, occl, eps, wr_samples)
     total_rgb = Vector((0.0, 0.0, 0.0))
     for r in rows:
         total_rgb += Vector(r["irradianceRgb"])

@@ -288,8 +288,9 @@ def _hidden(bone, data, v4):
 
 def op_rig_audit(params):
     """Audit an armature for what breaks a mirrored pose, a bind or an export: short bones, more than one deform root,
-    an unapplied object transform, a side bone with no partner or a partner out of mirror, constraints and drivers that
-    do not evaluate, bones the viewport hides, deform bones no skin uses and weights on bones whose deform is off.
+    an unapplied object transform, bone names equal but for case (bonesEqualButForCase, each group - an engine that
+    ignores case merges them; 2026-12-02), a side bone with no partner or a partner out of mirror, constraints and
+    drivers that do not evaluate, bones the viewport hides, deform bones no skin uses and weights on bones whose deform is off.
     Read-only. tolerance (default 0.001 units, a design choice: 1 mm in a metre scene) is the mirror match; minLength
     (default 0.001 units) the shortest bone; nameRule (default FLIP_NAME) pairs the sides."""
     tail = "NOTHING was measured."
@@ -329,6 +330,18 @@ def op_rig_audit(params):
         off.append({"rotationDeg": round(math.degrees(rot.angle), 4)})
     if off:
         findings.append(_finding("unappliedObjectTransform", 1, off, "bl_apply_transform rotation and scale"))
+
+    # NAMES EQUAL BUT FOR CASE (FOUND 2026-11-29, BUILT 2026-12-02): Blender keeps Hand and hand as two bones, and an
+    # engine that compares names without case (Unreal's FName) imports them as one. Each group listed, as mesh_quality's
+    # kit check lists asset names.
+    by_fold = {}
+    for b in bones:
+        by_fold.setdefault(b.name.casefold(), []).append(b.name)
+    case_groups = [sorted(g) for g in by_fold.values() if len(g) > 1]
+    if case_groups:
+        findings.append(_finding("bonesEqualButForCase", len(case_groups), case_groups[:limit],
+                                 "bl_rename_bones, so no two names differ only in case - an engine that ignores case "
+                                 "merges them"))
 
     # THE MIRROR: head, tail and roll of each side bone against its partner's, across the armature's X.
     names = {b.name: b for b in bones}
@@ -506,6 +519,30 @@ def _deform_unweighted(obj, arm):
     return [v.index for v in obj.data.vertices if not any(g.group in dg and g.weight > 0.0 for g in v.groups)]
 
 
+def _skin_armature(obj, params, verb, tail):
+    """(armature, deform bone names) of a skinned mesh: params' armature, else its Armature modifier's - refused when
+    no Armature modifier on the mesh reads it, or it has no deform bone. rig_weight_repair's and weights_smooth's."""
+    mod = _skin_modifier(obj)
+    arm_name = take(params, "armature", default=None, kind=str)
+    if arm_name is not None:
+        arm = bpy.data.objects.get(arm_name)
+        if arm is None or arm.type != "ARMATURE":
+            raise MifOpError("armature '%s' is not an ARMATURE object in this file. %s" % (arm_name, tail))
+    else:
+        arm = getattr(mod, "object", None) if mod is not None else None
+        if arm is None or arm.type != "ARMATURE":
+            raise MifOpError("'%s' has no Armature modifier with an armature, so there is no skin to %s - bind it "
+                             "first (bl_set_parent type ARMATURE_AUTO or ARMATURE_NAME), or pass armature. %s"
+                             % (obj.name, verb, tail))
+    if not any(m.type == "ARMATURE" and m.object is arm for m in obj.modifiers):
+        raise MifOpError("no Armature modifier on '%s' reads '%s', so weights for its bones would deform nothing - "
+                         "bl_set_parent type ARMATURE_NAME adds one. %s" % (obj.name, arm.name, tail))
+    deform = [b.name for b in arm.data.bones if b.use_deform]
+    if not deform:
+        raise MifOpError("'%s' has no deform bone to give weight to. %s" % (arm.name, tail))
+    return arm, deform
+
+
 def op_rig_weight_repair(params):
     """Fill the vertices of an existing skin that no deform bone holds - what Bone Heat Weighting leaves when it 'failed
     to find a solution' - without re-weighting the rest. method DIFFUSE (default) spreads the weighted neighbours'
@@ -523,24 +560,7 @@ def op_rig_weight_repair(params):
     max_inf = take_int(params, "maxInfluences", default=4)
     if not 1 <= max_inf <= 8:
         raise MifOpError("maxInfluences must be 1-8, got %d. %s" % (max_inf, tail))
-    mod = _skin_modifier(obj)
-    arm_name = take(params, "armature", default=None, kind=str)
-    if arm_name is not None:
-        arm = bpy.data.objects.get(arm_name)
-        if arm is None or arm.type != "ARMATURE":
-            raise MifOpError("armature '%s' is not an ARMATURE object in this file. %s" % (arm_name, tail))
-    else:
-        arm = getattr(mod, "object", None) if mod is not None else None
-        if arm is None or arm.type != "ARMATURE":
-            raise MifOpError("'%s' has no Armature modifier with an armature, so there is no skin to repair - bind it "
-                             "first (bl_set_parent type ARMATURE_AUTO or ARMATURE_NAME), or pass armature. %s"
-                             % (obj.name, tail))
-    if not any(m.type == "ARMATURE" and m.object is arm for m in obj.modifiers):
-        raise MifOpError("no Armature modifier on '%s' reads '%s', so weights for its bones would deform nothing - "
-                         "bl_set_parent type ARMATURE_NAME adds one. %s" % (obj.name, arm.name, tail))
-    deform = [b.name for b in arm.data.bones if b.use_deform]
-    if not deform:
-        raise MifOpError("'%s' has no deform bone to give weight to. %s" % (arm.name, tail))
+    arm, deform = _skin_armature(obj, params, "repair", tail)
     only = None
     names = params.get("bones")
     if names is not None:
@@ -593,11 +613,161 @@ def op_rig_weight_repair(params):
     }
 
 
+# ---------------------------------------------------------------------------------------------------- weights smooth
+
+WEIGHTS_SMOOTH_PARAMS = ("object", "name", "armature", "groups", "iterations", "factor", "tolerance", "listLimit")
+_SMOOTH_ITER_CAP = 200       # design choice: passes one call runs
+_SMOOTH_VERT_CAP = 1000000   # design choice: vertices one call smooths (each written weight is one vertex_group.add)
+
+
+def _read_weights(obj, np):
+    """N x G weights of obj's base mesh (0 where a vertex is not in a group) and the N x G membership."""
+    n, g = len(obj.data.vertices), len(obj.vertex_groups)
+    w = np.zeros((n, g))
+    member = np.zeros((n, g), dtype=bool)
+    for v in obj.data.vertices:
+        for e in v.groups:
+            if e.group < g:
+                w[v.index, e.group] = e.weight
+                member[v.index, e.group] = True
+    return w, member
+
+
+def op_weights_smooth(params):
+    """Smooth a skinned mesh's vertex groups in place along its edges, then normalise every vertex over the deform
+    bones, locked groups untouched (2026-12-04).
+
+    THE SMOOTH, Blender's vertex_group_smooth rule computed here the same on every build: each pass sets every vertex's
+    weight in each smoothed group to (1 - factor) x its own + factor x the mean of its edge neighbours', all vertices
+    from the same pass's start. groups (default every deform-bone group) names the groups smoothed; a locked one
+    (lock_weight) among them is skipped and named. iterations (default 1, Blender's) passes, factor (default 0.5,
+    Blender's) 0-1.
+
+    THE NORMALISE: every vertex holding a deform weight has its UNLOCKED deform groups scaled so the deform groups sum
+    to 1, the locked ones kept as they are. A vertex whose locked groups already sum to 1 or more keeps them and its
+    unlocked deform weights go to 0; a vertex holding only locked weight under 1 cannot reach 1 and is named.
+
+    READ BACK off the mesh after the write: each group's largest change, the locked groups' (0), and every weighted
+    vertex's deform sum against 1 within tolerance (default 0.0001). A vertex no deform group holds is counted and left
+    unweighted - smoothing gives it weight only from a weighted neighbour."""
+    tail = "NOTHING was written."
+    reject_unknown(params, WEIGHTS_SMOOTH_PARAMS, "weights_smooth")
+    obj = get_object(take(params, "object", "name", required=True, kind=str), want_mesh=True)
+    require_editable(obj, "weight")
+    if obj.mode != "OBJECT":
+        raise MifOpError("'%s' is in %s mode; weights are read and written on the mesh in OBJECT mode. %s"
+                         % (obj.name, obj.mode, tail))
+    iters = take_int(params, "iterations", default=1)
+    if not 1 <= iters <= _SMOOTH_ITER_CAP:
+        raise MifOpError("iterations must be 1 to %d, got %d. %s" % (_SMOOTH_ITER_CAP, iters, tail))
+    factor = take_float(params, "factor", default=0.5)
+    if not (math.isfinite(factor) and 0.0 < factor <= 1.0):
+        raise MifOpError("factor must be above 0 and at most 1 (0 would move nothing), got %r. %s"
+                         % (params.get("factor"), tail))
+    tol = take_float(params, "tolerance", default=1e-4)
+    if not (math.isfinite(tol) and 0.0 < tol < 0.5):
+        raise MifOpError("tolerance must be above 0 and under 0.5 (a weight sum's distance from 1), got %r. %s"
+                         % (params.get("tolerance"), tail))
+    limit = _limit(params, tail)
+    arm, deform = _skin_armature(obj, params, "smooth", tail)
+    vgs = obj.vertex_groups
+    deform_set = set(deform)
+    d_idx = [vg.index for vg in vgs if vg.name in deform_set]
+    locked = {vg.index for vg in vgs if vg.lock_weight}
+    names = params.get("groups")
+    if names is None:
+        asked = d_idx
+        if not asked:
+            raise MifOpError("'%s' has no vertex group named for a deform bone of '%s' - nothing to smooth. %s"
+                             % (obj.name, arm.name, tail))
+    else:
+        if not isinstance(names, list) or not names or any(not isinstance(n, str) or not n for n in names):
+            raise MifOpError("groups is a non-empty list of vertex group names. %s" % tail)
+        missing = [n for n in names if vgs.get(n) is None]
+        if missing:
+            raise MifOpError("'%s' has no vertex group(s) %s. Present: %s. %s"
+                             % (obj.name, ", ".join(missing[:20]), ", ".join(vg.name for vg in vgs)[:400], tail))
+        asked = sorted({vgs[n].index for n in names})
+    smooth = [g for g in asked if g not in locked]
+    if not smooth:
+        raise MifOpError("every group asked for is locked (lock_weight): %s - unlock one (bl_set_vertex_weights lock "
+                         "false) to smooth it. %s" % (", ".join(vgs[g].name for g in asked)[:400], tail))
+    n = len(obj.data.vertices)
+    if n > _SMOOTH_VERT_CAP:
+        raise MifOpError("'%s' has %d vertices, over the %d one call smooths. %s" % (obj.name, n, _SMOOTH_VERT_CAP,
+                                                                                    tail))
+    import numpy as np                            # noqa: PLC0415
+
+    w0, member0 = _read_weights(obj, np)
+    w = w0.copy()
+    edges = np.empty(len(obj.data.edges) * 2, dtype=np.int64)
+    obj.data.edges.foreach_get("vertices", edges)
+    edges = edges.reshape(-1, 2)
+    deg = np.bincount(edges.ravel(), minlength=n).astype(float)
+    has_nb = deg > 0
+    for _k in range(iters):
+        sub = w[:, smooth]
+        acc = np.zeros_like(sub)
+        np.add.at(acc, edges[:, 0], sub[edges[:, 1]])
+        np.add.at(acc, edges[:, 1], sub[edges[:, 0]])
+        mean = np.where(has_nb[:, None], acc / np.maximum(deg, 1.0)[:, None], sub)
+        w[:, smooth] = (1.0 - factor) * sub + factor * mean
+    # THE NORMALISE over the deform groups, the locked ones held
+    d_lock = [g for g in d_idx if g in locked]
+    d_free = [g for g in d_idx if g not in locked]
+    lock_sum = w[:, d_lock].sum(axis=1) if d_lock else np.zeros(n)
+    free_sum = w[:, d_free].sum(axis=1) if d_free else np.zeros(n)
+    scale = np.where(free_sum > 1e-12, np.maximum(0.0, 1.0 - lock_sum) / np.maximum(free_sum, 1e-12), 0.0)
+    if d_free:
+        w[:, d_free] = w[:, d_free] * scale[:, None]
+    # THE WRITE: every unlocked group the smooth or the normalise reaches, a vertex at a time; a weight that rose from
+    # nothing joins the group, one that fell to 0 stays in it at 0 (no membership is taken away)
+    touched = sorted(set(smooth) | set(d_free))
+    written = 0
+    for g in touched:
+        vg = vgs[g]
+        col, was = w[:, g], member0[:, g]
+        for i in np.nonzero((was | (col > 1e-9)) & (np.abs(col - w0[:, g]) > 1e-9))[0]:
+            vg.add([int(i)], float(col[i]), "REPLACE")
+            written += 1
+    obj.data.update()
+    # READ BACK off the mesh
+    w1, _m1 = _read_weights(obj, np)
+    change = np.abs(w1 - w0).max(axis=0) if n else np.zeros(len(vgs))
+    rows = [{"group": vgs[g].name, "maxChange": round(float(change[g]), 6), "smoothed": g in smooth,
+             "deform": g in set(d_idx), "locked": g in locked}
+            for g in range(len(vgs)) if g in smooth or change[g] > 0.0 or g in locked]
+    dsum = w1[:, d_idx].sum(axis=1) if d_idx else np.zeros(n)
+    held = (w1[:, d_idx] > 0).any(axis=1) if d_idx else np.zeros(n, dtype=bool)
+    off = np.nonzero(held & (np.abs(dsum - 1.0) > tol))[0]
+    return {
+        "object": obj.name, "armature": arm.name, "iterations": iters, "factor": factor,
+        "groupsSmoothed": [vgs[g].name for g in smooth],
+        "lockedSkipped": [vgs[g].name for g in asked if g in locked],
+        "normalisedOver": [vgs[g].name for g in d_free], "lockedHeld": [vgs[g].name for g in d_lock],
+        "weightsWritten": written, "changed": bool(written),
+        "verticesChanged": int((np.abs(w1 - w0) > 1e-6).any(axis=1).sum()) if n else 0,
+        # READ BACK: per group, the largest change any vertex's weight made; a locked group's is 0
+        "groups": rows,
+        "lockedMaxChange": round(float(max((change[g] for g in locked), default=0.0)), 6),
+        "sums": {"tolerance": tol, "verticesChecked": int(held.sum()),
+                 "range": [round(float(dsum[held].min()), 6), round(float(dsum[held].max()), 6)] if held.any() else None,
+                 "outOfTolerance": int(len(off)),
+                 "first": [{"vertex": int(i), "sum": round(float(dsum[i]), 6)} for i in off[:limit]],
+                 "allWithinTolerance": not len(off)},
+        "unweightedVertices": int(n - held.sum()),
+        "writtenMatchesComputed": bool(np.abs(w1[:, touched] - w[:, touched]).max() < 1e-5) if n else True,
+    }
+
+
 # ------------------------------------------------------------------------------------------------------ deform test
 
 RIG_DEFORM_TEST_PARAMS = ("object", "name", "bones", "namePrefix", "all", "meshes", "angleDeg", "axes",
-                          "stretchLimit", "volumeLimit", "moveTolerance", "listLimit")
-_POSE_CAP = 400          # design choice: poses (bones x axes x 2) one call evaluates
+                          "stretchLimit", "volumeLimit", "moveTolerance", "listLimit", "sweep")
+_SWEEP_KEYS = ("axis", "fromDeg", "toDeg", "steps")
+_SWEEP_STEPS = 5         # design choice: a sweep's default steps, both ends included
+_SWEEP_STEP_CAP = 91     # design choice: one step a degree over 90, or every 2 degrees over 180
+_POSE_CAP = 400          # design choice: poses (bones x axes x 2, or bones x sweep steps) one call evaluates
 _VERT_CAP = 2000000      # design choice: skinned vertices, summed over the meshes, one call reads per pose
 _COLLAPSE = 0.1          # design choice: a face whose area falls under a tenth of its rest area has collapsed
 _BEHIND = 0.25           # design choice: a vertex moving under a quarter of the rigid motion was left behind
@@ -737,6 +907,51 @@ def _measure_pose(m, co, row, ctx, np):
     return score
 
 
+def _take_sweep(params, tail):
+    """rig_deform_test sweep {axis, fromDeg, toDeg, steps} checked, or None: (axis, [angles in degrees])."""
+    sw = params.get("sweep")
+    if sw is None:
+        return None
+    if not isinstance(sw, dict) or set(sw) - set(_SWEEP_KEYS) or not {"axis", "fromDeg", "toDeg"} <= set(sw):
+        raise MifOpError("sweep is {axis (world X, Y or Z), fromDeg, toDeg, steps (default %d)}, got %r. %s"
+                         % (_SWEEP_STEPS, sw, tail))
+    for k in ("angleDeg", "axes"):
+        if params.get(k) is not None:
+            raise MifOpError("%s is the bend-each-way test's; a sweep sets its own angles (fromDeg, toDeg, steps) "
+                             "about one world axis - pass one or the other. %s" % (k, tail))
+    axis = sw["axis"]
+    if not isinstance(axis, str) or axis.upper() not in ("X", "Y", "Z"):
+        raise MifOpError("sweep axis is the WORLD axis X, Y or Z, got %r. %s" % (axis, tail))
+    lo, hi = sw["fromDeg"], sw["toDeg"]
+    if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or abs(v) > 360.0
+           for v in (lo, hi)) or lo == hi:
+        raise MifOpError("sweep fromDeg and toDeg are two different angles from -360 to 360, got %r and %r. %s"
+                         % (lo, hi, tail))
+    steps = sw.get("steps", _SWEEP_STEPS)
+    if isinstance(steps, bool) or not isinstance(steps, int) or not 2 <= steps <= _SWEEP_STEP_CAP:
+        raise MifOpError("sweep steps is a whole number of poses from 2 to %d, both ends included, got %r. %s"
+                         % (_SWEEP_STEP_CAP, steps, tail))
+    return axis.upper(), [float(lo) + (float(hi) - float(lo)) * k / (steps - 1) for k in range(steps)]
+
+
+def _fold_pose(row, step):
+    """One pose's figures (a fresh row _measure_pose filled) folded into the bone's row: the worst of each."""
+    row["maxStretch"] = max(row["maxStretch"], step["maxStretch"])
+    row["minStretch"] = min(row["minStretch"], step["minStretch"])
+    row["collapsedFaces"] = max(row["collapsedFaces"], step["collapsedFaces"])
+    row["maxMove"] = max(row["maxMove"], step["maxMove"])
+    if abs(step["volumeChange"]) > abs(row["volumeChange"]):
+        row["volumeChange"] = step["volumeChange"]
+    for n, lst in (("verticesLeaked", "leaked"), ("verticesLeftBehind", "leftBehind")):
+        if step[n] > row[n]:
+            row[n], row[lst] = step[n], step[lst]
+
+
+def _pose_row():
+    return {"maxStretch": 1.0, "minStretch": 1.0, "collapsedFaces": 0, "volumeChange": 0.0, "verticesLeaked": 0,
+            "verticesLeftBehind": 0, "maxMove": 0.0, "leaked": [], "leftBehind": []}
+
+
 def op_rig_deform_test(params):
     """Bend each bone of a rig through a range-of-motion test and measure what its skinned meshes do: edges stretched
     or crushed, faces that collapse, volume lost, vertices that move though they lie nearest a bone outside the bent
@@ -750,11 +965,18 @@ def op_rig_deform_test(params):
     nearest it at rest (bone segments, world space): the bent bone and its descendants are the chain; its deform parent
     is the joint's other side. stretchLimit (default 1.5, deformation_stretch's threshold) flags an edge longer than
     1.5x rest or shorter than 1/1.5; volumeLimit (default 0.05) a closed mesh's volume change; moveTolerance (default
-    0.05 of the bent bone's length) the movement that counts."""
+    0.05 of the bent bone's length) the movement that counts.
+
+    SWEEP {axis, fromDeg, toDeg, steps} (2026-12-04) replaces the bend each way: each tested bone, the rest at rest,
+    is turned about the WORLD axis through its head to every angle from fromDeg to toDeg in steps poses (both ends
+    included), and each pose's stretch, crush, collapsed faces, volume change and largest move is returned per step,
+    with the worst step per bone (by stretch, and by volume on a closed mesh). The findings read the worst of the
+    steps, the same as the bend each way."""
     tail = "NOTHING was measured, and the pose was not touched."
     reject_unknown(params, RIG_DEFORM_TEST_PARAMS, "rig_deform_test")
     from .ops_pose import _armature, pick_bones   # noqa: PLC0415
     obj = _armature(params, verb="measured")
+    sweep = _take_sweep(params, tail)
     angle = take_float(params, "angleDeg", default=45.0)
     if not (math.isfinite(angle) and 1.0 <= angle <= 180.0):
         raise MifOpError("angleDeg must be 1 to 180, got %r. %s" % (params.get("angleDeg"), tail))
@@ -784,10 +1006,11 @@ def op_rig_deform_test(params):
     if not picked:
         raise MifOpError("'%s' has no deform bone to test; pass bones. %s" % (obj.name, tail))
     meshes = _deform_meshes(obj, params, tail)
-    n_poses = len(picked) * len(axes) * 2
+    n_poses = len(picked) * (len(sweep[1]) if sweep else len(axes) * 2)
     if n_poses > _POSE_CAP:
-        raise MifOpError("%d bones x %d axes x 2 directions is %d poses, over the %d one call evaluates - pass fewer "
-                         "bones or axes. %s" % (len(picked), len(axes), n_poses, _POSE_CAP, tail))
+        raise MifOpError("%d bones x %s is %d poses, over the %d one call evaluates - pass fewer bones or %s. %s"
+                         % (len(picked), "%d sweep steps" % len(sweep[1]) if sweep else "%d axes x 2 directions"
+                            % len(axes), n_poses, _POSE_CAP, "steps" if sweep else "axes", tail))
     if sum(len(o.data.vertices) for o in meshes) > _VERT_CAP:
         raise MifOpError("the meshes hold over %d vertices; test one at a time (meshes). %s" % (_VERT_CAP, tail))
     import numpy as np                            # noqa: PLC0415
@@ -817,6 +1040,7 @@ def op_rig_deform_test(params):
                          "area": _tri_areas(co, tri, np) if len(tri) else None,
                          "vol": _volume(co, tri, np) if closed and len(tri) else None,
                          "region": _nearest_bone(co, segs, np) if segs else np.full(len(co), -1)})
+        closed_any = any(m["vol"] for m in base)
         for pb in picked:
             b = pb.bone
             chain = {pb.name} | {c.name for c in b.children_recursive}
@@ -826,29 +1050,55 @@ def op_rig_deform_test(params):
             joint_idx = np.array(sorted(joint), dtype=np.int64)
             tol = move_tol * max(b.length, 1e-6) * wscale
             head = np.array(mw @ b.head_local)
-            row = {"bone": pb.name, "deform": b.use_deform, "maxStretch": 1.0, "minStretch": 1.0, "collapsedFaces": 0,
-                   "volumeChange": 0.0, "verticesLeaked": 0, "verticesLeftBehind": 0, "maxMove": 0.0,
-                   "worstPose": None, "leaked": [], "leftBehind": []}
+            row = dict(_pose_row(), bone=pb.name, deform=b.use_deform, worstPose=None)
             worst = -1.0
-            for axis in axes:
-                for sign in (1, -1):
-                    local = Matrix.Rotation(sign * rad, 4, axis)
-                    pb.matrix_basis = local
-                    bpy.context.view_layer.update()
-                    # THE RIGID MOTION the chain would make: the bone's own rotation, taken to world space, about its head
-                    r3 = mw.to_3x3() @ b.matrix_local.to_3x3()
-                    rw = np.array(r3 @ local.to_3x3() @ r3.inverted())
-                    ctx = (limit, tol, chain_idx, joint_idx, head, rw, 0.25 * b.length * wscale, deform)
-                    score = 0.0
-                    for m in base:
-                        co, _t = _eval_mesh(m["obj"], np)
-                        if len(co) != len(m["co"]):
-                            raise MifOpError("'%s' changes its vertex count when posed, so no vertex can be set "
-                                             "against its rest. The pose was put back." % m["obj"].name)
-                        score = max(score, _measure_pose(m, co, row, ctx, np))
-                    if score > worst:
-                        worst, row["worstPose"] = score, {"axis": axis, "angleDeg": sign * angle}
-                    pb.matrix_basis = Matrix.Identity(4)
+            r3 = mw.to_3x3() @ b.matrix_local.to_3x3()
+            if sweep:
+                # THE WORLD AXIS IN THE BONE'S OWN SPACE: every other bone is at rest, so the bone's rest matrix
+                # (armature space) under the object's is the whole of its world turn; normalised, as a scaled object
+                # stretches the axis it carries
+                waxis = Vector({"X": (1, 0, 0), "Y": (0, 1, 0), "Z": (0, 0, 1)}[sweep[0]])
+                laxis = (r3.inverted() @ waxis).normalized()
+                poses = [({"axis": "world " + sweep[0], "angleDeg": round(a, 6)},
+                          Matrix.Rotation(math.radians(a), 4, laxis)) for a in sweep[1]]
+                row["steps"] = []
+            else:
+                poses = [({"axis": axis, "angleDeg": sign * angle}, Matrix.Rotation(sign * rad, 4, axis))
+                         for axis in axes for sign in (1, -1)]
+            worst_vol = None
+            for label, local in poses:
+                pb.matrix_basis = local
+                bpy.context.view_layer.update()
+                # THE RIGID MOTION the chain would make: the bone's own rotation, taken to world space, about its head
+                rw = np.array(r3 @ local.to_3x3() @ r3.inverted())
+                ctx = (limit, tol, chain_idx, joint_idx, head, rw, 0.25 * b.length * wscale, deform)
+                score, step = 0.0, _pose_row()
+                for m in base:
+                    co, _t = _eval_mesh(m["obj"], np)
+                    if len(co) != len(m["co"]):
+                        raise MifOpError("'%s' changes its vertex count when posed, so no vertex can be set "
+                                         "against its rest. The pose was put back." % m["obj"].name)
+                    score = max(score, _measure_pose(m, co, step, ctx, np))
+                _fold_pose(row, step)
+                if score > worst:
+                    worst, row["worstPose"] = score, label
+                if sweep:
+                    row["steps"].append({"angleDeg": label["angleDeg"], "maxStretch": round(step["maxStretch"], 4),
+                                         "minStretch": round(step["minStretch"], 4),
+                                         "collapsedFaces": step["collapsedFaces"],
+                                         "volumeChange": round(step["volumeChange"], 4) if closed_any else None,
+                                         "maxMove": round(step["maxMove"], 6),
+                                         "verticesLeaked": step["verticesLeaked"],
+                                         "verticesLeftBehind": step["verticesLeftBehind"]})
+                    if closed_any and (worst_vol is None or abs(step["volumeChange"]) > abs(worst_vol[1])):
+                        worst_vol = (label["angleDeg"], step["volumeChange"])
+                pb.matrix_basis = Matrix.Identity(4)
+            if sweep:
+                # THE WORST STEP: the one whose worst edge ratio (stretched, or crushed taken as its inverse) is largest
+                row["worstStep"] = {"angleDeg": row["worstPose"]["angleDeg"], "by": "stretch",
+                                    "stretchRatio": round(worst, 4)}
+                row["worstVolumeStep"] = ({"angleDeg": worst_vol[0], "volumeChange": round(worst_vol[1], 4)}
+                                          if worst_vol else None)
             bpy.context.view_layer.update()
             for k in ("maxStretch", "minStretch", "volumeChange"):
                 row[k] = round(row[k], 4)
@@ -885,8 +1135,11 @@ def op_rig_deform_test(params):
         if hit:
             findings.append(_finding(key, len(hit), [{"bone": r["bone"], field: r[field], "worstPose": r["worstPose"]}
                                                      for r in hit[:limit]], fix))
-    return {
-        "object": obj.name, "meshes": [o.name for o in meshes], "angleDeg": angle, "axes": axes,
+    shape = ({"sweep": {"axis": "world " + sweep[0], "fromDeg": sweep[1][0], "toDeg": sweep[1][-1],
+                        "steps": len(sweep[1]), "anglesDeg": [round(a, 6) for a in sweep[1]]}}
+             if sweep else {"angleDeg": angle, "axes": axes})
+    return dict(shape, **{
+        "object": obj.name, "meshes": [o.name for o in meshes],
         "bonesTested": len(results), "posesTested": n_poses, "clean": not findings, "issues": findings,
         "bones": results[:_LIST_CAP],
         "limits": {"stretchLimit": stretch, "volumeLimit": vol_lim, "moveTolerance": move_tol,
@@ -895,7 +1148,7 @@ def op_rig_deform_test(params):
         # READ BACK: every pose bone's channels compared, value for value, with what they were before the test
         "poseRestored": restored, "frame": bpy.context.scene.frame_current,
         "frameMoved": bpy.context.scene.frame_current != frame, "keyed": False,
-    }
+    })
 
 
 # -------------------------------------------------------------------------------------------------- skeleton profile
@@ -1079,4 +1332,5 @@ OPS = {
     "rig_weight_repair": op_rig_weight_repair,
     "rig_deform_test": op_rig_deform_test,
     "rig_skeleton_profile": op_rig_skeleton_profile,
+    "weights_smooth": op_weights_smooth,
 }

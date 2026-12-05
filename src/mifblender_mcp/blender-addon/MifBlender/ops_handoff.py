@@ -21,7 +21,7 @@ import uuid
 import bpy
 from mathutils import Vector
 
-from .ops_common import (MifOpError, check_output_path, check_writable_dir, file_before, get_object, reject_unknown,
+from .ops_common import (set_data_colorspace, MifOpError, check_output_path, check_writable_dir, file_before, get_object, reject_unknown,
                          remove_objects, replaced_fields, select_only, selection_restore, selection_snapshot, take, take_bool,
                          take_float, take_int, finite_floats, finite_int)
 
@@ -635,7 +635,7 @@ def _renormalize_normal_file(path, tail):
     path = abs_output_path(path)
     im = bpy.data.images.load(path, check_existing=False)
     try:
-        im.colorspace_settings.name = "Non-Color"
+        set_data_colorspace(im.colorspace_settings)
         w, h = im.size
         px = np.empty(w * h * 4, dtype=np.float32)
         im.pixels.foreach_get(px)
@@ -700,8 +700,11 @@ def op_export_material_textures(params):
     reject_unknown(params, _EMT_KEYS, "export_material_textures")
     tail = "NOTHING was written."
     from .ops_mesh import export_profile                        # noqa: PLC0415 - the one list of profiles
-    from .ops_mesh import EXPORT_MESH_PROFILES                  # noqa: PLC0415 - roblox is a mesh profile too
-    profile = export_profile(params, tail, EXPORT_MESH_PROFILES)
+    from .ops_mesh import MATERIAL_TEXTURE_PROFILES             # noqa: PLC0415 - roblox is a mesh profile too
+    if isinstance(params.get("profile"), str) and params["profile"].lower() == "godot":
+        raise MifOpError("profile godot has no texture rule: Godot's importer reads a glTF's materials and maps itself, so "
+                         "send the model with export_scene profile godot (or mif_send_to_godot). %s" % tail)
+    profile = export_profile(params, tail, MATERIAL_TEXTURE_PROFILES)
     unity = profile == "unity"
     roblox = profile == "roblox"
     if roblox and params.get("packOrm") is not None:
@@ -1161,6 +1164,13 @@ def op_export_groom(params):
     check_output_path(fp, path, "written")
     if not path.lower().endswith(".abc"):
         raise MifOpError("file must be a .abc path, got %r. %s" % (fp, tail))
+    # A MISSING FOLDER IS MADE, as export_mesh makes it (found from a user's error report, 2026-12-03): Blender's Alembic
+    # exporter returns FINISHED when it cannot open the file, so a path into a folder that did not exist yet ended in
+    # "reported done and wrote nothing" with no word of the folder.
+    try:
+        check_writable_dir(os.path.dirname(path))
+    except OSError as exc:
+        raise MifOpError("the folder for %s cannot be made or written: %s. %s" % (path, exc, tail))
     before = file_before(path)
     overwrite = take_bool(params, "overwrite", default=True)
     if before is not None and not overwrite:
@@ -1249,7 +1259,7 @@ def _read_heights(path, width, height, tail):
         raise MifOpError("a heightmap is a .r16 / .raw or a 16-bit PNG, got '%s'. %s" % (ext, tail))
     img = bpy.data.images.load(path, check_existing=False)
     try:
-        img.colorspace_settings.name = "Non-Color"
+        set_data_colorspace(img.colorspace_settings)
         w, h = int(img.size[0]), int(img.size[1])
         if (width and width != w) or (height and height != h):
             raise MifOpError("the PNG is %dx%d, not the %sx%s asked for. %s" % (w, h, width, height, tail))
@@ -1563,7 +1573,7 @@ def op_material_from_maps(params):
             continue
         img = bpy.data.images.load(src, check_existing=False)
         try:
-            img.colorspace_settings.name = "Non-Color"
+            set_data_colorspace(img.colorspace_settings)
             w, h, n = int(img.size[0]), int(img.size[1]), int(img.channels)
             px = np.empty(w * h * n, dtype=np.float32)
             img.pixels.foreach_get(px)
@@ -1588,7 +1598,7 @@ def op_material_from_maps(params):
             how = "channel %s split out" % ch
         new = bpy.data.images.new(prefix + _MFM_ROLES[role], w, h, alpha=False)
         try:
-            new.colorspace_settings.name = "Non-Color"
+            set_data_colorspace(new.colorspace_settings)
             new.pixels.foreach_set(rgba.ravel())
             new.filepath_raw = out
             new.file_format = "PNG"
@@ -2678,7 +2688,7 @@ def _orm_swap(targets_objs, out_dir, gltf, overwrite):
                                          "fakeUser": False})
             img = bpy.data.images[got["image"]]
             swap._images.append(img)
-            img.colorspace_settings.name = "Non-Color"
+            set_data_colorspace(img.colorspace_settings)
             tree = mat.node_tree
             p = _principled(mat)
             node = tree.nodes.new("ShaderNodeTexImage")
@@ -2765,7 +2775,7 @@ def _directx_normals(textures):
                     src.name = name + "_mifOpenGL"
                     new = bpy.data.images.new(name, w, h, alpha=ch == 4)
                     swap._made.append(new)
-                    new.colorspace_settings.name = "Non-Color"
+                    set_data_colorspace(new.colorspace_settings)
                     rgba = np.ones((w * h, 4), dtype=np.float32)
                     rgba[:, :min(ch, 4)] = px[:, :4]
                     if ch < 3:
@@ -2837,9 +2847,18 @@ def op_uefn_check(params):
     if names is not None and (not isinstance(names, list) or not names):
         raise MifOpError("'objects' is a non-empty list of mesh names. NOTHING was changed.")
     targets = []
+    hulls_named = []
     if names is not None:
         for n in names:
             o = get_object(n, want_mesh=True)
+            # A COLLISION HULL NAMED IN objects (FOUND 2026-11-29, BUILT 2026-12-02) was judged as a mesh of its own and
+            # counted - a 12-triangle box and its UCX_ hull judged two meshes, and the UEFN import plan then expected 24
+            # LOD0 triangles where the hull imports as collision. It is treated as the default selection treats it:
+            # not judged or counted, and written with its mesh (includeHulls).
+            if _is_hull(o):
+                if o.name not in hulls_named:
+                    hulls_named.append(o.name)
+                continue
             if _lod_group(o) is not None and _lod_index(o) > 0:
                 raise MifOpError("'%s' is LOD%d of '%s' - name its LOD0, which brings the whole chain. NOTHING was "
                                  "changed." % (o.name, _lod_index(o), _lod_group(o).name))
@@ -2849,6 +2868,9 @@ def op_uefn_check(params):
                                  "NOTHING was changed." % (o.name, _lod_index(o), base.name))
             if o not in targets:
                 targets.append(o)
+        if not targets:
+            raise MifOpError("nothing to judge: objects names only collision hulls (%s), which are written with their "
+                             "mesh and never judged. Name the meshes. NOTHING was changed." % ", ".join(hulls_named))
     else:
         for o in bpy.context.view_layer.objects:
             if o.type != "MESH" or not o.select_get() or _is_hull(o):
@@ -2915,6 +2937,10 @@ def op_uefn_check(params):
     out = {"ok": True, "objects": [o.name for o in targets], "passed": counts["fail"] == 0,
            "counts": counts, "checks": checks, "meshes": meshes, "textures": textures, "memory": memory,
            "lodsGenerated": lods_made or None, "rigs": rigs or None, "materialsNotCarried": looks or None,
+           "hullsNamed": [{"object": h, "mesh": next((o.name for o in targets if h in {x.name for x in _hulls_of(o.name)}),
+                                                     None),
+                           "why": "a collision hull is written with its mesh (includeHulls), not judged or counted"}
+                          for h in hulls_named] or None,
            "notChecked": [
                "the 2 GB cook memory limit for one static mesh (simplify page) - UEFN estimates it at cook time",
                "Minimum LOD for Quality (Low = 2, Mid = 2) - a UEFN static mesh setting, not in the file",

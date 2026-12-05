@@ -551,7 +551,7 @@ def op_set_metaball(params):
 # ------------------------------------------------------------------------------------------------------ set_speaker
 
 SET_SPEAKER_PARAMS = ("object", "volume", "pitch", "volumeMin", "volumeMax", "distanceReference", "distanceMax",
-                      "attenuation", "coneAngleInner", "coneAngleOuter", "coneVolumeOuter", "muted")
+                      "attenuation", "coneAngleInner", "coneAngleOuter", "coneVolumeOuter", "muted", "frame")
 _SPEAKER_ATTRS = (("volume", "volume"), ("pitch", "pitch"), ("volumeMin", "volume_min"), ("volumeMax", "volume_max"),
                   ("distanceReference", "distance_reference"), ("distanceMax", "distance_max"),
                   ("attenuation", "attenuation"), ("coneAngleInner", "cone_angle_inner"),
@@ -568,6 +568,11 @@ def op_set_speaker(params):
       distanceReference (where the level is the speaker's own), distanceMax (beyond it no further falloff),
       attenuation (how fast the level falls), coneAngleInner / coneAngleOuter (degrees 0-360: full level inside the
       inner cone, coneVolumeOuter outside the outer), muted (bool)
+      frame (int)              the frame the sound starts at: the speaker's NLA sound strip moved there, its length
+                               kept (2026-12-02, found 2026-11-29 - only add_sound set it). Through the strip's
+                               frame_start_ui, which moves a strip whole on every build (frame_start itself changes its
+                               length on some); refused when the speaker has no sound strip or more than one, and undone
+                               and refused when Blender would not put it there (a strip beside it on the track)
     Ranges are this build's own; a value Blender would clamp is refused, and the inner cone must not be wider than the
     outer, nor volumeMin above volumeMax. Reply: every value read back, before, changed, and plays with its cause when
     it does not (no_sound, muted, no_strip, not_loaded).
@@ -577,7 +582,6 @@ def op_set_speaker(params):
         "file": "add_sound places a sound file; a speaker plays it through the NLA sound strip add_sound makes",
         "sound": "add_sound places a sound file; a speaker plays it through the NLA sound strip add_sound makes",
         "location": "transform_object moves the speaker",
-        "frame": "the speaker plays from its NLA sound strip's start; set_speaker does not move the strip",
     })
     obj = get_object(take(params, "object", required=True, kind=str))
     if obj.type != "SPEAKER":
@@ -600,20 +604,63 @@ def op_set_speaker(params):
     vmax = want.get("volume_max", spk.volume_max)
     if vmin > vmax:
         raise MifOpError("volumeMin (%g) would be above volumeMax (%g). %s" % (vmin, vmax, _NOTHING))
-    if targets:
+    strip = frame = None
+    if params.get("frame") is not None:
+        frame = take_int(params, "frame")
+        if not -1048574 <= frame <= 1048574:
+            raise MifOpError("frame %d is outside Blender's frame range. %s" % (frame, _NOTHING))
+        ad = obj.animation_data
+        strips = [s for t in (ad.nla_tracks if ad else ()) for s in t.strips if s.type == "SOUND"]
+        if len(strips) != 1:
+            raise MifOpError("frame moves the speaker's NLA sound strip, and '%s' has %s. %s"
+                             % (obj.name, "none - add_sound mode speaker makes one" if not strips else
+                                "%d (%s) - which one starts the sound is ambiguous" % (
+                                    len(strips), ", ".join(s.name for s in strips)), _NOTHING))
+        strip = strips[0]
+    if targets or strip is not None:
         require_editable(obj)
         require_editable(spk)
 
     def values():
         return {k: _rna_value(spk, a) for k, a in _SPEAKER_ATTRS + (("muted", "muted"),)}
     before = values()
+    strip_before = None
+    if strip is not None:
+        strip_before = (float(strip.frame_start), float(strip.frame_end))
+        length = strip_before[1] - strip_before[0]
+        if "frame_start_ui" in strip.bl_rna.properties:
+            strip.frame_start_ui = float(frame)
+        else:                                       # end first when moving later, so the start is never clamped
+            if frame > strip_before[0]:
+                strip.frame_end = float(frame) + length
+                strip.frame_start = float(frame)
+            else:
+                strip.frame_start = float(frame)
+                strip.frame_end = float(frame) + length
+        if abs(strip.frame_start - frame) > 1e-4 or abs((strip.frame_end - strip.frame_start) - length) > 1e-4:
+            got = (float(strip.frame_start), float(strip.frame_end))
+            if "frame_start_ui" in strip.bl_rna.properties:
+                strip.frame_start_ui = strip_before[0]
+            # and the two ends written back in the order that cannot clamp either, whatever the move left
+            if strip_before[0] < strip.frame_start:
+                strip.frame_start, strip.frame_end = strip_before
+            else:
+                strip.frame_end = strip_before[1]
+                strip.frame_start = strip_before[0]
+            raise MifOpError("Blender would not put '%s' at frame %d with its length %g - it read back %g-%g (another "
+                             "strip on its track?). It was put back at %g-%g. %s"
+                             % (strip.name, frame, length, got[0], got[1], strip_before[0], strip_before[1], _NOTHING))
     _rna_write(targets, _NOTHING)
     after = values()
     out = _speaker_readback(obj)
+    if strip is not None:
+        out["soundStart"] = {"strip": strip.name, "before": [round(v, 4) for v in strip_before],
+                             "after": [round(float(strip.frame_start), 4), round(float(strip.frame_end), 4)]}
     out.update(after)
     plays, cause, reason = _speaker_plays(obj)
     out.update({"before": before, "changed": sorted(k for k in after if _differs(before[k], after[k])),
-                "plays": plays, "silentCause": cause, "silentReason": reason, "wrote": bool(targets)})
+                "plays": plays, "silentCause": cause, "silentReason": reason,
+                "wrote": bool(targets) or (strip is not None and strip_before[0] != float(strip.frame_start))})
     return out
 
 
@@ -1071,6 +1118,8 @@ def op_list_addons(params):
            "enabledCount": sum(1 for r in rows if r["enabled"])}
     if offset + limit < matched:
         out["more"] = matched - offset - limit
+    from .ops_common import empty_listing        # noqa: PLC0415 - the list ops' empty-result rule
+    out.update(empty_listing("add-ons", matched, total, filters={"enabled": only, "name": part, "source": src}))
     ext = getattr(prefs, "extensions", None)
     if want_repos:
         if ext is None:

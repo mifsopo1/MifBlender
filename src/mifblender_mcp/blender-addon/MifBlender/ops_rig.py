@@ -116,11 +116,15 @@ def op_list_bones(params):
     rows, extra = limit_rows(rows, params, "bone(s)")
     if posed:
         extra["posedNote"] = posed_bone_fields(obj, rows)
+    from .ops_common import empty_listing        # noqa: PLC0415 - the list ops' empty-result rule
+    extra.update(empty_listing("bones", matched, len(bones), present=bones.keys(),
+                               filters={"nameContains": filt, "nameExcludes": params.get("nameExcludes")}))
     return dict({
         "armature": obj.name,
         "boneCount": len(bones),
         "count": matched,
         "bones": rows,
+        "nameContains": filt,
     }, **extra)
 
 
@@ -156,20 +160,27 @@ def posed_bone_fields(obj, rows):
 
 def op_list_shape_keys(params):
     """Shape keys on a mesh object - Blender's name for what UE calls morph targets. Names,
-    value, slider range, mute state and which key each is relative to."""
-    reject_unknown(params, {"object", "name", "limit", "nameExcludes"}, "list_shape_keys")
+    value, slider range, mute state and which key each is relative to. nameContains keeps the keys whose name holds
+    it (case-sensitive, list_bones' rule), echoed in the reply; a zero carries emptyResult."""
+    reject_unknown(params, {"object", "name", "limit", "nameExcludes", "nameContains"}, "list_shape_keys")
     obj = get_object(take(params, "object", "name", required=True, kind=str), want_mesh=True)
+    filt = take(params, "nameContains", default=None, kind=str)
+    from .ops_common import empty_listing        # noqa: PLC0415 - the list ops' empty-result rule
+    filters = {"nameContains": filt, "nameExcludes": params.get("nameExcludes")}
     keys = obj.data.shape_keys
     if keys is None:
         # A real, common state - most game meshes have none - not a failure. Matches UE
         # list_morph_targets' own "this mesh has no morph targets" note rather than an error.
-        return {"object": obj.name, "hasShapeKeys": False, "count": 0, "shapeKeys": [],
-               "note": "this mesh has no shape keys. That is normal for most meshes - only ones "
-                       "authored for facial or blend-shape animation need them."}
+        return dict({"object": obj.name, "hasShapeKeys": False, "count": 0, "shapeKeys": [], "nameContains": filt,
+                     "note": "this mesh has no shape keys. That is normal for most meshes - only ones "
+                             "authored for facial or blend-shape animation need them."},
+                    **empty_listing("shape keys", 0, 0, filters=filters))
 
     blocks = keys.key_blocks
     rows = []
     for kb in blocks:
+        if filt and filt not in kb.name:
+            continue
         rows.append({
             "name": kb.name,
             "value": round(float(kb.value), 6),
@@ -189,11 +200,13 @@ def op_list_shape_keys(params):
     rows = exclude_rows(rows, params)
     matched = len(rows)
     rows, extra = limit_rows(rows, params, "shape key(s)")
+    extra.update(empty_listing("shape keys", matched, len(blocks), filters=filters, present=blocks.keys()))
     return dict({
         "object": obj.name,
         "hasShapeKeys": True,
         "count": matched,
         "shapeKeys": rows,
+        "nameContains": filt,
     }, **extra)
 
 
@@ -270,18 +283,26 @@ def op_list_vertex_groups(params):
     REGION (2026-10-05): region {box | sphere} in rest space (the base mesh under the object's transform) adds each
     group's regionMean - its mean weight over every vertex inside, an unassigned vertex counting 0 - and regionWeighted,
     and the reply's regionDominant lists the groups by that mean, largest first. It found a hood's back going straight
-    from spine_04 to head with almost no spine_05 or neck between. A region holding no vertex is refused."""
-    reject_unknown(params, {"object", "name", "limit", "nameExcludes", "region"}, "list_vertex_groups")
+    from spine_04 to head with almost no spine_05 or neck between. A region holding no vertex is refused.
+
+    nameContains (2026-12-04) keeps the groups whose name holds it - list_bones' case-sensitive rule - and is echoed in
+    the reply; a zero carries emptyResult (ops_common.empty_listing)."""
+    reject_unknown(params, {"object", "name", "limit", "nameExcludes", "region", "nameContains"},
+                  "list_vertex_groups")
     obj = get_object(take(params, "object", "name", required=True, kind=str), want_mesh=True)
     from .ops_garment import parse_region    # noqa: PLC0415 - one region grammar for the garment measurements
+    from .ops_common import empty_listing        # noqa: PLC0415 - the list ops' empty-result rule
+    filt = take(params, "nameContains", default=None, kind=str)
+    filters = {"nameContains": filt, "nameExcludes": params.get("nameExcludes")}
     if isinstance(params.get("region"), dict) and "vertexGroup" in params["region"]:
         raise MifOpError("region here is a box or a sphere - a vertex group is what this lists. NOTHING was read.")
     region, region_desc = parse_region(params)
     groups = obj.vertex_groups
     if not groups:
-        return {"object": obj.name, "count": 0, "vertexGroups": [],
-               "note": "this mesh has no vertex groups. If it is meant to be skinned to an "
-                       "armature, this mesh cannot deform on any bone yet."}
+        return dict({"object": obj.name, "count": 0, "vertexGroups": [], "nameContains": filt,
+                     "note": "this mesh has no vertex groups. If it is meant to be skinned to an "
+                             "armature, this mesh cannot deform on any bone yet."},
+                    **empty_listing("vertex groups", 0, 0, filters=filters))
 
     # ONE PASS over the mesh rather than one pass PER GROUP - see _group_weight_scan.
     #
@@ -323,14 +344,19 @@ def op_list_vertex_groups(params):
 
     # nameExcludes BEFORE the count, so `count` is the number that MATCHED the request as asked. A rig's
     # vertex groups are mostly DEF-, MCH- and ORG- families, and a limit alone hands a caller twenty rows of the
-    # family they were trying to look past.
+    # family they were trying to look past. nameContains (list_bones' case-sensitive rule) narrows the rows the same
+    # way; regionDominant and influences stay the whole mesh's, as they do under nameExcludes.
+    if filt:
+        rows = [r for r in rows if filt in r["name"]]
     rows = exclude_rows(rows, params)
     matched = len(rows)
     rows, extra = limit_rows(rows, params, "vertex group(s)")
+    extra.update(empty_listing("vertex groups", matched, len(groups), filters=filters, present=groups.keys()))
     return dict({
         "object": obj.name,
         "count": matched,
         "vertexGroups": rows,
+        "nameContains": filt,
         "influences": _influence_report(obj),
     }, **extra, **region_reply)
 
@@ -499,6 +525,9 @@ def op_list_modifiers(params):
     rows = exclude_rows(rows, params)
     matched = len(rows)
     rows, extra = limit_rows(rows, params, "modifier(s)")
+    from .ops_common import empty_listing        # noqa: PLC0415 - the list ops' empty-result rule
+    extra.update(empty_listing("modifiers", matched, len(_stack(obj)), present=[m.name for m in _stack(obj)],
+                               filters={"nameExcludes": params.get("nameExcludes")}))
     return dict({
         "object": obj.name,
         "count": matched,
@@ -1428,7 +1457,7 @@ def _apply_modifier_settings(mod, settings, mod_type):
         if attr and attr not in restore:
             try:
                 restore[attr] = getattr(mod, attr)
-            except Exception:                                       # noqa: BLE001
+            except Exception:  # noqa: BLE001 - probe: a value that will not read has nothing to restore
                 pass
 
     applied = []
@@ -1535,7 +1564,7 @@ def _restore_settings(mod, restore):
     for attr, old in restore.items():
         try:
             setattr(mod, attr, old)
-        except Exception:                                           # noqa: BLE001
+        except Exception:  # noqa: BLE001 - a rollback never raises - see the docstring
             pass
 
 
@@ -1618,7 +1647,7 @@ def _triangle_overlap(obj):
         deps = bpy.context.evaluated_depsgraph_get()
         ev = obj.evaluated_get(deps)
         mesh = ev.to_mesh()
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001 - a measurement: None is its 'nothing to measure'
         return None
     try:
         mesh.calc_loop_triangles()
@@ -1631,12 +1660,12 @@ def _triangle_overlap(obj):
         mesh.polygons.foreach_get("area", poly)
         total = sum(poly)
         return round(sum(tri) / total, 4) if total > 0 else None
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001 - a measurement: None is its 'nothing to measure'
         return None
     finally:
         try:
             ev.to_mesh_clear()
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - a measurement: None is its 'nothing to measure'
             pass
 
 
@@ -1765,7 +1794,7 @@ def _evaluated_counts(obj):
                "shape": hashlib.sha256(buf.tobytes()).hexdigest()[:16]}
         ev.to_mesh_clear()
         return out
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001 - a reporting field must not break the op
         # A REPORTING FIELD MUST NOT BE ABLE TO BREAK THE OP. If the depsgraph cannot be read here,
         # the answer is "unknown" rather than a raised exception from a diagnostic.
         return {}
@@ -2206,7 +2235,7 @@ def op_add_modifier(params):
         # was changed.
         try:
             _stack(obj).remove(mod)
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - cleanup before the refusal is raised: it must not mask that refusal
             pass
         raise
 
@@ -4485,7 +4514,7 @@ def _shape_key_stack(obj, kb, params):
 
 
 _VGROUP_KEYS = {"object", "name", "group", "vertices", "weight", "weights", "mode", "create",
-                "remove", "byAxis", "allVertices", "exclusive", "byRadius",
+                "remove", "byAxis", "allVertices", "exclusive", "byRadius", "fromAttribute",
                 # modes MIRROR, SMOOTH and QUANTIZE (2026-10-04) - read by _mirror_or_smooth
                 "mirrorAxis", "mirrorPair", "tolerance", "factor", "repeat", "expand", "steps",
                 # group admin (2026-10-04) - read by _group_admin
@@ -4673,6 +4702,12 @@ def op_set_vertex_weights(params):
     INVERT writes 1 - w (autoAssign, autoRemove), LEVELS writes (w + offset) * gain clamped - on group, or groups
     [names] | "DEFORM" | "ALL". See _clean_invert_levels.
 
+    FROM AN ATTRIBUTE (2026-12-02): fromAttribute names a FLOAT attribute on the POINT domain, and each vertex's value
+    becomes its weight - every vertex, or `vertices` - with this call's mode (REPLACE, ADD, SUBTRACT). It is the other
+    half of set_mesh_attribute fromVertexGroup: a mask computed by geometry nodes or written as an attribute comes back
+    as a group, which nothing could do. A weight is 0-1, so values outside are clamped and counted (fromAttribute
+    {name, clamped, belowZero, aboveOne, min, max}). Excludes weight, weights, remove, byAxis and byRadius.
+
     BY POSITION, since 2026-09-13. No op returns vertex positions, so a weight per INDEX could not say "1 at the bottom
     fading to 0 halfway up" - and that is exactly what pins a soft body's base under a loose top.
     """
@@ -4745,7 +4780,8 @@ def op_set_vertex_weights(params):
     if exclusive and (remove or mode != "REPLACE"):
         raise MifOpError("exclusive:true makes this group the only one the vertices are in, at the weight given - it "
                          "takes mode REPLACE and no remove. NOTHING was changed.")
-    if exclusive and raw_verts is None and not all_vertices and params.get("byAxis") is None:
+    if exclusive and raw_verts is None and not all_vertices and params.get("byAxis") is None and params.get(
+            "fromAttribute") is None:
         raise MifOpError("exclusive:true needs the vertices it applies to: vertices, allVertices:true or byAxis. "
                          "NOTHING was changed.")
 
@@ -4823,6 +4859,12 @@ def op_set_vertex_weights(params):
         by_radius_report = {"center": r_center, "radius": r_radius, "falloff": r_fall, "weight": r_weight,
                             "space": r_space}
 
+    from_attr = take(params, "fromAttribute", default=None, kind=str)
+    if from_attr is not None and (by_axis is not None or by_radius is not None or raw_weights is not None
+                                  or single is not None or remove):
+        raise MifOpError("fromAttribute takes each weight from the attribute, so it takes no weight, weights, remove, "
+                         "byAxis or byRadius. NOTHING was changed.")
+
     obj = get_object(src, want_mesh=True)
     mesh = obj.data
     verts = list(range(len(mesh.vertices))) if all_vertices else []
@@ -4852,6 +4894,30 @@ def op_set_vertex_weights(params):
             coord = (mw @ co)[which] if world else co[which]
             t = min(1.0, max(0.0, (coord - a_from) / (a_to - a_from)))
             raw_weights.append(w_from + t * (w_to - w_from))
+
+    from_attr_report = None
+    if from_attr is not None:
+        at = mesh.attributes.get(from_attr)
+        if at is None or from_attr.startswith("."):
+            floats = [a.name for a in mesh.attributes if a.domain == "POINT" and a.data_type == "FLOAT"
+                      and not a.name.startswith(".")]
+            raise MifOpError("'%s' has no attribute '%s'. Its FLOAT point attributes: %s. NOTHING was changed."
+                             % (obj.name, from_attr, ", ".join(floats) or "none"))
+        if (at.domain, at.data_type) != ("POINT", "FLOAT"):
+            raise MifOpError("'%s' is %s %s; fromAttribute reads a FLOAT attribute on POINT, one value per vertex "
+                             "(set_mesh_attribute CONVERT changes it). NOTHING was changed."
+                             % (from_attr, at.domain, at.data_type))
+        held = [0.0] * len(mesh.vertices)
+        at.data.foreach_get("value", held)
+        if raw_verts is None:
+            verts = list(range(len(mesh.vertices)))
+        picked = [held[i] for i in verts]
+        below = sum(1 for x in picked if x < 0.0)
+        above = sum(1 for x in picked if x > 1.0)
+        raw_weights = [min(1.0, max(0.0, x)) for x in picked]
+        from_attr_report = {"name": from_attr, "clamped": below + above, "belowZero": below, "aboveOne": above,
+                            "min": round(min(picked), 6) if picked else None,
+                            "max": round(max(picked), 6) if picked else None}
 
     if by_radius_report is not None:
         # A WEIGHT PER VERTEX FROM ITS DISTANCE TO THE CENTRE, inside the radius only; then the usual write and read-back.
@@ -4978,6 +5044,7 @@ def op_set_vertex_weights(params):
         "mode": mode if not remove else "REMOVE",
         "byAxis": by_axis_report,
         "byRadius": by_radius_report,
+        "fromAttribute": from_attr_report,
         "verticesTouched": len(verts),
         "allVertices": all_vertices,
         "exclusive": exclusive,
@@ -7079,8 +7146,173 @@ def op_create_armature_from_skeleton(params):
     return made
 
 
-_FIT_KEYS = ("object", "name", "armature", "landmarks", "symmetry", "pair")
+_FIT_KEYS = ("fromMesh", "object", "name", "armature", "landmarks", "symmetry", "pair")
 
+
+# --------------------------------------------------------------------------------------------- fit_armature fromMesh
+# FOUND 2026-11-30: 'auto-rig this character' had no op. The skeleton was placed by hand off mesh_sections every 5 cm
+# (ankles, knees, hips, wrists and shoulders read off the loops) and points_inside checked the bones lay inside.
+# build_body made its 23-bone preset only for the body it built. fromMesh reads the same landmark table off any
+# standing character's mesh: heights from the reference body's proportions scaled to the mesh's height, each joint then
+# centred in the limb's own cross-section (a leg's slice for hips, knees and ankles; the arm's section across its own
+# direction for the elbow and wrist), the hand tip the outermost point, the toe the foremost - so an A pose and a T pose
+# are read alike. The character stands on its lowest point, upright along +Z, facing -Y, its left on +X.
+_FM_KEYS = ("mesh", "preset", "bind", "name", "insideCheck")
+
+
+def _fm_centroid(V, sel):
+    pts = V[sel]
+    return pts.mean(axis=0) if len(pts) else None
+
+
+def mesh_landmarks(mesh_obj, tail):
+    """(landmarks {SH, EL, WR, HT, HIP, KN, AN, BALL, TOE, NECK} in the body frame, origin (world), report)."""
+    import numpy as np                                        # noqa: PLC0415
+    from .ops_body import REF                                 # noqa: PLC0415
+    me = mesh_obj.data
+    n = len(me.vertices)
+    if n < 200:
+        raise MifOpError("'%s' has %d vertices - too few to read a body's cross-sections from. %s"
+                         % (mesh_obj.name, n, tail))
+    co = np.empty(n * 3)
+    me.vertices.foreach_get("co", co)
+    m = np.array(mesh_obj.matrix_world)
+    V = co.reshape(-1, 3) @ m[:3, :3].T + m[:3, 3]
+    z0, z1 = float(V[:, 2].min()), float(V[:, 2].max())
+    H = z1 - z0
+    if H <= 0:
+        raise MifOpError("'%s' has no height. %s" % (mesh_obj.name, tail))
+    s = H / REF["TOP"]
+    band = max(H / 120.0, 1e-4)
+    cx = float(np.median(V[:, 0]))
+
+    def slab(z):
+        return np.abs(V[:, 2] - z) < band
+
+    # the legs: the left leg's slice centroid at each height (x > the centre line)
+    def leg(z):
+        sel = slab(z) & (V[:, 0] > cx)
+        c = _fm_centroid(V, sel)
+        if c is None:
+            raise MifOpError("no vertex of '%s' at %.3f m on the left (x > %.3f) - the mesh is not a standing body "
+                             "facing -Y. %s" % (mesh_obj.name, z, cx, tail))
+        return c
+    hip_z, kn_z, an_z = (z0 + REF[k][2] * s for k in ("HIP", "KN", "AN"))
+    kn, an = leg(kn_z), leg(an_z)
+    # the hip joint sits higher than the thigh's slice centroid and nearer the middle: its x from the thigh just below
+    # the crotch, its height the reference's
+    hip_c = leg(hip_z - 0.06 * s)
+    hc = _fm_centroid(V, slab(hip_z))
+    cy = float(hc[1]) if hc is not None else float(np.median(V[:, 1]))
+    hip = np.array([hip_c[0], cy, hip_z])
+    # the foot: the foremost left point near the floor is the toe; the ball sits between the ankle and the toe
+    foot = (V[:, 2] < z0 + 0.06 * s) & (V[:, 0] > cx)
+    if not foot.any():
+        raise MifOpError("no left foot found on '%s' near its lowest point. %s" % (mesh_obj.name, tail))
+    toe_i = np.argmin(np.where(foot, V[:, 1], np.inf))
+    toe = np.array([V[toe_i, 0], V[toe_i, 1], z0 + REF["TOE"][2] * s])
+    ball = an + (toe - an) * 0.62
+    ball[2] = z0 + REF["BALL"][2] * s
+    # the hand tip: the outermost left point above the hip; the shoulder at the reference's height, its x the torso's
+    # own half-width at the armpit, its y the slice's centre
+    upper = V[:, 2] > hip_z
+    ht_i = np.argmax(np.where(upper & (V[:, 0] > cx), V[:, 0], -np.inf))
+    ht = V[ht_i].copy()
+    sh_z = z0 + REF["SH"][2] * s
+    chest = slab(z0 + 1.30 * s) & (V[:, 0] > cx)
+    xs = np.sort(V[chest, 0]) if chest.any() else np.array([cx + 0.17 * s])
+    # the torso's side at the chest: the largest gap in x splits torso from an A-posed arm; with none (T pose) the
+    # outermost point at chest height is the torso's own side
+    gaps = np.diff(xs)
+    side = xs[np.argmax(gaps)] if len(gaps) and gaps.max() > 0.02 * s else xs[-1]
+    sh_c = _fm_centroid(V, slab(sh_z) & (np.abs(V[:, 0] - cx) < (side - cx)))
+    sh = np.array([cx + (side - cx) * (REF["SH"][0] / 0.176), sh_c[1] if sh_c is not None else cy, sh_z])
+    arm = ht - sh
+    arm_len = np.linalg.norm(arm)
+    ref_arm = np.linalg.norm(np.subtract(REF["HT"], REF["SH"]))
+    u = arm / max(arm_len, 1e-9)
+
+    def along(frac):
+        p = sh + arm * frac
+        # centre in the arm's own cross-section: the vertices within one band of the plane through p across the arm,
+        # and within a third of the arm's length of p
+        d = (V - p) @ u
+        near = (np.abs(d) < band) & (np.linalg.norm(V - p, axis=1) < arm_len / 3.0) & (V[:, 0] > side - 0.02 * s)
+        c = _fm_centroid(V, near)
+        return c if c is not None else p
+    el = along(np.linalg.norm(np.subtract(REF["EL"], REF["SH"])) / ref_arm)
+    wr = along(np.linalg.norm(np.subtract(REF["WR"], REF["SH"])) / ref_arm)
+    neck_c = _fm_centroid(V, slab(z0 + REF["NECK"][2] * s) & (np.abs(V[:, 0] - cx) < 0.1 * s))
+    neck = np.array([cx, neck_c[1] if neck_c is not None else cy, z0 + REF["NECK"][2] * s])
+    origin = np.array([cx, cy, z0])
+    lm = {k: [float(x) for x in (p - origin)] for k, p in (("SH", sh), ("EL", el), ("WR", wr), ("HT", ht),
+                                                           ("HIP", hip), ("KN", kn), ("AN", an), ("BALL", ball),
+                                                           ("TOE", toe), ("NECK", neck))}
+    pose = "T" if abs(u[2]) < 0.35 else "A"
+    rep = {"height": round(H, 5), "scaleToReference": round(s, 4), "pose": pose,
+           "armAngleDeg": round(float(np.degrees(np.arcsin(max(-1.0, min(1.0, -u[2]))))), 1),
+           "landmarks": {k: [round(x, 4) for x in v] for k, v in lm.items()},
+           "frame": "body: origin at the centre line on the floor, left +X, front -Y, up +Z"}
+    return lm, origin, rep
+
+
+def _bones_inside(arm, mesh_obj, samples=5):
+    """Each deform bone's share of points along it (head to tail) inside the mesh, by a three-ray crossing count."""
+    from .ops_garment import _WINDING_DIRS, _hits_along, _world_tree     # noqa: PLC0415
+    tree = _world_tree(mesh_obj, "NOTHING was changed.")
+    dirs = [Vector(d).normalized() for d in _WINDING_DIRS]
+    rows = []
+    mw = arm.matrix_world
+    for b in arm.data.bones:
+        if not b.use_deform:
+            continue
+        h, t = mw @ b.head_local, mw @ b.tail_local
+        inside = 0
+        for k in range(samples):
+            p = h.lerp(t, (k + 0.5) / samples)
+            odd = sum(1 for d in dirs if len(_hits_along(tree, p, d, 1.0e6, cap=4096)) % 2)
+            inside += odd >= 2
+        rows.append({"bone": b.name, "inside": round(inside / float(samples), 3)})
+    return rows
+
+
+def fit_from_mesh(params, raw, tail):
+    """fit_armature fromMesh: the preset skeleton made from the mesh's landmarks (a new armature), checked inside the
+    mesh, and bound with ARMATURE_AUTO when asked."""
+    if not isinstance(raw, dict) or set(raw) - set(_FM_KEYS) or not raw.get("mesh"):
+        raise MifOpError("fromMesh is {mesh, preset 'humanoid', bind, name, insideCheck}, mesh required, got %r. %s"
+                         % (raw, tail))
+    preset = str(raw.get("preset", "humanoid")).lower()
+    if preset != "humanoid":
+        raise MifOpError("fromMesh.preset is humanoid (build_body's 23-bone skeleton), got %r. %s" % (preset, tail))
+    mesh_obj = get_object(raw["mesh"], want_mesh=True)
+    bind = take_bool(raw, "bind", default=False)
+    check = take_bool(raw, "insideCheck", default=True)
+    name = raw.get("name") or "SK_" + mesh_obj.name
+    if not isinstance(name, str) or bpy.data.objects.get(name) is not None:
+        raise MifOpError("fromMesh.name %r is taken (or not text) - the skeleton is a new armature. %s" % (name, tail))
+    lm, origin, rep = mesh_landmarks(mesh_obj, tail)
+    from .ops_body import preset_bone_rows                  # noqa: PLC0415
+    from .ops_create import op_create_armature              # noqa: PLC0415
+    r = op_create_armature({"name": name, "bones": preset_bone_rows(lm)})
+    arm = bpy.data.objects[r["name"]]
+    arm.data.bones["root"].use_deform = False
+    arm.location = Vector([float(x) for x in origin])
+    bpy.context.view_layer.update()
+    out = {"armature": arm.name, "bones": len(arm.data.bones), "preset": preset, "mesh": mesh_obj.name, "measured": rep}
+    if check:
+        rows = _bones_inside(arm, mesh_obj)
+        out["inside"] = rows
+        out["bonesOutside"] = [r_["bone"] for r_ in rows if r_["inside"] < 0.6]
+        if out["bonesOutside"]:
+            out["warning"] = ("%d bone(s) lie mostly outside '%s' (%s) - the mesh may not stand facing -Y with its left "
+                              "on +X, or a limb is posed far from the reference; move them (fit_armature landmarks) "
+                              "before binding" % (len(out["bonesOutside"]), mesh_obj.name, out["bonesOutside"]))
+    if bind:
+        from .ops_create import op_set_parent                # noqa: PLC0415
+        b = op_set_parent({"object": mesh_obj.name, "parent": arm.name, "type": "ARMATURE_AUTO", "fallback": "NEAREST"})
+        out["bound"] = {k: b.get(k) for k in ("type", "groupsWritten", "verticesUnweighted", "filled") if k in b}
+    return out
 
 def op_fit_armature(params):
     """Move an armature's bones onto a character from landmarks, keeping the names and the hierarchy.
@@ -7091,8 +7323,22 @@ def op_fit_armature(params):
     fills each missing partner of a named bone ('_l' and '_r', or `pair`) with the landmark mirrored across X.
     A mesh skinned to the armature is named in a warning (its Armature modifier deforms from the old rest). Reply: each
     bone's head displacement, and the length of every bone before and after.
+
+    fromMesh {mesh, preset 'humanoid', bind, name, insideCheck} (2026-12-02), in place of object and landmarks: build_body's
+    23-bone preset skeleton made as a NEW armature (name, default SK_<mesh>) from landmarks read off the mesh - heights
+    from the reference body scaled to the mesh's height, each joint centred in its limb's cross-section, the hand tip the
+    outermost point and the toe the foremost, so an A and a T pose read alike (measured.pose). The mesh stands on its
+    lowest point facing -Y, its left on +X. insideCheck (default true) samples each deform bone and lists bonesOutside;
+    bind true skins the mesh with ARMATURE_AUTO and the NEAREST fallback. Reply: measured {height, pose, armAngleDeg,
+    landmarks}, inside, bonesOutside, bound.
     """
     reject_unknown(params, _FIT_KEYS, "fit_armature")
+    if params.get("fromMesh") is not None:
+        extra = [k for k in ("object", "name", "armature", "landmarks", "symmetry", "pair") if params.get(k) is not None]
+        if extra:
+            raise MifOpError("fromMesh makes a NEW preset skeleton from the mesh; %s belong to moving an existing "
+                             "armature's bones. NOTHING was changed." % ", ".join(extra))
+        return fit_from_mesh(params, params["fromMesh"], "NOTHING was changed.")
     obj = get_object(take(params, "object", "name", "armature", required=True, kind=str))
     if obj.type != "ARMATURE":
         raise MifOpError("'%s' is %s, not an ARMATURE. NOTHING was changed." % (obj.name, obj.type))
@@ -7499,10 +7745,134 @@ def op_add_control_rig(params):
             "restError": round(err, 6), "restErrorByChain": errs}
 
 
+# --------------------------------------------------------------------------------------------- limit_weights
+# FOUND 2026-11-30: a voxel-remeshed character had long hair fused to the sleeve, so heat weighting carried the hair and
+# the coat hem with a raised arm. The fix was a capsule per arm segment - a vertex outside a bone's capsule loses that
+# bone's weight, which goes to the bone's parent chain - done client-side through read_mesh_data, set_vertex_weights
+# and normalize_weights. limit_weights is that step; set_parent ARMATURE_AUTO takes the same capsules.
+_LW_KEYS = ("object", "name", "armature", "capsules", "dryRun")
+
+
+def parse_capsules(raw, tail):
+    """{bone: radius | [r0, r1]} checked: radii in metres (world), above 0."""
+    if not isinstance(raw, dict) or not raw:
+        raise MifOpError("capsules is {bone: radius | [headRadius, tailRadius]} in metres (world), at least one. %s"
+                         % tail)
+    out = {}
+    for bone, r in raw.items():
+        if isinstance(r, bool) or not isinstance(r, (int, float, list, tuple)):
+            raise MifOpError("capsules.%s is a radius or [headRadius, tailRadius], got %r. %s" % (bone, r, tail))
+        rr = finite_floats(list(r), "capsules.%s" % bone) if isinstance(r, (list, tuple)) else [finite_float(r, bone)] * 2
+        if len(rr) != 2 or min(rr) <= 0.0:
+            raise MifOpError("capsules.%s is a radius above 0 or [headRadius, tailRadius] both above 0, got %r. %s"
+                             % (bone, r, tail))
+        out[bone] = rr
+    return out
+
+
+def limit_weights_to_capsules(obj, arm, capsules, dry_run=False):
+    """Cut each named bone's weight off the vertices outside its capsule (the bone's REST segment in world space, radius
+    from headRadius at the head to tailRadius at the tail) and add it to the nearest deforming ancestor that has a group
+    on the mesh. {bones: [{bone, capsule, vertices, cutVertices, weightMoved, to}], verticesChanged}."""
+    tail = "NOTHING was changed."
+    mw = obj.matrix_world
+    amw = arm.matrix_world
+    rows, touched = [], set()
+    for bone_name, (r0, r1) in capsules.items():
+        b = arm.data.bones.get(bone_name)
+        if b is None:
+            raise MifOpError("'%s' has no bone %r (capsules). %s" % (arm.name, bone_name, tail))
+        vg = obj.vertex_groups.get(bone_name)
+        if vg is None:
+            raise MifOpError("'%s' has no vertex group %r, so that bone weighs nothing here to limit. %s"
+                             % (obj.name, bone_name, tail))
+        to = None
+        walk = b.parent
+        while walk is not None:
+            if walk.use_deform and obj.vertex_groups.get(walk.name) is not None:
+                to = walk.name
+                break
+            walk = walk.parent
+        head, tip = amw @ b.head_local, amw @ b.tail_local
+        seg = tip - head
+        seg_len2 = max(seg.length_squared, 1e-18)
+        cut = []
+        held = 0
+        for v in obj.data.vertices:
+            w = next((g.weight for g in v.groups if g.group == vg.index), 0.0)
+            if w <= 0.0:
+                continue
+            held += 1
+            p = mw @ v.co
+            t = max(0.0, min(1.0, (p - head).dot(seg) / seg_len2))
+            if (p - (head + seg * t)).length > r0 + (r1 - r0) * t:
+                cut.append((v.index, w))
+        if cut and not dry_run:
+            pg = obj.vertex_groups.get(to) if to else None
+            for i, w in cut:
+                vg.remove([i])
+                if pg is not None:
+                    cur = next((g.weight for g in obj.data.vertices[i].groups if g.group == pg.index), 0.0)
+                    pg.add([i], min(1.0, cur + w), "REPLACE")
+                touched.add(i)
+        rows.append({"bone": bone_name, "capsule": [round(r0, 6), round(r1, 6)], "vertices": held,
+                     "cutVertices": len(cut), "weightMoved": round(sum(w for _i, w in cut), 6),
+                     "to": to, "dropped": to is None and bool(cut),
+                     "sampleCut": [i for i, _w in cut[:10]]})
+    out = {"bones": rows, "verticesChanged": len(touched), "dryRun": bool(dry_run)}
+    if any(r["dropped"] for r in rows):
+        out["warning"] = ("%s have no deforming ancestor with a group on '%s', so their cut weight was dropped: those "
+                          "vertices are left with less total weight" % ([r["bone"] for r in rows if r["dropped"]],
+                                                                         obj.name))
+    return out
+
+
+def _armature_of(obj, name, tail):
+    if name:
+        arm = get_object(name)
+        if arm.type != "ARMATURE":
+            raise MifOpError("'%s' is %s, not an ARMATURE. %s" % (arm.name, arm.type, tail))
+        return arm
+    for m in obj.modifiers:
+        if m.type == "ARMATURE" and m.object is not None:
+            return m.object
+    if obj.parent is not None and obj.parent.type == "ARMATURE":
+        return obj.parent
+    raise MifOpError("'%s' has no Armature modifier or armature parent - name the armature. %s" % (obj.name, tail))
+
+
+def op_limit_weights(params):
+    """Limit each named bone's weights on a skinned mesh to a capsule round the bone, handing the cut weight to its
+    parent chain.
+
+    params:
+      object (str, required)   the skinned MESH
+      armature (str)           default: the mesh's Armature modifier's object, else its armature parent
+      capsules (dict, required) {bone: radius | [headRadius, tailRadius]} in metres, WORLD space, round the bone's REST
+                               segment (the radius runs linearly from head to tail). A vertex outside loses that bone's
+                               weight, and the nearest deforming ancestor with a group on the mesh gains it
+      dryRun (bool)            count only, write nothing
+    Reply: bones [{bone, capsule, vertices (weighted by it), cutVertices, weightMoved, to, dropped, sampleCut}],
+    verticesChanged; a warning when a bone has no ancestor to take the weight.
+    """
+    reject_unknown(params, _LW_KEYS, "limit_weights")
+    tail = "NOTHING was changed."
+    obj = get_object(take(params, "object", "name", required=True, kind=str), want_mesh=True)
+    arm = _armature_of(obj, take(params, "armature", default=None, kind=str), tail)
+    caps = parse_capsules(params.get("capsules"), tail)
+    dry = take_bool(params, "dryRun", default=False)
+    if not dry:
+        require_editable(obj, "limit the weights of")
+    out = limit_weights_to_capsules(obj, arm, caps, dry_run=dry)
+    out.update(object=obj.name, armature=arm.name)
+    return out
+
+
 OPS = {
     "set_bone_properties": op_set_bone_properties,
     "create_armature_from_skeleton": op_create_armature_from_skeleton,
     "fit_armature": op_fit_armature,
+    "limit_weights": op_limit_weights,
     "extract_deform_skeleton": op_extract_deform_skeleton,
     "add_control_rig": op_add_control_rig,
     "set_bone_pose": op_set_bone_pose,

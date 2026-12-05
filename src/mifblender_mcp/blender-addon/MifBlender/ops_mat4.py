@@ -28,7 +28,7 @@ import math
 
 import bpy
 
-from .ops_common import (MifOpError, finite_float, finite_floats, finite_int, get_object, reject_unknown, rna_properties, rnd,
+from .ops_common import (colorspace_interop_ids, colorspace_names, colorspace_interop, colorspace_match, MifOpError, finite_float, finite_floats, finite_int, get_object, reject_unknown, rna_properties, rnd,
                          take, take_bool, take_float, take_int)
 
 
@@ -117,7 +117,8 @@ _GEN_KEYS = ("width", "height", "type", "color", "float")
 
 def _image_row(img):
     row = {"image": img.name, "source": img.source, "size": [int(img.size[0]), int(img.size[1])],
-           "colorSpace": img.colorspace_settings.name, "alphaMode": img.alpha_mode, "isFloat": bool(img.is_float),
+           "colorSpace": img.colorspace_settings.name,
+           "colorSpaceInteropId": colorspace_interop(img.colorspace_settings), "alphaMode": img.alpha_mode, "isFloat": bool(img.is_float),
            "filepath": img.filepath or None, "packed": bool(img.packed_file),
            "displayAspect": rnd(list(img.display_aspect)), "halfFloat": bool(img.use_half_precision),
            "fakeUser": bool(img.use_fake_user), "viewAsRender": bool(img.use_view_as_render), "users": int(img.users),
@@ -170,10 +171,13 @@ def op_set_image_properties(params):
     plan = {}
     cs = take(params, "colorspace", default=None, kind=str)
     if cs is not None:
-        valid = _enum_items(img.colorspace_settings, "name")
-        hit = next((v for v in valid if v.lower() == cs.lower()), None)
+        # a name in any case, or (5.3+) an interop id such as 'data' or 'srgb_rec709_scene' (ops_common.colorspace_match)
+        hit = colorspace_match(img.colorspace_settings, cs)
         if hit is None:
-            raise MifOpError("'%s' is not a colour space on this Blender. Available: %s. %s" % (cs, ", ".join(valid), tail))
+            ids = colorspace_interop_ids(img.colorspace_settings)
+            raise MifOpError("'%s' is not a colour space on this Blender. Available: %s%s. %s"
+                             % (cs, ", ".join(colorspace_names(img.colorspace_settings)),
+                                "; or an interop id: %s" % ", ".join(ids) if ids else "", tail))
         plan["colorspace"] = hit
     am = take(params, "alphaMode", default=None, kind=str)
     if am is not None:

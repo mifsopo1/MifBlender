@@ -23,7 +23,7 @@ controls live in the 3D viewport N-panel under the "MifBridge" tab.
 bl_info = {
     "name": "MifBlender (MifBridge backend)",
     "author": "Mifsopo",
-    "version": (1, 5, 1),
+    "version": (1, 5, 2),
     "blender": (3, 6, 0),
     "location": "View3D > Sidebar (N) > MifBridge",
     "description": "Framed-JSON socket backend so the MifBridge MCP server can drive "
@@ -279,6 +279,16 @@ class MifBlenderPreferences(AddonPreferences):
                     "names it. Off keeps only the in-memory list of recent calls",
         default=True,
     )
+    # THE FREE SERVER'S POINTER TO MIFBRIDGE (server.py _also_in_mifbridge, 1.5.1). The free MifBlender server adds one
+    # alsoInMifBridge field, once per kind per session, to a successful export or check whose next step MifBridge does.
+    # ping answers this as `hints`; MIF_HINTS=off in the server's environment is the other switch.
+    mention_mifbridge: BoolProperty(
+        name="Mention MifBridge where it does the next step",
+        description="Let the free MifBlender server add one short line, once per kind per session, when an export or "
+                    "check for Unreal, Unity or Roblox succeeds: what MifBridge can do next, with its link. Never on "
+                    "an error, and nothing waits on it",
+        default=True,
+    )
 
     # THE VIEWPORT HUD (ui_hud.py). Off by default: an overlay nobody asked for is clutter. The sidebar's HUD button
     # and the Overlays popover both flip hud_enabled; the rest are how it looks.
@@ -341,6 +351,7 @@ class MifBlenderPreferences(AddonPreferences):
         if self.journal_to_disk:
             layout.label(text="Call journal: %s" % mif_journal.journal_path())
         layout.prop(self, "record_artifacts")
+        layout.prop(self, "mention_mifbridge")
 
         box = layout.box()
         box.prop(self, "allow_run_python")

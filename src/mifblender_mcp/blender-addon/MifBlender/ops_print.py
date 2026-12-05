@@ -12,7 +12,9 @@ from the world origin along the world axes, for the same reason: a print is meas
 
 MESH AS AUTHORED. Every measure reads the object's mesh data in world space, not the evaluated result of its modifiers,
 so face indices in a reply are the indices select_faces and assign_material_to_faces take. A mesh with modifiers says so
-(modifiersNotApplied) - apply them first to measure what will print. export_scene's 3MF writes the evaluated mesh.
+(modifiersNotApplied) - apply them first to measure what will print. export_scene's 3MF writes the evaluated mesh, and
+print_motion (2026-12-02) sweeps copies of the evaluated meshes: it names objects, never faces, and a moving part is
+checked as it will print.
 
 THE BUILD DIRECTION is the way the print grows: "+Z" by default (the bed is the plane below the model, facing up). It is
 an axis word ("+Z", "-Y") or a vector, normalised.
@@ -1481,7 +1483,10 @@ def op_print_mounts(params):
 
 # ------------------------------------------------------------------------------------------------------ openings
 
-PRINT_OPENINGS_PARAMS = ("object", "name", "cutter", "plane", "fit", "gapMm", "partName", "hinge", "keepCutter")
+PRINT_OPENINGS_PARAMS = ("object", "name", "cutter", "plane", "fit", "gapMm", "partName", "hinge", "keepCutter",
+                         # a cut along an edge loop drawn on the surface (2026-12-02)
+                         "loop")
+_LOOP_KEYS = ("edges", "seam", "vertexGroup", "partFace", "depthMm")
 # DEFAULT FIT slide: a hinge must turn and a lid must come off, so the opening's seam and the hinge's pin both default to
 # the smallest fit that moves. press is refused on a hinge (it cannot turn); on a lid with no hinge it makes a push-on lid.
 OPENINGS_DEFAULT_FIT = "slide"
@@ -1594,13 +1599,168 @@ def _seam_gap(part, body, skip=None):
     return best
 
 
+def _loop_edges(obj, bm, loop, tail):
+    """The edge indices a loop {edges | seam | vertexGroup} names on obj's mesh, and which of the three named them."""
+    given = [k for k in ("edges", "seam", "vertexGroup") if loop.get(k) not in (None, False)]
+    if len(given) != 1:
+        raise MifOpError("loop names its edges ONE way: edges [indices], seam true (the edges marked seam) or "
+                         "vertexGroup (the edges whose two vertices are both in it) - got %s. %s"
+                         % (given or "none", tail))
+    src = given[0]
+    if src == "edges":
+        raw = loop["edges"]
+        if not isinstance(raw, (list, tuple)) or not raw:
+            raise MifOpError("loop.edges is a list of edge indices, not %r. %s" % (raw, tail))
+        n = len(bm.edges)
+        out = set()
+        for i in raw:
+            if isinstance(i, bool) or not isinstance(i, int) or not 0 <= i < n:
+                raise MifOpError("loop.edges: %r is not an edge index of '%s' (0 to %d). %s" % (i, obj.name, n - 1, tail))
+            out.add(i)
+        return out, src
+    if src == "seam":
+        if loop["seam"] is not True:
+            raise MifOpError("loop.seam is true or left out, not %r. %s" % (loop["seam"], tail))
+        return {e.index for e in bm.edges if e.seam}, src
+    gname = loop["vertexGroup"]
+    vg = obj.vertex_groups.get(gname) if isinstance(gname, str) else None
+    if vg is None:
+        raise MifOpError("loop.vertexGroup '%s' is not a vertex group of '%s' (it has: %s). %s"
+                         % (gname, obj.name, ", ".join(g.name for g in obj.vertex_groups) or "none", tail))
+    inside = {v.index for v in obj.data.vertices if any(g.group == vg.index and g.weight > 0.0 for g in v.groups)}
+    return {e.index for e in bm.edges if e.verts[0].index in inside and e.verts[1].index in inside}, src
+
+
+def _cutter_from_loop(obj, loop, gap_mm, mpu, tail):
+    """A closed slab over the surface region a loop of edges bounds, through the shell: (temporary object, report).
+
+    The faces are split into regions along the loop's edges (a flood fill that never crosses one). The part's region is
+    the one holding loop.partFace, else the smallest by area of the regions the loop touches - a door is smaller than
+    the body around it. The slab is that region moved out along its vertex normals by a margin and in by the depth, its
+    walls standing on the loop along the surface normal, so the seam the cutter's offset copies cut follows the drawn
+    line. The depth is loop.depthMm, else MEASURED: a ray from every region face inward along its normal, the farthest
+    first hit - the wall's thickness on a hollow shell, the whole model's depth on a solid one."""
+    from mathutils.bvhtree import BVHTree                  # noqa: PLC0415
+    bm = world_bmesh(obj)
+    try:
+        bm.faces.ensure_lookup_table()
+        loop_set, src = _loop_edges(obj, bm, loop, tail)
+        if not loop_set:
+            raise MifOpError("loop.%s names no edge of '%s'. %s" % (src, obj.name, tail))
+        region_of = {}
+        regions = []
+        for f in bm.faces:
+            if f.index in region_of:
+                continue
+            rid = len(regions)
+            stack, faces = [f], []
+            region_of[f.index] = rid
+            while stack:
+                g = stack.pop()
+                faces.append(g)
+                for e in g.edges:
+                    if e.index in loop_set:
+                        continue
+                    for h in e.link_faces:
+                        if h.index not in region_of:
+                            region_of[h.index] = rid
+                            stack.append(h)
+            regions.append(faces)
+        touching = sorted({region_of[f.index] for i in loop_set for f in bm.edges[i].link_faces})
+        ends = sum(1 for v in {v for i in loop_set for v in bm.edges[i].verts}
+                   if sum(1 for e in v.link_edges if e.index in loop_set) % 2)
+        # A LOOP THAT DOES NOT CLOSE leaves both sides of every edge in one region: nothing is bounded.
+        bounded = [r for r in touching
+                   if any(len([h for h in bm.edges[i].link_faces if region_of[h.index] == r]) == 1 for i in loop_set)]
+        if len(bounded) < 2:
+            raise MifOpError("the loop's %d edge(s) bound no region of '%s' - the faces on both sides of it stay joined "
+                             "(%d loop end(s) left open). Name a closed loop. %s" % (len(loop_set), obj.name, ends, tail))
+        pf = loop.get("partFace")
+        if pf is not None:
+            if isinstance(pf, bool) or not isinstance(pf, int) or not 0 <= pf < len(bm.faces):
+                raise MifOpError("loop.partFace is a face index of '%s' (0 to %d), not %r. %s"
+                                 % (obj.name, len(bm.faces) - 1, pf, tail))
+            rid = region_of[pf]
+            if rid not in bounded:
+                raise MifOpError("loop.partFace %d lies in no region the loop bounds. %s" % (pf, tail))
+        else:
+            rid = min(bounded, key=lambda r: sum(f.calc_area() for f in regions[r]))
+        part_faces = regions[rid]
+        depth_explicit = loop.get("depthMm")
+        hits = []
+        if depth_explicit is not None:
+            if isinstance(depth_explicit, bool) or not isinstance(depth_explicit, (int, float)) \
+                    or not 0.0 < float(depth_explicit) <= 1e6:
+                raise MifOpError("loop.depthMm is a positive number of mm, not %r. %s" % (depth_explicit, tail))
+            depth = float(depth_explicit) / mpu
+            basis = "loop.depthMm"
+        else:
+            tree = BVHTree.FromBMesh(bm)
+            eps = 1e-6 * max(1.0, max((v.co.length for v in bm.verts), default=1.0))
+            for f in part_faces:
+                n = f.normal
+                if n.length < 0.5:
+                    continue
+                hit = tree.ray_cast(f.calc_center_median() - n * eps, -n)
+                if hit[0] is not None:
+                    hits.append(hit[3] + eps)
+            if not hits:
+                raise MifOpError("no ray from the loop's region went into '%s' - give loop.depthMm. %s" % (obj.name, tail))
+            depth = max(hits)
+            basis = "measured: the farthest first hit of a ray from each region face inward along its normal"
+        margin = max(1.0, 2.0 * gap_mm) / mpu
+        vnorm = {}
+        for f in part_faces:
+            for v in f.verts:
+                vnorm[v.index] = vnorm.get(v.index, Vector()) + f.normal * f.calc_area()
+        cb = bmesh.new()
+        top, bot = {}, {}
+        for vi, n in vnorm.items():
+            n = n.normalized() if n.length > 0.0 else Vector((0.0, 0.0, 1.0))
+            co = bm.verts[vi].co
+            top[vi] = cb.verts.new(co + n * margin)
+            bot[vi] = cb.verts.new(co - n * (depth + margin))
+        in_part = {f.index for f in part_faces}
+        for f in part_faces:
+            ids = [v.index for v in f.verts]
+            cb.faces.new([top[i] for i in ids])
+            cb.faces.new([bot[i] for i in reversed(ids)])
+            for lp in f.loops:
+                e = lp.edge
+                if any(h.index in in_part for h in e.link_faces if h is not f):
+                    continue
+                a, b = lp.vert.index, lp.link_loop_next.vert.index
+                cb.faces.new([top[b], top[a], bot[a], bot[b]])
+        bmesh.ops.recalc_face_normals(cb, faces=list(cb.faces))
+        me = bpy.data.meshes.new("_mif_loop_cutter")
+        cb.to_mesh(me)
+        cb.free()
+        report = {"source": src, "edges": len(loop_set), "openEnds": ends, "regions": len(bounded),
+                  "partFaces": len(part_faces), "partFaceChosen": "loop.partFace" if pf is not None
+                  else "the smallest region the loop bounds", "depthMm": round(depth * mpu, 4), "depthBasis": basis}
+        if hits:
+            report["depthRangeMm"] = [round(min(hits) * mpu, 4), round(max(hits) * mpu, 4)]
+        return _temp_object("_mif_loop_cutter", me), report
+    finally:
+        bm.free()
+
+
 def op_print_openings(params):
     """Split a body into an opening part (a door, hood, trunk, lid) and the body, with a gap and an optional pin hinge.
+
+    ALONG A DRAWN LINE (2026-12-02; FOUND 2026-11-29 building this op: a car body's door is drawn as a panel line on the
+    surface, and the opening needed a closed cutter mesh around it or a plane): loop {edges | seam | vertexGroup,
+    partFace, depthMm} names the line - edge indices, the edges marked seam, or the edges whose two vertices are in a
+    vertex group - and the cutter is built from it (_cutter_from_loop): the faces the loop bounds, the smallest region
+    unless partFace picks one, made into a slab through the shell's thickness (measured by rays, or depthMm), walls on
+    the loop along the surface normal. The same gap and hinge then apply as for a cutter mesh. The reply's loop block
+    says which edges, the region, and the depth with its basis. A loop that bounds nothing is refused with its open ends.
 
     params:
       object (str)        required, a closed mesh
       cutter (str)        a closed mesh object covering the part to open: part = body inside it, body = the rest.
-                          Or plane {pointMm, normal}: the part is the side the normal points to
+                          Or plane {pointMm, normal}: the part is the side the normal points to. Or loop {edges, seam,
+                          vertexGroup, partFace, depthMm}: the line drawn on the surface round the part
       fit (str)           press, slide (default: a hinge turns, a lid comes off) or loose - DIAMETRAL clearance 0.0,
                           0.2, 0.4 mm for FDM PLA (press measured, slide and loose design starting points), used for
                           the seam and for the hinge's pin. Converted to per side (half): the seam gap and the gap
@@ -1627,8 +1787,14 @@ def op_print_openings(params):
     obj = get_object(take(params, "object", "name", required=True, kind=str), want_mesh=True)
     cutter_name = take(params, "cutter", default=None, kind=str)
     plane = params.get("plane")
-    if (cutter_name is None) == (plane is None):
-        raise MifOpError("give cutter (a closed mesh over the opening) or plane {pointMm, normal}, one of them. %s" % tail)
+    loop = params.get("loop")
+    if sum(x is not None for x in (cutter_name, plane, loop)) != 1:
+        raise MifOpError("give cutter (a closed mesh over the opening), plane {pointMm, normal} or loop {edges | seam | "
+                         "vertexGroup} (a line drawn on the surface), one of them. %s" % tail)
+    if loop is not None:
+        if not isinstance(loop, dict):
+            raise MifOpError("loop is {edges | seam | vertexGroup, partFace, depthMm}, not %r. %s" % (loop, tail))
+        _sub_keys(loop, _LOOP_KEYS, "print_openings loop", tail)
     fit = take_fit(params, "", tail)
     gap_explicit = take_float(params, "gapMm", default=None)
     if gap_explicit is not None and not 0.0 <= gap_explicit <= 50.0:
@@ -1649,7 +1815,7 @@ def op_print_openings(params):
         if cutter == obj:
             raise MifOpError("the cutter is the object itself. %s" % tail)
         _closed_or_refuse(cutter, tail)
-    else:
+    elif plane is not None:
         if not isinstance(plane, dict):
             raise MifOpError("plane is {pointMm, normal}, not %r. %s" % (plane, tail))
         _sub_keys(plane, _PLANE_KEYS, "print_openings plane", tail)
@@ -1695,8 +1861,16 @@ def op_print_openings(params):
     pts = [obj.matrix_world @ v.co for v in obj.data.vertices]
     lo, hi = _bounds(pts)
     temps = []
+    loop_report = None
     try:
-        if cutter is not None:
+        if loop is not None:
+            made, loop_report = _cutter_from_loop(obj, loop, gap, mpu, tail)
+            temps.append(made)
+            _closed_or_refuse(made, "The slab built from the loop is not closed - the region it bounds touches itself "
+                                    "at a vertex; name a simpler loop or use a cutter mesh. %s" % tail)
+            inner = _offset_copy(made, -half, "_mif_cut_in")
+            outer = _offset_copy(made, half, "_mif_cut_out")
+        elif cutter is not None:
             inner = _offset_copy(cutter, -half, "_mif_cut_in")
             outer = _offset_copy(cutter, half, "_mif_cut_out")
         else:
@@ -1812,9 +1986,376 @@ def op_print_openings(params):
                                                 "side; on the diameter is across a plug lid"}),
                    "hinge": hinge_fit_out if hs is not None else None},
            "swingDegrees": swing, "cutterKept": cutter is None or keep_cutter}
+    if loop_report is not None:
+        out["loop"] = loop_report
     if swing is not None:
         out["swingNote"] = ("turned in 5 degree steps about the hinge axis until the part met the body, the knuckles "
                             "aside: positive is the right-hand turn about fromMm -> toMm")
+    return out
+
+
+# ------------------------------------------------------------------------------------------------- moving parts
+
+PRINT_MOTION_PARAMS = ("parts", "others", "fit", "clearanceMm", "carryChildren")
+_MOTION_PART_KEYS = ("object", "pivot", "slide", "range", "steps")
+_MOTION_PIVOT_KEYS = ("fromMm", "toMm", "skipRadiusMm")
+_MOTION_SLIDE_KEYS = ("direction",)
+# DEFAULT FIT slide: a moving part must move, so the smallest fit that moves is the one its gaps are held to (as
+# print_openings). press is allowed here - a check, not a build - and then only contact fails.
+MOTION_DEFAULT_FIT = "slide"
+_MOTION_STEPS_DEFAULT = 25
+_MOTION_STEPS_MAX = 721
+_MOTION_PARTS_MAX = 32
+_MOTION_GAP_EPS_MM = 1e-6          # a gap within a nanometre of the fit passes (float noise, not a tight part)
+
+
+def _motion_geometry(obj, depsgraph):
+    """(world vertex positions, polygon vertex lists) of obj's EVALUATED mesh at its evaluated world transform - what
+    its modifiers, constraints and drivers make, which is what prints and what moves."""
+    ev = obj.evaluated_get(depsgraph)
+    mw = ev.matrix_world.copy()
+    me = ev.to_mesh()
+    try:
+        verts = [mw @ v.co for v in me.vertices]
+        polys = [tuple(p.vertices) for p in me.polygons]
+    finally:
+        ev.to_mesh_clear()
+    return verts, polys
+
+
+def _transform_record(obj):
+    rot = {"QUATERNION": tuple(obj.rotation_quaternion), "AXIS_ANGLE": tuple(obj.rotation_axis_angle)}.get(
+        obj.rotation_mode, tuple(obj.rotation_euler))
+    return (tuple(obj.location), rot, obj.rotation_mode, tuple(obj.scale),
+            tuple(tuple(r) for r in obj.matrix_world))
+
+
+def _parse_motion_part(raw, i, mpu, tail):
+    where = "parts[%d]" % i
+    if not isinstance(raw, dict):
+        raise MifOpError("%s is {object, pivot | slide, range, steps}, not %r. %s" % (where, raw, tail))
+    _sub_keys(raw, _MOTION_PART_KEYS, "print_motion " + where, tail)
+    name = take(raw, "object", required=True, kind=str)
+    obj = get_object(name)
+    pivot, slide = raw.get("pivot"), raw.get("slide")
+    if (pivot is None) == (slide is None):
+        raise MifOpError("%s ('%s') takes pivot {fromMm, toMm} (a hinge: range in degrees) or slide {direction} (range "
+                         "in mm), one of them. %s" % (where, name, tail))
+    spec = {"obj": obj, "where": where}
+    if pivot is not None:
+        if not isinstance(pivot, dict):
+            raise MifOpError("%s.pivot is {fromMm, toMm, skipRadiusMm}, not %r. %s" % (where, pivot, tail))
+        _sub_keys(pivot, _MOTION_PIVOT_KEYS, "print_motion %s.pivot" % where, tail)
+        p0 = _mm_point(pivot.get("fromMm"), where + ".pivot.fromMm", mpu, tail)
+        p1 = _mm_point(pivot.get("toMm"), where + ".pivot.toMm", mpu, tail)
+        if (p1 - p0).length * mpu < 1e-3:
+            raise MifOpError("%s.pivot fromMm and toMm are the same point - an axis needs two. %s" % (where, tail))
+        skip = take_float(pivot, "skipRadiusMm", default=0.0)
+        if not 0.0 <= skip <= 1e5:
+            raise MifOpError("%s.pivot.skipRadiusMm is 0 or more mm, not %r. %s" % (where, skip, tail))
+        spec.update(kind="pivot", p0=p0, u=(p1 - p0).normalized(), skip=skip / mpu, unit="degrees", lim=360.0)
+    else:
+        if not isinstance(slide, dict):
+            raise MifOpError("%s.slide is {direction}, not %r. %s" % (where, slide, tail))
+        _sub_keys(slide, _MOTION_SLIDE_KEYS, "print_motion %s.slide" % where, tail)
+        if slide.get("direction") is None:
+            raise MifOpError("%s.slide.direction is required: an axis word (+X) or [x, y, z]. %s" % (where, tail))
+        spec.update(kind="slide", u=parse_direction(slide.get("direction"), where + ".slide.direction", tail),
+                    skip=0.0, unit="mm", lim=1e5)
+    rng = raw.get("range")
+    if not isinstance(rng, (list, tuple)) or len(rng) != 2:
+        raise MifOpError("%s.range is [from, to] in %s from the pose the part is in now, swept in that order, not %r. "
+                         "%s" % (where, spec["unit"], rng, tail))
+    a, b = finite_floats(list(rng), where + ".range")
+    if a == b or abs(a) > spec["lim"] or abs(b) > spec["lim"]:
+        raise MifOpError("%s.range [%g, %g] must be two different values within +-%g %s. %s"
+                         % (where, a, b, spec["lim"], spec["unit"], tail))
+    steps = take_int(raw, "steps", default=_MOTION_STEPS_DEFAULT)
+    if not 2 <= steps <= _MOTION_STEPS_MAX:
+        raise MifOpError("%s.steps is the number of poses measured, both ends counted, 2 to %d, not %r. %s"
+                         % (where, _MOTION_STEPS_MAX, steps, tail))
+    spec.update(a=a, b=b, steps=steps)
+    return spec
+
+
+def _motion_matrix(spec, value, mpu):
+    if spec["kind"] == "pivot":
+        p0 = spec["p0"]
+        return Matrix.Translation(p0) @ Matrix.Rotation(math.radians(value), 4, spec["u"]) @ Matrix.Translation(-p0)
+    return Matrix.Translation(spec["u"] * (value / mpu))
+
+
+def _box_gap(ba, bb):
+    """The distance between two axis-aligned boxes ((lo, hi) each); 0 when they meet."""
+    d = [max(0.0, ba[0][k] - bb[1][k], bb[0][k] - ba[1][k]) for k in range(3)]
+    return math.sqrt(sum(x * x for x in d))
+
+
+def _sweep_part(spec, moving, others, per_side, mpu):
+    """Every pose of one part against every other: collisions, the gap, and which other it is to."""
+    from mathutils.bvhtree import BVHTree                  # noqa: PLC0415
+    from .ops_query import _inside_parity                  # noqa: PLC0415
+    rest_v, polys = moving
+    skip_r = spec["skip"]
+    p0 = spec.get("p0")
+    u = spec["u"]
+
+    def near_axis(w):
+        if skip_r <= 0.0:
+            return False
+        d = w - p0
+        return (d - u * d.dot(u)).length <= skip_r
+    other_keep = []
+    for o in others:
+        keep = [w for w in o["verts"] if not near_axis(w)]
+        other_keep.append(keep)
+    tol = 1e-6 / mpu
+    rows = []
+    n = spec["steps"]
+    for i in range(n):
+        value = spec["a"] + (spec["b"] - spec["a"]) * i / (n - 1)
+        m = _motion_matrix(spec, value, mpu)
+        mv = [m @ v for v in rest_v]
+        tree_m = BVHTree.FromPolygons(mv, polys)
+        box_m = _bounds(mv)
+        keep_m = [w for w in mv if not near_axis(w)]
+        m_centres = None
+        colliding = []
+        best, best_name = None, None
+        order = sorted(range(len(others)), key=lambda k: _box_gap(box_m, others[k]["box"]))
+        for k in order:
+            o = others[k]
+            bgap = _box_gap(box_m, o["box"])
+            hit = False
+            if bgap <= tol:
+                pairs = tree_m.overlap(o["tree"])
+                if pairs and skip_r > 0.0:
+                    if m_centres is None:
+                        m_centres = [sum((mv[j] for j in p), Vector()) / len(p) for p in polys]
+                    pairs = [(x, y) for x, y in pairs if not (near_axis(m_centres[x]) or near_axis(o["centres"][y]))]
+                if pairs:
+                    hit = True
+                elif keep_m and _inside_parity(o["tree"], keep_m[0], tol, o["box"]):
+                    hit = True                     # the part wholly inside the other: no face crosses
+                elif other_keep[k]:
+                    inner = [w for w in other_keep[k] if all(box_m[0][c] <= w[c] <= box_m[1][c] for c in range(3))]
+                    if inner and _inside_parity(tree_m, inner[0], tol, box_m):
+                        hit = True                 # the other wholly inside the part
+            if hit:
+                colliding.append(o["name"])
+                best, best_name = 0.0, (best_name if best == 0.0 else o["name"])
+                continue
+            if best is not None and bgap >= best:
+                continue                           # this one's box is farther than the nearest gap found
+            gap = None
+            for w in keep_m:
+                h = o["tree"].find_nearest(w) if gap is None else o["tree"].find_nearest(w, gap)
+                if h[0] is not None and (gap is None or h[3] < gap):
+                    gap = h[3]
+            reach = gap if gap is not None else None
+            for w in other_keep[k]:
+                if reach is not None and any(w[c] < box_m[0][c] - reach or w[c] > box_m[1][c] + reach
+                                             for c in range(3)):
+                    continue
+                h = tree_m.find_nearest(w) if gap is None else tree_m.find_nearest(w, gap)
+                if h[0] is not None and (gap is None or h[3] < gap):
+                    gap = h[3]
+                    reach = gap
+            if gap is not None and (best is None or gap < best):
+                best, best_name = gap, o["name"]
+        gap_mm = None if best is None else best * mpu
+        rows.append({"at": round(value, 4), "minGapMm": None if gap_mm is None else round(gap_mm, 4),
+                     "nearest": best_name, "colliding": colliding,
+                     "underFit": bool(colliding) or (gap_mm is not None
+                                                     and gap_mm < per_side - _MOTION_GAP_EPS_MM)})
+    return rows
+
+
+def _motion_verdict(spec, rows):
+    first = next((i for i, r in enumerate(rows) if r["colliding"]), None)
+    measured = [r for r in rows if r["minGapMm"] is not None]
+    low = min(measured, key=lambda r: r["minGapMm"]) if measured else None
+    under = [r for r in rows if r["underFit"]]
+    out = {"firstCollision": None if first is None else {
+               "at": rows[first]["at"], "with": rows[first]["colliding"],
+               "lastClearAt": rows[first - 1]["at"] if first > 0 else None},
+           "clearTo": rows[-1]["at"] if first is None else (rows[first - 1]["at"] if first > 0 else None),
+           "reachedEnd": first is None,
+           "minGapMm": None if low is None else low["minGapMm"], "minGapAt": None if low is None else low["at"],
+           "minGapWith": None if low is None else low["nearest"],
+           "firstUnderFitAt": under[0]["at"] if under else None, "underFitSteps": len(under)}
+    if first == 0:
+        out["locked"], out["lockedReason"] = True, ("in contact with %s at its starting pose (%g %s)"
+                                                    % (", ".join(rows[0]["colliding"]), rows[0]["at"], spec["unit"]))
+    elif first == 1:
+        out["locked"], out["lockedReason"] = True, ("meets %s within the first step (%g to %g %s)"
+                                                    % (", ".join(rows[1]["colliding"]), rows[0]["at"], rows[1]["at"],
+                                                       spec["unit"]))
+    else:
+        out["locked"], out["lockedReason"] = False, None
+    return out
+
+
+def op_print_motion(params):
+    """Sweep moving parts - a hinged lid, a lever, a slider - through their range and say where each one hits or binds.
+
+    WHY THIS EXISTS (2026-12-02). An AI-designed printable mechanism printed cleanly and did not work: every print check
+    here said whether a PART prints (print_wall_thickness, print_overhangs, mesh_quality printReady), none whether the
+    ASSEMBLY moves. print_openings measures the swing of the one part it has just cut, at 5 degree steps against one
+    body; this op takes parts that already exist, several at once, turning or sliding, and holds every step to the fit.
+    A new op rather than a key on one of those: each of them reads one object or builds one, and this reads a set of
+    objects and changes nothing.
+
+    METHOD. Each part's EVALUATED mesh (modifiers, constraints and drivers in force) is moved as a copy, in `steps` even
+    poses from range[0] to range[1] in that order - the objects themselves are never written, and every transform is read
+    back after (transformsReadBack). At each pose, against each other object: a collision is faces that cross (BVH
+    overlap) or one wholly inside the other (ray parity); otherwise the gap is the nearest any vertex of one comes to the
+    other's surface, both ways, in mm - a vertex sample, so an edge passing an edge can read a little wide. Other parts
+    stay at the pose they are in while one sweeps.
+
+    params:
+      parts [ {object, pivot | slide, range, steps} ]   1 to 32 moving parts:
+          object (str)     the part: a mesh, or any object whose mesh children move with it
+          pivot {fromMm, toMm, skipRadiusMm}   a hinge axis, mm from the world origin; range in DEGREES, positive the
+                           right-hand turn about fromMm -> toMm (print_openings' convention). skipRadiusMm leaves out
+                           faces and vertices within that radius of the axis - the pin and knuckles, which touch by design
+          slide {direction}   an axis word (+X) or [x, y, z]; range in MM along it
+          range [from, to]  relative to the pose the part is in now, swept in that order: give the pose it starts from
+                           first (a closed lid, 0)
+          steps (int)      poses measured, both ends counted, 2 to 721, default 25 (range [0, 180] at 181 is 1 degree)
+      others [str]       what the parts are tested against; default every visible mesh object that is not the part
+      fit (str)          press, slide (default) or loose - DIAMETRAL clearance 0.0, 0.2, 0.4 mm for FDM PLA (FITS_MM), held
+                         PER SIDE (half) against each gap: under it the step is underFit, the part will bind or fuse
+      clearanceMm (float)   overrides the fit: the per-side gap required, mm
+      carryChildren (bool)  default true: a part's mesh descendants move with it
+    replies fit {fit, basis, diameterMm, perSideMm}, parts [{object, moving (the objects that move), kind, axis, unit,
+    range, stepSize, steps [{at, minGapMm, nearest, colliding, underFit}], firstCollision {at, with, lastClearAt} | null,
+    clearTo, reachedEnd, minGapMm, minGapAt, minGapWith, firstUnderFitAt, underFitSteps, locked, lockedReason}],
+    allClear (no collision, no step under the fit, nothing locked), failures (one line per part that fails, naming it
+    and the angle or distance), transformsReadBack {objects, unchanged, changed}, mmPerUnit.
+    locked: in contact at the starting pose, or meeting something within the first step - the part cannot move.
+    """
+    reject_unknown(params, PRINT_MOTION_PARAMS, "print_motion")
+    tail = "NOTHING was measured."
+    mpu = mm_per_unit()
+    raw_parts = params.get("parts")
+    if not isinstance(raw_parts, (list, tuple)) or not raw_parts:
+        raise MifOpError("parts is a list of {object, pivot | slide, range, steps}, at least one. %s" % tail)
+    if len(raw_parts) > _MOTION_PARTS_MAX:
+        raise MifOpError("parts holds %d - at most %d per call. %s" % (len(raw_parts), _MOTION_PARTS_MAX, tail))
+    specs = [_parse_motion_part(p, i, mpu, tail) for i, p in enumerate(raw_parts)]
+    seen = {}
+    for s in specs:
+        if s["obj"].name in seen:
+            raise MifOpError("'%s' is in parts twice (%s and %s). %s" % (s["obj"].name, seen[s["obj"].name], s["where"],
+                                                                        tail))
+        seen[s["obj"].name] = s["where"]
+    fit = take_fit(params, "", tail)
+    explicit = take_float(params, "clearanceMm", default=None)
+    if explicit is not None and not 0.0 <= explicit <= 50.0:
+        raise MifOpError("clearanceMm (per side) is 0 to 50, not %r. %s" % (explicit, tail))
+    fit_name, per_side = resolve_fit(fit, explicit, MOTION_DEFAULT_FIT, "clearanceMm", tail)
+    carry = take_bool(params, "carryChildren", default=True)
+    raw_others = params.get("others")
+    if raw_others is not None:
+        if not isinstance(raw_others, (list, tuple)) or not raw_others or not all(isinstance(x, str) for x in raw_others):
+            raise MifOpError("others is a list of object names, at least one, not %r. %s" % (raw_others, tail))
+        other_objs = []
+        for nm in raw_others:
+            o = get_object(nm)
+            if o.type != "MESH":
+                raise MifOpError("others: '%s' is a %s - only meshes have a surface to meet. %s" % (nm, o.type, tail))
+            other_objs.append(o)
+    else:
+        other_objs = [o for o in bpy.context.view_layer.objects if o.type == "MESH" and o.visible_get()]
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    for s in specs:
+        objs = [s["obj"]] if s["obj"].type == "MESH" else []
+        if carry:
+            objs += [c for c in s["obj"].children_recursive if c.type == "MESH"]
+        if not objs:
+            raise MifOpError("%s '%s' is a %s with no mesh%s - nothing to move. %s"
+                             % (s["where"], s["obj"].name, s["obj"].type,
+                                " children" if carry else " (carryChildren is false)", tail))
+        s["moving"] = objs
+    involved = {}
+    for o in other_objs + [m for s in specs for m in s["moving"]]:
+        involved[o.name] = o
+    before = {nm: _transform_record(o) for nm, o in involved.items()}
+    geo, faces = {}, 0
+    from mathutils.bvhtree import BVHTree                  # noqa: PLC0415
+    for nm, o in involved.items():
+        verts, polys = _motion_geometry(o, depsgraph)
+        faces += len(polys)
+        if faces > _FACE_CAP:
+            raise MifOpError("the parts and what they are tested against hold over %d faces - name fewer in others. %s"
+                             % (_FACE_CAP, tail))
+        geo[nm] = (verts, polys)
+    for s in specs:
+        if not any(geo[m.name][1] for m in s["moving"]):
+            raise MifOpError("%s '%s' has no faces after its modifiers - nothing to collide. %s"
+                             % (s["where"], s["obj"].name, tail))
+    trees = {}
+    out_parts, failures = [], []
+    started = time.time()
+    for s in specs:
+        moving_names = {m.name for m in s["moving"]}
+        verts, polys = [], []
+        for m in s["moving"]:
+            mv, mp = geo[m.name]
+            off = len(verts)
+            verts += mv
+            polys += [tuple(j + off for j in p) for p in mp]
+        others = []
+        for o in other_objs:
+            if o.name in moving_names or not geo[o.name][1]:
+                continue
+            if o.name not in trees:
+                ov, op_ = geo[o.name]
+                trees[o.name] = {"name": o.name, "verts": ov, "tree": BVHTree.FromPolygons(ov, op_),
+                                 "box": _bounds(ov),
+                                 "centres": [sum((ov[j] for j in p), Vector()) / len(p) for p in op_]}
+            others.append(trees[o.name])
+        if not others:
+            raise MifOpError("%s '%s' has nothing to be tested against: others %s no mesh with faces besides the part. "
+                             "%s" % (s["where"], s["obj"].name, "holds" if raw_others is not None else
+                                     "(every visible mesh) has", tail))
+        rows = _sweep_part(s, (verts, polys), others, per_side, mpu)
+        row = {"object": s["obj"].name, "moving": sorted(moving_names), "kind": s["kind"], "unit": s["unit"],
+               "range": [s["a"], s["b"]], "stepSize": round((s["b"] - s["a"]) / (s["steps"] - 1), 6),
+               "against": [o["name"] for o in others]}
+        if s["kind"] == "pivot":
+            row["axis"] = {"fromMm": _r(s["p0"] * mpu), "direction": _r(s["u"], 6),
+                           "skipRadiusMm": round(s["skip"] * mpu, 6)}
+        else:
+            row["axis"] = {"direction": _r(s["u"], 6)}
+        row.update(_motion_verdict(s, rows))
+        row["steps"] = rows
+        out_parts.append(row)
+        u = s["unit"]
+        if row["locked"]:
+            failures.append("%s is locked: %s" % (row["object"], row["lockedReason"]))
+        elif row["firstCollision"] is not None:
+            fc = row["firstCollision"]
+            failures.append("%s hits %s at %g %s (clear to %g %s)" % (row["object"], ", ".join(fc["with"]), fc["at"], u,
+                                                                      fc["lastClearAt"], u))
+        if row["firstUnderFitAt"] is not None and not row["locked"]:
+            low = [r for r in rows if r["underFit"] and not r["colliding"]]
+            if low:
+                worst = min(low, key=lambda r: r["minGapMm"])
+                failures.append("%s is under the %s fit (%g mm per side) from %g %s: %g mm to %s at %g %s"
+                                % (row["object"], fit_name, per_side, low[0]["at"], u, worst["minGapMm"],
+                                   worst["nearest"], worst["at"], u))
+    # READ BACK: the sweep moved copies, never the objects; every transform is read again and compared
+    changed = [nm for nm, o in involved.items() if _transform_record(o) != before[nm]]
+    out = {"fit": {"fit": fit_name, "basis": FIT_BASIS.get(fit_name, FIT_BASIS["custom"]),
+                   "diameterMm": round(per_side * 2.0, 6), "perSideMm": round(per_side, 6)},
+           "parts": out_parts, "allClear": not failures, "failures": failures,
+           "transformsReadBack": {"objects": len(involved), "unchanged": not changed, "changed": changed},
+           "mmPerUnit": round(mpu, 6), "seconds": round(time.time() - started, 3),
+           "note": ("the gap is the nearest any vertex comes to the other surface, both ways (an edge passing an edge "
+                    "can read a little wide); underFit is a gap under the fit's per-side clearance, which binds or "
+                    "fuses in print")}
     return out
 
 
@@ -1949,4 +2490,5 @@ OPS = {
     "print_split": op_print_split,
     "print_mounts": op_print_mounts,
     "print_openings": op_print_openings,
+    "print_motion": op_print_motion,
 }

@@ -70,6 +70,20 @@ def _win_handle(pid):
     return k.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
 
 
+def _ps(pid, field):
+    """POSIX without /proc (macOS): one ps column for one pid, or None. ps is in every macOS and Linux base system."""
+    import subprocess
+    try:
+        out = subprocess.run(["ps", "-p", str(int(pid)), "-o", field + "="], capture_output=True, text=True, timeout=10,
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout.strip()
+        return out or None
+    except (OSError, subprocess.SubprocessError, TypeError, ValueError):
+        return None
+
+
+_HAS_PROC = os.path.isdir("/proc/self")
+
+
 def pid_alive(pid):
     if not pid:
         return False
@@ -108,8 +122,12 @@ def pid_image(pid):
         finally:
             k.CloseHandle.argtypes = [ctypes.c_void_p]
             k.CloseHandle(h)
+    if not _pid_int(pid):
+        return None
+    if not _HAS_PROC:
+        return _ps(pid, "comm")         # macOS: comm is the executable's full path
     try:
-        return os.readlink("/proc/%d/exe" % _pid_int(pid)) if _pid_int(pid) else None
+        return os.readlink("/proc/%d/exe" % _pid_int(pid))
     except (OSError, TypeError, ValueError):
         return None
 
@@ -140,6 +158,8 @@ def pid_cmdline(pid):
         finally:
             ctypes.windll.kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
             ctypes.windll.kernel32.CloseHandle(h)
+    if _pid_int(pid) and not _HAS_PROC:
+        return _ps(pid, "command")
     try:
         if not _pid_int(pid):
             return None
@@ -156,6 +176,14 @@ def _all_pids():
         if not ctypes.WinDLL("psapi").EnumProcesses(arr, ctypes.sizeof(arr), ctypes.byref(got)):
             return []
         return [arr[i] for i in range(got.value // ctypes.sizeof(ctypes.c_ulong))]
+    if not _HAS_PROC:
+        import subprocess
+        try:
+            text = subprocess.run(["ps", "-axo", "pid="], capture_output=True, text=True, timeout=10,
+                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
+            return [int(x) for x in text.split() if x.isdigit()]
+        except (OSError, subprocess.SubprocessError):
+            return []
     try:
         return [int(n) for n in os.listdir("/proc") if n.isdigit()]
     except OSError:
@@ -193,9 +221,13 @@ def unity_processes():
 
 
 def _port_holder(port):
-    """Who is listening on a port, by measurement: {pid, image}, or None."""
+    """Who is listening on a port, by measurement: {pid, image}, or None. Outside Windows from mif_credentials.listening_owner
+    (/proc/net on Linux, lsof on macOS); pid None there means another user's process, with its uid."""
     if not _IS_WIN:
-        return None
+        own = _CRED.listening_owner(int(port)) if _CRED is not None else None
+        if not own or (own.get("pid") is None and own.get("uid") is None):
+            return None
+        return {"pid": own.get("pid"), "uid": own.get("uid"), "image": os.path.basename(pid_image(own["pid"]) or "?") if own.get("pid") else None}
     import subprocess
     try:
         text = subprocess.run(["netstat", "-ano", "-p", "TCP"], capture_output=True, text=True, timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
@@ -485,8 +517,23 @@ def untested_unity(version):
     _refuse_old_unity answers."""
     if not version or version in TESTED_UNITY or _older_than_supported(version):
         return None
-    return {"unity": version, "tested": list(TESTED_UNITY),
-            "note": "Unity %s is not one of the versions MifBridge's suites run. The bridge keeps working on it; what differs from the tested versions has not been measured." % version}
+    out = {"unity": version, "tested": list(TESTED_UNITY),
+           "note": "Unity %s is not one of the versions MifBridge's suites run. The bridge keeps working on it; what differs from the tested versions has not been measured." % version}
+    stream = ".".join(str(version).split(".")[:2])
+    if stream in NOT_CLAIMED_UNITY:
+        out["notClaimed"] = stream
+        out["note"] += " " + NOT_CLAIMED_UNITY[stream]
+    return out
+
+
+# Streams MifBridge has decided not to claim. Named, so a
+# person on one is told it is a decision and not a gap waiting to be filled. They keep working, as every untested version does.
+NOT_CLAIMED_UNITY = {
+    "2023.1": "2023.1 is a Tech stream Unity no longer supports, and MifBridge does not claim it.",
+    "2023.2": "2023.2 is a Tech stream Unity no longer supports, and MifBridge does not claim it.",
+    "6000.1": "6000.1 is a Unity 6 update release that 6000.3 and newer replace, and MifBridge does not claim it; move to a tested 6000.x.",
+    "6000.2": "6000.2 is a Unity 6 update release that 6000.3 and newer replace, and MifBridge does not claim it; move to a tested 6000.x.",
+}
 
 
 def _refuse_old_unity(out, project):
@@ -592,9 +639,21 @@ def _log_is_this_runs(log, pid):
         return False
 
 
+def _etime_seconds(text):
+    """ps's etime, [[dd-]hh:]mm:ss, in seconds; None when it is not that."""
+    try:
+        days, _, rest = text.strip().rpartition("-")
+        parts = [int(x) for x in rest.split(":")]
+        while len(parts) < 3:
+            parts.insert(0, 0)
+        return float((int(days) if days else 0) * 86400 + parts[0] * 3600 + parts[1] * 60 + parts[2])
+    except (AttributeError, ValueError):
+        return None
+
+
 def _process_age(pid):
     if not _IS_WIN:
-        return None
+        return _etime_seconds(_ps(pid, "etime") or "")
     k = ctypes.windll.kernel32
     h = _win_handle(pid)
     if not h:
@@ -832,14 +891,53 @@ def uy_wait_idle(timeoutSeconds: float = 60, settleSeconds: float = 3.0) -> dict
     return dict(last or {}, ok=False, timedOut=True, error="not settled after %s s." % timeoutSeconds)
 
 
+# THE NAMES AN AGENT ALREADY HOLDS ARE ACCEPTED (2026-12-03, a benchmark run). A tool is uy_create_gameobject to
+# find_tools and mif_call, but its endpoint is create_gameobject to uy_describe_endpoint and inside uy_batch, and a
+# batch entry is {endpoint, args} here where bl_batch takes {tool, params}. Every run that crossed between the two forms
+# was refused ("not an endpoint", "unrecognised key params") and asked again. The tool's name is its endpoint's name with
+# the prefix, so the prefix is taken off, and the other backends' entry keys are read as this one's - only where the
+# entry does not already carry this backend's own key, so nothing an entry says is overridden.
+def _endpoint_name(name):
+    return name[3:] if isinstance(name, str) and name.startswith("uy_") else name
+
+
+def _batch_calls(calls):
+    if not isinstance(calls, list):
+        return calls
+    out = []
+    for c in calls:
+        if isinstance(c, dict):
+            c = dict(c)
+            for theirs, ours in (("tool", "endpoint"), ("op", "endpoint"), ("params", "args")):
+                if theirs in c and ours not in c:
+                    c[ours] = c.pop(theirs)
+            if "endpoint" in c:
+                c["endpoint"] = _endpoint_name(c["endpoint"])
+        out.append(c)
+    return out
+
+
 def uy_self_audit(includeEndpointDetails: bool = None) -> dict:
-    "The bridge inside the editor: its version, Unity version, write mode and scratch limits, journal path, and every endpoint's safety row. Read only."
-    return _unity("self_audit", includeEndpointDetails=includeEndpointDetails)
+    "The bridge inside the editor: its version, Unity version, write mode and scratch limits, journal path, and endpoint counts by access. includeEndpointDetails false lists every endpoint's name, access and scope; true gives each full row. Read only."
+    out = _unity("self_audit", includeEndpointDetails=includeEndpointDetails)
+    # THE ENDPOINT LIST IS ASKED FOR, NOT SENT BY DEFAULT (2026-12-03, a benchmark run): every endpoint's row came back
+    # on a plain audit, 48,301 characters that the rest of the run re-read on each of 18 later requests. The counts say
+    # what is there; find_tools finds a tool by its job and uy_describe_endpoint gives one endpoint's shape.
+    if includeEndpointDetails is None and isinstance(out, dict) and isinstance(out.get("endpoints"), list):
+        rows = out.pop("endpoints")
+        by = {}
+        for r in rows:
+            acc = (r.get("access") if isinstance(r, dict) else None) or "?"
+            by[acc] = by.get(acc, 0) + 1
+        out["endpointsByAccess"] = by
+        out["endpointsNote"] = ("%d endpoints, not listed: includeEndpointDetails=false lists names, access and scope; "
+                                "find_tools('unity <job>') finds a tool by what it does; uy_describe_endpoint(name) gives one shape." % len(rows))
+    return out
 
 
 def uy_describe_endpoint(endpoint: str) -> dict:
     "One editor endpoint's parameters with types, what it returns, and its safety row. Ask this rather than guess a shape. Read only."
-    return _unity("describe_endpoint", endpoint=endpoint)
+    return _unity("describe_endpoint", endpoint=_endpoint_name(endpoint))
 
 
 def uy_request_status(requestId: str, includeResult: bool = None) -> dict:
@@ -3149,16 +3247,16 @@ def uy_set_selection(targets: list) -> dict:
 
 def uy_batch(calls: list, onError: str = None) -> dict:
     "Many calls, one hop, one undo group, one request id, each checked before the first runs: [{endpoint, args}], endpoint names as in uy_describe_endpoint. A later call can use an earlier reply: '$0.object.id'. onError rollback (default, undoable calls only), stop or continue. ok means every call was ok."
-    return _unity("batch", calls=calls, onError=onError)
+    return _unity("batch", calls=_batch_calls(calls), onError=onError)
 
 
 def uy_batch_read(calls: list, stopOnError: bool = None) -> dict:
     "Many read calls in one round trip: [{endpoint, args}]. Only read rows are admitted, so it works in read mode. ok means every call was ok."
-    return _unity("batch_read", calls=calls, stopOnError=stopOnError)
+    return _unity("batch_read", calls=_batch_calls(calls), stopOnError=stopOnError)
 
 
 def uy_run_csharp(code: str) -> dict:
-    "Off by default: needs MIF_BRIDGE_ALLOW_RUN_CSHARP=1 at editor launch and write mode full. Compiles a method body and runs it on the editor's main thread."
+    "Needs write mode full; on by default, and MIF_BRIDGE_ALLOW_RUN_CSHARP=0 at editor launch switches it off. Compiles a method body and runs it on the editor's main thread; return a value to read it. Prefer a typed uy_ tool where one exists: those check their input and read the result back."
     return _unity("run_csharp", code=code)
 
 
@@ -3544,6 +3642,48 @@ def _send_materials(name, asset, rows):
     return report, "; ".join(problems) or None
 
 
+
+def _unity_root_expected(row):
+    """The root transform Unity should give one object whose transform the unity profile kept: its rotation turned by
+    the basis change C = (-x, z, -y) (C R C^T, a proper rotation though C mirrors) as a quaternion [x, y, z, w], and its
+    scale with Blender's y and z swapped. rotation is None, with the reason in why, for a mode with no Euler to read."""
+    import math
+    sx, sy, sz = [float(v) for v in (row.get("scale") or [1, 1, 1])]
+    out = {"scale": [round(sx, 6), round(sz, 6), round(sy, 6)]}
+    mode = str(row.get("rotationMode") or "XYZ")
+    eul = row.get("rotationEulerRad")
+    if len(mode) != 3 or set(mode) != set("XYZ") or not isinstance(eul, list) or len(eul) != 3:
+        return dict(out, rotation=None, why="rotation mode %s carries no Euler to judge the root's turn by" % mode)
+
+    def axis(i, a):
+        c, s = math.cos(a), math.sin(a)
+        return [[1, 0, 0], [0, c, -s], [0, s, c]] if i == 0 else (
+            [[c, 0, s], [0, 1, 0], [-s, 0, c]] if i == 1 else [[c, -s, 0], [s, c, 0], [0, 0, 1]])
+
+    def mul(a, b):
+        return [[sum(a[i][k] * b[k][j] for k in range(3)) for j in range(3)] for i in range(3)]
+    r = [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
+    for ch in mode:                           # Blender's 'XYZ' applies X first: R = Rz Ry Rx
+        i = "XYZ".index(ch)
+        r = mul(axis(i, float(eul[i])), r)
+    c = [[-1, 0, 0], [0, 0, 1], [0, -1, 0]]
+    ct = [[c[j][i] for j in range(3)] for i in range(3)]
+    m = mul(mul(c, r), ct)
+    tr = m[0][0] + m[1][1] + m[2][2]
+    if tr > 0:
+        k = math.sqrt(tr + 1.0) * 2
+        q = [(m[2][1] - m[1][2]) / k, (m[0][2] - m[2][0]) / k, (m[1][0] - m[0][1]) / k, 0.25 * k]
+    elif m[0][0] > m[1][1] and m[0][0] > m[2][2]:
+        k = math.sqrt(1.0 + m[0][0] - m[1][1] - m[2][2]) * 2
+        q = [0.25 * k, (m[0][1] + m[1][0]) / k, (m[0][2] + m[2][0]) / k, (m[2][1] - m[1][2]) / k]
+    elif m[1][1] > m[2][2]:
+        k = math.sqrt(1.0 + m[1][1] - m[0][0] - m[2][2]) * 2
+        q = [(m[0][1] + m[1][0]) / k, 0.25 * k, (m[1][2] + m[2][1]) / k, (m[0][2] - m[2][0]) / k]
+    else:
+        k = math.sqrt(1.0 + m[2][2] - m[0][0] - m[1][1]) * 2
+        q = [(m[0][2] + m[2][0]) / k, (m[1][2] + m[2][1]) / k, 0.25 * k, (m[1][0] - m[0][1]) / k]
+    return dict(out, rotation=[round(v, 6) for v in q])
+
 def mif_send_to_unity(objects: list, name: str = None, textures: bool = True) -> dict:
     "Blender to Unity in one call: the named Blender objects are exported with profile unity into Assets/_Mif/<name>/ of the pinned project, with their textures and .meta files, the editor refreshes, a URP Lit material per slot is made from the maps (cut-outs clipped, translucent ones transparent, both faces where Blender draws both) and the model's slots remapped to them, and the import is read back: root rotation 0 and scale 1, the remap, and the mesh's height against Blender's. Blender and Unity must share a disk."
     tail = "NOTHING was written."
@@ -3610,8 +3750,30 @@ def mif_send_to_unity(objects: list, name: str = None, textures: bool = True) ->
     rot, scale = uy_get_property(target, "m_LocalRotation"), uy_get_property(target, "m_LocalScale")
     back = {"rotation": rot.get("value"), "scale": scale.get("value")}
     problems = []
+    # A KEPT TRANSFORM IS THE ROOT'S (rt15, 2026-12-03). One object sent alone becomes the model's root, and the unity
+    # profile keeps its transform on purpose (bl_export_mesh transformsKept: Unity applies it once). This check demanded
+    # an identity root anyway, so a turned or scaled object imported RIGHT and the send said ok:false. Measured on
+    # 6000.3.6f1: a Blender yaw of +30 and z scale 1.5 import as a root turned -30 about Y with scale (1, 1.5, 1) - the
+    # basis change C = (-x, z, -y) applied to the object's own transform. The root is now held to that.
+    want = None
+    kept = sent.get("transformsKept") or []
+    if len(out["exported"]) == 1 and out["exported"][0] in kept:
+        row = next((o for o in sent.get("exported") or [] if o.get("name") == out["exported"][0]), {})
+        want = _unity_root_expected(row)
+        back["keptTransform"] = want
     if rot.get("ok") is False or scale.get("ok") is False:
         problems.append("the imported root could not be read: %s" % (rot.get("error") or scale.get("error")))
+    elif want is not None:
+        q, s = back["rotation"] or {}, back["scale"] or {}
+        if want.get("rotation") is None:
+            back["rotationNotJudged"] = want.get("why")
+        else:
+            wq, gq = want["rotation"], [float(q.get(k, 9)) for k in "xyzw"]
+            if min(max(abs(a - b) for a, b in zip(wq, gq)), max(abs(a + b) for a, b in zip(wq, gq))) > 1e-3:
+                problems.append("the root's rotation is %s, not the object's own turned into Unity's axes %s"
+                                % (q, [round(v, 5) for v in wq]))
+        if any(abs(float(s.get(k, 9)) - w) > 1e-4 for k, w in zip("xyz", want["scale"])):
+            problems.append("the root's scale is %s, not the object's own in Unity's axes %s" % (s, want["scale"]))
     else:
         q, s = back["rotation"] or {}, back["scale"] or {}
         if any(abs(float(q.get(k, 9))) > 1e-3 for k in "xyz") or abs(abs(float(q.get("w", 9))) - 1) > 1e-3:

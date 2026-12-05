@@ -2,7 +2,8 @@
 """One Blender object to a Studio mesh preview in one call (mif_preview_in_roblox).
 
 Blender side: MifBlender's read_mesh_data (WORLD space, UVs per face corner) - no run_python. This side: each polygon fanned
-into triangles, positions to Roblox axes (Blender X, Y, Z with Z up is Roblox X, -Z, Y... written as (x, z, -y)), V flipped, a flat normal per triangle, then rbx_mesh_preview, and the counts and
+into triangles, positions to Roblox axes (Blender (x, y, z) is Roblox (-x, z, y): the map Studio's own FBX import applies,
+the internal notes, so Blender's front, -Y, is Roblox's front, -Z; measured on this route in RB3255), V flipped, a flat normal per triangle, then rbx_mesh_preview, and the counts and
 span compared. Blender metres are studs (RB45).
 
 NEVER RAISE.
@@ -20,7 +21,7 @@ def arrays_from_mesh_file(data, uv_layer=None):
     """(vertices, triangles, corner_uvs, corner_normals) in Roblox axes from a mifbridge.mesh/1 file's dict."""
     verts = []
     for x, y, z in data["vertices"]:
-        verts += [x, z, -y]
+        verts += [-x, z, y]      # NOT (x, z, -y): that turned a model to face +Z, the back of a Roblox model (RB3255)
     uvs_all = data.get("uvs") or {}
     layer = uvs_all.get(uv_layer) if uv_layer else (next(iter(uvs_all.values())) if uvs_all else None)
     tris, cuv, cn = [], [], []
@@ -55,7 +56,7 @@ def preview(blender_call, rbx_mesh_preview, obj, name=None, parent="Workspace.Mi
         span = None
         if b.get("min") and b.get("max"):
             mn, mx = b["min"], b["max"]
-            span = [mx[0] - mn[0], mx[2] - mn[2], mx[1] - mn[1]]          # Roblox X, Y, Z
+            span = [mx[0] - mn[0], mx[2] - mn[2], mx[1] - mn[1]]          # Roblox X, Y, Z (a size: sign-free)
         res = rbx_mesh_preview(verts, tris, name=name or obj, parent=parent, position=position, corner_uvs=cuv,
                                corner_normals=cn)
         out = {"ok": bool(res.get("ok")), "object": obj, "blender": {"vertices": data.get("vertexCount"),

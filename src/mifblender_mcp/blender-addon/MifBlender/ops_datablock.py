@@ -15,8 +15,8 @@ import re
 
 import bpy
 
-from .ops_common import (MifOpError, get_object, limit_rows, reject_unknown, select_only, selection_restore,
-                         selection_snapshot, take, take_bool, take_int)
+from .ops_common import (MifOpError, _rna_json, get_object, limit_rows, reject_unknown, rna_same, select_only,
+                         selection_restore, selection_snapshot, take, take_bool, take_int)
 
 # KIND -> the bpy.data collection it lives in. Bones are renamed through their armature (batch_rename armature).
 _KINDS = {
@@ -430,8 +430,10 @@ def op_batch_rename(params):
 
 # --------------------------------------------------------------------------------------------- manage_external_data
 
-_EXT_KEYS = ("action", "directory", "method", "kinds", "missingOnly", "limit")
-_EXT_ACTIONS = ("REPORT", "PACK_ALL", "UNPACK", "MAKE_RELATIVE", "MAKE_ABSOLUTE", "FIND_MISSING")
+_EXT_KEYS = ("action", "directory", "method", "kinds", "missingOnly", "limit", "names")
+_EXT_ACTIONS = ("REPORT", "PACK", "PACK_ALL", "UNPACK", "MAKE_RELATIVE", "MAKE_ABSOLUTE", "FIND_MISSING")
+# What ID.pack() / ID.unpack(method) exist on (measured 3.6.23 and 5.3.0: Image, Sound, VectorFont; Volume has neither)
+_PACKABLE = ("IMAGE", "SOUND", "FONT")
 _UNPACK_METHODS = ("USE_LOCAL", "WRITE_LOCAL", "USE_ORIGINAL", "WRITE_ORIGINAL")
 _EXT_KINDS = {"IMAGE": "images", "SOUND": "sounds", "FONT": "fonts", "MOVIECLIP": "movieclips",
               "CACHE_FILE": "cache_files", "LIBRARY": "libraries", "VOLUME": "volumes"}
@@ -468,15 +470,42 @@ def _summary(rows):
             "absolute": sum(1 for r in rows if not r["relative"]), "relative": sum(r["relative"] for r in rows)}
 
 
+def _named_blocks(raw, tail):
+    """names ['IMAGE:Wood', 'SOUND:Hit', ...] -> [(kind, block)], each resolved before anything changes."""
+    if not isinstance(raw, list) or not raw or not all(isinstance(n, str) for n in raw):
+        raise MifOpError("names is a list of 'KIND:Name' strings, KIND one of %s (e.g. ['IMAGE:Wood']). %s"
+                         % (", ".join(_PACKABLE), tail))
+    out = []
+    for item in dict.fromkeys(raw):
+        kind, sep, name = item.partition(":")
+        kind = kind.strip().upper()
+        if not sep or kind not in _PACKABLE or not name:
+            raise MifOpError("%r is not 'KIND:Name' with KIND one of %s - the kinds Blender can pack one at a time. %s"
+                             % (item, ", ".join(_PACKABLE), tail))
+        block = getattr(bpy.data, _EXT_KINDS[kind]).get(name)
+        if block is None:
+            raise MifOpError("no %s datablock is called %r. %s" % (kind.lower(), name, tail))
+        out.append((kind, block))
+    return out
+
+
 def op_manage_external_data(params):
-    """File > External Data as one op: REPORT every external path, PACK_ALL, UNPACK, MAKE_RELATIVE, MAKE_ABSOLUTE,
+    """File > External Data as one op: REPORT every external path, PACK, PACK_ALL, UNPACK, MAKE_RELATIVE, MAKE_ABSOLUTE,
     FIND_MISSING - with the counts before and after.
+
+    ONE DATABLOCK AT A TIME (2026-12-02): PACK_ALL and UNPACK acted on the whole file, so one image, font or sound could
+    not be packed alone. names ['IMAGE:Wood', 'FONT:Title', 'SOUND:Hit'] on PACK packs those and on UNPACK unpacks those
+    (each through the datablock's own pack() / unpack(method)), every other file left as it was; the reply's changed
+    rows are read back from the datablocks after the call.
 
     WHY. A .blend handed to another machine or a render farm opens with pink textures, and nothing said so: save_file had
     no pack or relative option and only list_images reported `packed`, for images alone.
 
     params:
-      action (str)          REPORT (default) | PACK_ALL | UNPACK | MAKE_RELATIVE | MAKE_ABSOLUTE | FIND_MISSING
+      action (str)          REPORT (default) | PACK (names required) | PACK_ALL | UNPACK | MAKE_RELATIVE |
+                            MAKE_ABSOLUTE | FIND_MISSING
+      names (list)          PACK and UNPACK: only these, as 'KIND:Name' (KIND IMAGE, SOUND or FONT); UNPACK without
+                            names unpacks every packed file
       method (str)          UNPACK: USE_LOCAL | WRITE_LOCAL (default: //textures/ beside the .blend, existing files
                             kept) | USE_ORIGINAL | WRITE_ORIGINAL
       directory (str)       FIND_MISSING: the folder tree searched by file name
@@ -507,8 +536,46 @@ def op_manage_external_data(params):
     for key, owner in (("method", "UNPACK"), ("directory", "FIND_MISSING")):
         if params.get(key) is not None and action != owner:
             raise MifOpError("%s is %s's. %s" % (key, owner, tail))
+    named = None
+    if params.get("names") is not None:
+        if action not in ("PACK", "UNPACK"):
+            raise MifOpError("names picks the datablocks PACK or UNPACK acts on; %s takes none%s. %s"
+                             % (action, " (PACK names them)" if action == "PACK_ALL" else "", tail))
+        named = _named_blocks(params.get("names"), tail)
+    elif action == "PACK":
+        raise MifOpError("PACK packs the datablocks in names (['IMAGE:Wood']); PACK_ALL packs every file. %s" % tail)
     try:
-        if action == "PACK_ALL":
+        if action == "PACK":
+            rows = {(r["kind"], r["name"]): r for r in before}
+            for kind, block in named:
+                r = rows.get((kind, block.name))
+                if r is None:
+                    raise MifOpError("%s %r reads no file (generated, or no path), so there is nothing to pack. %s"
+                                     % (kind.lower(), block.name, tail))
+                if not r["packed"] and not r["exists"]:
+                    raise MifOpError("%s %r: its file %s is missing, so it cannot be packed. %s"
+                                     % (kind.lower(), block.name, r["absolutePath"], tail))
+            already = []
+            for kind, block in named:
+                if rows[(kind, block.name)]["packed"]:
+                    already.append("%s:%s" % (kind, block.name))
+                    continue
+                block.pack()
+            detail["names"] = ["%s:%s" % (k, b.name) for k, b in named]
+            if already:
+                detail["alreadyPacked"] = already
+        elif action == "UNPACK" and named is not None:
+            method = str(take(params, "method", default="WRITE_LOCAL", kind=str)).upper()
+            if method not in _UNPACK_METHODS:
+                raise MifOpError("method must be one of %s, got %r. %s" % (", ".join(_UNPACK_METHODS), method, tail))
+            detail["method"] = method
+            loose = [b.name for _k, b in named if not (getattr(b, "packed_file", None) or getattr(b, "packed_files", None))]
+            if loose:
+                raise MifOpError("not packed, so there is nothing to unpack: %s. %s" % (", ".join(loose), tail))
+            for _kind, block in named:
+                block.unpack(method=method)
+            detail["names"] = ["%s:%s" % (k, b.name) for k, b in named]
+        elif action == "PACK_ALL":
             # NATIVE, per file: Blender's file.pack_all stops at the first missing file and packs nothing after it
             # ("Unable to pack file, source path ... not found", measured on 5.0.1) - one lost texture would keep every
             # present one unpacked. Each present file is packed; each missing one is listed.
@@ -891,6 +958,7 @@ def op_list_library_assets(params):
                     bpy.data.libraries.remove(lib)
                 except (ReferenceError, RuntimeError):
                     pass
+    read_assets = len(rows)
     if want_cat is not None:
         p = "/".join(x for x in want_cat.split("/") if x)
         rows = [r for r in rows if r["catalog"] and (r["catalog"] == p or r["catalog"].startswith(p + "/"))]
@@ -904,8 +972,15 @@ def op_list_library_assets(params):
            "offset": offset, "returned": len(page), "truncated": offset + len(page) < len(rows), "assets": page}
     if take_bool(params, "catalogs", default=True):
         out["catalogs"] = sorted(set(cats.values()))
-    if not files:
-        out["warning"] = "no .blend file under %s - nothing was listed" % root
+    # A SCAN OF NO FILE IS REFUSED: no .blend under the root, or none that
+    # would read, used to answer total 0 with a warning - the same zero as a library whose files hold no asset.
+    from .ops_common import empty_listing        # noqa: PLC0415 - the list ops' empty-result rule
+    unscanned = None if out["filesScanned"] else (
+        "none of the %d .blend file(s) under %s would read (%s)" % (len(files), root, unreadable[:3]) if files
+        else "no .blend file under %s" % root)
+    out.update(empty_listing("assets", len(rows), read_assets, refuse_unscanned=unscanned,
+                             filters={"kinds": params.get("kinds"), "catalog": want_cat, "tag": want_tag,
+                                      "name": want_name}))
     return out
 
 
@@ -946,6 +1021,22 @@ def _apply_settings(props, settings, tail):
         have = sorted(p.identifier for p in props.bl_rna.properties if not p.is_readonly and p.identifier != "rna_type")
         raise MifOpError("settings has key(s) this exporter does not take: %s. It takes: %s. %s"
                          % (", ".join(bad), ", ".join(have[:80]), tail))
+
+
+def _exporter_read_back(props, fpath, settings):
+    """The settled read-back of an ADD or EDIT: the path and every setting written, read again off the
+    exporter's properties. An exporter property can clamp (a scale) or re-case an enum, and the reply said only the
+    path before."""
+    wanted = dict(settings or {})
+    if fpath is not None:
+        wanted["filepath"] = fpath
+    differs = {}
+    for k, v in wanted.items():
+        got = _rna_json(getattr(props, k, None))
+        if not rna_same(got, _rna_json(v)):
+            differs[k] = {"sent": _rna_json(v), "read": got}
+    return {"settings": len(wanted), "values": {k: _rna_json(getattr(props, k, None)) for k in wanted},
+            "matches": not differs, "differs": differs or None}
 
 
 def op_set_collection_exporter(params):
@@ -1020,7 +1111,12 @@ def op_set_collection_exporter(params):
             with bpy.context.temp_override(collection=coll):
                 bpy.ops.collection.exporter_remove(index=n0)
             raise
-        return {"action": action, "collection": coll.name, "exporter": _exporter_rows(coll)[n0]}
+        out = {"action": action, "collection": coll.name, "exporter": _exporter_rows(coll)[n0],
+               "readBack": _exporter_read_back(ex.export_properties, fpath, settings)}
+        if not out["readBack"]["matches"]:
+            out["warnings"] = ["setting(s) %s read back different from what was sent - see readBack.differs"
+                               % ", ".join(sorted(out["readBack"]["differs"]))]
+        return out
     index = take_int(params, "index", default=None)
     if action in ("EDIT", "REMOVE") or (action == "EXPORT" and targets is None):
         n = len(coll.exporters)
@@ -1054,13 +1150,27 @@ def op_set_collection_exporter(params):
                 except (TypeError, ValueError, AttributeError):
                     pass
             raise
-        return {"action": action, "collection": c.name, "exporter": _exporter_rows(c)[i]}
+        out = {"action": action, "collection": c.name, "exporter": _exporter_rows(c)[i],
+               "readBack": _exporter_read_back(props, fpath, settings)}
+        if not out["readBack"]["matches"]:
+            out["warnings"] = ["setting(s) %s read back different from what was sent - see readBack.differs"
+                               % ", ".join(sorted(out["readBack"]["differs"]))]
+        return out
     if action == "REMOVE":
         c, i = targets[0]
-        row = _exporter_rows(c)[i]
+        rows_before = _exporter_rows(c)
+        row = rows_before[i]
         with bpy.context.temp_override(collection=c):
             bpy.ops.collection.exporter_remove(index=i)
-        return {"action": action, "collection": c.name, "removed": row, "remaining": len(c.exporters)}
+        # READ BACK: one fewer, and the others still there in order (the operator takes an index, and a wrong one would
+        # remove a neighbour without a word)
+        left = [(r["handler"], r["filepath"]) for r in _exporter_rows(c)]
+        expect = [(r["handler"], r["filepath"]) for k, r in enumerate(rows_before) if k != i]
+        if left != expect:
+            raise MifOpError("exporter_remove(index=%d) on '%s' left %s, not %s. Check the collection's exporters."
+                             % (i, c.name, left, expect))
+        return {"action": action, "collection": c.name, "removed": row, "remaining": len(c.exporters),
+                "readBack": {"exporters": len(left), "matches": True}}
     # EXPORT
     if not targets:
         raise MifOpError("no collection in this file has an exporter. %s" % tail)

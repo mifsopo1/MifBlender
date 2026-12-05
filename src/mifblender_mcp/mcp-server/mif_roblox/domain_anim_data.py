@@ -3354,3 +3354,6 @@ def rbx_place_save(confirm: bool = False, use_builtin_mcp: bool = False, wait_se
 
 
 __all__ = sorted(n for n in list(globals()) if n.startswith("rbx_"))
+
+
+T._join_late(__all__, globals())

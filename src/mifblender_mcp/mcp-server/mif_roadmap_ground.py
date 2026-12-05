@@ -122,10 +122,30 @@ def _negate(atoms, complete):
     return None          # opaque: the arm's condition cannot be attributed
 
 
+def _is_fail(line):
+    """Does this line refuse the call: a Fail(...), or MifRefuseEngine(...) - the engine-version refusal (MifBridgeUE4Compat.h)
+    that calls Fail with a message built at run time, so its own TEXT pieces carry the endpoint and what it needs. Most of
+    4.27's refusals are MifRefuseEngine under !MIF_ENGINE_AT_LEAST(5, 0); read as Fail( only, none of them was seen."""
+    return "Fail(" in line or "MifRefuseEngine(" in line
+
+
 def _fail_message(lines, i):
     """The message a Fail( on line i passes: its TEXT("...") pieces, joined, up to the parenthesis that closes the call
-    (at most 8 lines) - never the next statement's text."""
+    (at most 8 lines) - never the next statement's text. A MifRefuseEngine(Out, TEXT(endpoint), TEXT(needs)) reads as the
+    words it sends: "<endpoint> is not available on this engine: it is built on <needs>, ..."."""
     text = "\n".join(lines[i:i + 8])
+    refuse = text.find("MifRefuseEngine(")
+    plain = text.find("Fail(")
+    if refuse >= 0 and (plain < 0 or refuse < plain):
+        pieces = _TEXT_RE.findall(text[refuse:refuse + 600].split(";")[0])
+        if len(pieces) >= 2:
+            # A bare endpoint name refuses every call; "create_blend_space axes snapToGrid" names an option, so the words
+            # are turned round and the arm reads as refusing only the calls that ask for it (_close_arm's scope test).
+            fmt = ("%s is not available on this engine: it is built on %s, which this engine does not have"
+                   if " " not in pieces[0].strip() else
+                   "on this engine, %s is not available: it is built on %s, which this engine does not have")
+            msg = fmt % (pieces[0], "".join(pieces[1:]))
+            return re.sub(r"\s+", " ", msg.replace('\\"', '"')).strip()[:400]
     start = text.find("Fail(")
     depth, in_str, esc, end = 0, False, False, len(text)
     for k in range(start + 4, len(text)):
@@ -253,7 +273,7 @@ def _scan_file(base, lines, out):
         if line == end_brace:
             if handler_under:
                 body = [j for j in handler_body if lines[j].strip() and not lines[j].strip().startswith("//")]
-                fails = [j for j in body if "Fail(" in lines[j]]
+                fails = [j for j in body if _is_fail(lines[j])]
                 if fails and len(body) <= REFUSAL_ARM_MAX:
                     out[current]["refusals"].append({"conds": list(handler_under), "scope": "endpoint",
                                                      "message": _fail_message(lines, fails[0]),
@@ -271,7 +291,7 @@ def _scan_file(base, lines, out):
             rec["guards"].append((m.group(1), "%s.%s" % (m.group(2), m.group(3)), "%s:%d" % (base, i + 1)))
         if any(k in line for k in COOKED_MARKERS):
             rec["cooked"].append("%s:%d" % (base, i + 1))
-        if "Fail(" in line:
+        if _is_fail(line):
             msg = _fail_message(lines, i)
             if "crash" in msg.lower():
                 rec["crash"].append({"message": msg, "site": "%s:%d" % (base, i + 1)})
@@ -284,7 +304,7 @@ def _close_arm(base, fr, current, out, lines):
     body = [j for j in fr["body"] if lines[j].strip() and not lines[j].strip().startswith("//")]
     if not body or len(body) > REFUSAL_ARM_MAX:
         return
-    fails = [j for j in body if "Fail(" in lines[j]]
+    fails = [j for j in body if _is_fail(lines[j])]
     if not fails:
         return
     # The innermost arm's conditions only: an enclosing #if is not carried.

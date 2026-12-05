@@ -17,7 +17,7 @@ import math
 
 import bpy
 
-from .ops_common import (MifOpError, get_object, reject_unknown, require_editable, simulation_guard, take, take_bool,
+from .ops_common import (fast_key, MifOpError, get_object, reject_unknown, require_editable, simulation_guard, take, take_bool,
                          take_float, take_int)
 
 _EPS = 1e-4             # design choice: frames closer than this are one frame (keys sit on whole or tenth frames)
@@ -167,7 +167,7 @@ def op_anim_loop_cycle(params):
         added = 0
         for b in (lo, hi):
             if not any(abs(kp.co[0] - b) <= _EPS for kp in fc.keyframe_points):
-                fc.keyframe_points.insert(b, fc.evaluate(b), options={"FAST"})
+                fast_key(fc.keyframe_points, b, fc.evaluate(b))
                 added += 1
         fc.update()
         k_lo = next(kp for kp in fc.keyframe_points if abs(kp.co[0] - lo) <= _EPS)
@@ -292,7 +292,7 @@ def op_anim_sample(params):
             if lo - _EPS <= kp.co[0] <= hi + _EPS:
                 fc.keyframe_points.remove(kp, fast=True)
         for f, v in zip(frames, vals):
-            kp = fc.keyframe_points.insert(f, v, options={"FAST"})
+            kp = fast_key(fc.keyframe_points, f, v)
             kp.interpolation = interp
         fc.update()
         written += len(frames)
@@ -764,7 +764,7 @@ def op_anim_foot_slide_report(params):
 # ------------------------------------------------------------------------------------------------------ pose diff
 
 ANIM_POSE_DIFF_PARAMS = ("object", "name", "frame", "action", "other", "otherFrame", "otherAction", "space",
-                         "tolerance", "angleTolerance", "allowSimulation", "listLimit")
+                         "tolerance", "angleTolerance", "allowSimulation", "listLimit", "rest")
 
 
 def _pose_read(obj, frame, act, space):
@@ -792,11 +792,35 @@ def _pose_read(obj, frame, act, space):
                 ad.action_slot = prev_slot
 
 
+def _rest_diff(a, b, names, tol, limit):
+    """rest true (2026-12-02): the two skeletons themselves, bone by bone over the names both have - the parent
+    (parentChanged), the rest length (lengthDiff past tolerance) and the deform flag (deformChanged). The pose rows
+    compare where each bone IS; these compare what it is, which a pose cannot show: a bone re-parented or
+    stretched at rest can still sit in the same place."""
+    ba, bb = a.data.bones, b.data.bones
+    parent, length, deform = [], [], []
+    for n in names:
+        x, y = ba[n], bb[n]
+        px, py = (x.parent.name if x.parent else None), (y.parent.name if y.parent else None)
+        if px != py:
+            parent.append({"bone": n, "a": px, "b": py})
+        d = x.length - y.length
+        if abs(d) > tol:
+            length.append({"bone": n, "a": _r(x.length), "b": _r(y.length), "diff": _r(d)})
+        if bool(x.use_deform) != bool(y.use_deform):
+            deform.append({"bone": n, "a": bool(x.use_deform), "b": bool(y.use_deform)})
+    length.sort(key=lambda r: -abs(r["diff"]))
+    return {"bonesCompared": len(names), "parentChanged": parent[:limit], "parentChangedCount": len(parent),
+            "lengthDiff": length[:limit], "lengthDiffCount": len(length), "deformChanged": deform[:limit],
+            "deformChangedCount": len(deform), "same": not (parent or length or deform)}
+
+
 def op_anim_pose_diff(params):
     """Compare two poses bone by bone - one armature at two frames, two actions, or two armatures - in LOCAL (the
     channels), ARMATURE (default) or WORLD space: each bone's location, rotation (degrees) and scale difference, the
     bones that differ past tolerance and the bones only one side has. The frame and the actions are put back.
-    Read-only."""
+    rest true (two armatures) adds the skeletons' own comparison - parentChanged, lengthDiff, deformChanged
+    (_rest_diff). Read-only."""
     tail = "NOTHING was measured."
     reject_unknown(params, ANIM_POSE_DIFF_PARAMS, "anim_pose_diff")
     a = _armature_obj(take(params, "object", "name", required=True, kind=str), tail)
@@ -819,6 +843,10 @@ def op_anim_pose_diff(params):
     if tol < 0 or atol < 0:
         raise MifOpError("tolerance and angleTolerance must be 0 or more. %s" % tail)
     limit = _limit(params, tail)
+    rest = take_bool(params, "rest", default=False)
+    if rest and a.data == b.data:
+        raise MifOpError("rest compares two skeletons, and '%s' and '%s' share armature '%s' - pass other, an armature "
+                         "with its own data. %s" % (a.name, b.name, a.data.name, tail))
     if a == b and fa == fb and acts[0] == acts[1]:
         raise MifOpError("both sides are '%s' at frame %d with the same action - pass otherFrame, other or "
                          "otherAction. %s" % (a.name, fa, tail))
@@ -857,6 +885,8 @@ def op_anim_pose_diff(params):
            "maxScale": max(r["scale"] for r in rows), "same": not differ, "bones": differ[:max(limit, 1)],
            "onlyInA": sorted(set(pa) - set(pb))[:limit] or None, "onlyInB": sorted(set(pb) - set(pa))[:limit] or None,
            "frameRestored": sc.frame_current == was}
+    if rest:
+        out["rest"] = _rest_diff(a, b, common, tol, limit)
     out.update(sim)
     return out
 
@@ -1132,7 +1162,7 @@ def op_driver_bake(params):
             if lo - _EPS <= kp.co[0] <= hi + _EPS:
                 fc.keyframe_points.remove(kp, fast=True)
         for f in frames:
-            kp = fc.keyframe_points.insert(f, samples[i][f], options={"FAST"})
+            kp = fast_key(fc.keyframe_points, f, samples[i][f])
             kp.interpolation = interp
         fc.update()
         still = owner.animation_data is not None and any(d.data_path == path and d.array_index == idx

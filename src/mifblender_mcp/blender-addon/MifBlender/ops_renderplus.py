@@ -12,6 +12,8 @@ THE DATA PATH.
   render_time_estimate   two render_still calls of the current frame into the system temp folder - a tiny one for the
                          fixed cost and one at probeScale of the target size at the target samples - and a fit
                          t = overhead + k x pixels x samples between them. The files are removed.
+  render_preflight       compositor_info, the external-file reader, the writable-folder probe and render_time_estimate,
+                         called in turn and each answer turned into a pass / fail / warn row; nothing is written.
   render_noise_report    an image's pixels (a file on disk, loaded and removed again, or an image in the file), as
                          stored, read with Image.pixels.foreach_get.
 """
@@ -319,6 +321,218 @@ def op_render_time_estimate(params):
     return out
 
 
+# --------------------------------------------------------------------------------------------------- render_preflight
+
+RENDER_PREFLIGHT_PARAMS = ("viewLayer", "estimateTime", "probeScale")
+# Formats that store scene-linear floats; every other one is a display format, written through the view transform
+_FLOAT_FORMATS = ("OPEN_EXR", "OPEN_EXR_MULTILAYER", "HDR")
+
+
+def _row(check, ok, value, why=None, status=None):
+    return {"check": check, "status": status or ("pass" if ok else "fail"), "value": value,
+            **({"why": why} if why else {})}
+
+
+def _pf_camera(sc):
+    cam = sc.camera
+    if cam is None:
+        return _row("camera", False, None, "the scene has no camera - a render stops at once with 'no camera found'; "
+                    "set_active_camera picks one")
+    if cam.type != "CAMERA":
+        return _row("camera", False, {"object": cam.name, "type": cam.type},
+                    "the scene camera '%s' is a %s - Blender renders from it as if it were a camera, with the default "
+                    "lens" % (cam.name, cam.type), status="warn")
+    return _row("camera", True, {"object": cam.name, "type": cam.type})
+
+
+def _pf_output(sc):
+    """render.filepath's folder, proved writable by check_writable_dir - on the folder itself when it exists, on its
+    nearest existing parent when it does not (the render makes the rest; check_writable_dir would make it here, which
+    a read-only check must not)."""
+    raw = sc.render.filepath
+    full = abs_output_path(raw or "//")
+    folder = full if raw.endswith(("/", "\\")) or not raw else os.path.dirname(full)
+    probe = folder
+    while probe and not os.path.isdir(probe):
+        parent = os.path.dirname(probe)
+        if parent == probe:
+            break
+        probe = parent
+    value = {"filepath": raw, "folder": folder, "exists": os.path.isdir(folder)}
+    try:
+        check_writable_dir(probe)
+    except MifOpError as exc:
+        return _row("outputFolder", False, value, str(exc))
+    except OSError as exc:
+        return _row("outputFolder", False, value, "a file cannot be written in %s: %s" % (probe, exc))
+    if not value["exists"]:
+        value["createdByRender"] = probe
+        return _row("outputFolder", True, value, "the folder does not exist yet; the render makes it under %s, "
+                    "which a file can be written in" % probe)
+    return _row("outputFolder", True, value)
+
+
+def _pf_compositor(sc, info):
+    """compositor_info's read, as two rows: the two switches, and its other blockers."""
+    from .ops_nodes import compositor_tree
+    tree = compositor_tree(sc)
+    sw = {"useNodes": info.get("useNodes"), "useCompositing": info.get("useCompositing"),
+          "tree": info.get("treeName"), "compositorApi": info.get("compositorApi")}
+    if tree is not None and not info.get("useCompositing"):
+        rows = [_row("compositorSwitches", False, sw, "the scene has a compositor tree and render.use_compositing is "
+                     "OFF, so the render skips it and the file is unprocessed - set_compositing useCompositing true")]
+    elif tree is None:
+        rows = [_row("compositorSwitches", True, sw, "no compositor tree - the render is written unprocessed, which "
+                     "is what a scene without compositing means")]
+    else:
+        rows = [_row("compositorSwitches", True, sw)]
+    other = [b for b in info.get("blockers") or [] if "use_compositing is OFF" not in b
+             and "no compositing" not in b and "use_nodes is OFF" not in b]
+    if tree is not None:
+        rows.append(_row("compositorBlockers", not other, other or [], "; ".join(other) if other else None))
+    return rows, tree
+
+
+def _pf_passes(sc, tree):
+    """Every Render Layers output the compositor reads, against the passes its view layer outputs: a link from a pass
+    that is switched off carries nothing (the socket is disabled and the link stays)."""
+    if tree is None:
+        return _row("compositorPasses", True, {"read": [], "off": []}, "no compositor tree, so no pass is read",
+                    status="skip")
+    read, off, layers = [], [], []
+    for n in tree.nodes:
+        if n.bl_idname != "CompositorNodeRLayers":
+            continue
+        vl = sc.view_layers.get(n.layer)
+        if vl is None:
+            layers.append("node '%s' reads view layer '%s', which is not in the scene" % (n.name, n.layer))
+        elif not vl.use:
+            layers.append("node '%s' reads view layer '%s', which has use OFF and is never rendered" % (n.name, vl.name))
+        for sock in n.outputs:
+            if not sock.is_linked:
+                continue
+            row = "%s.%s" % (n.name, sock.name)
+            read.append(row)
+            if not sock.enabled:
+                off.append(row)
+    value = {"read": read, "off": off, "layerProblems": layers}
+    why = []
+    if off:
+        why.append("%d linked Render Layers output(s) are passes the view layer does not output, so they carry "
+                   "nothing: %s - set_view_layer enablePasses" % (len(off), ", ".join(off[:8])))
+    why.extend(layers)
+    return _row("compositorPasses", not why, value, "; ".join(why) if why else None)
+
+
+def _pf_images():
+    from .ops_datablock import _external_rows   # noqa: PLC0415 - the one external-file reader
+    rows = _external_rows(["IMAGE"])
+    gone = [r["name"] for r in rows if not r["exists"] and not r["packed"] and r["users"] > 0]
+    value = {"images": len(rows), "missing": gone[:50]}
+    return _row("missingImages", not gone, value,
+                ("%d image file(s) are neither on disk nor packed and render as magenta: %s - manage_external_data "
+                 "FIND_MISSING searches a folder" % (len(gone), ", ".join(gone[:10]))) if gone else None)
+
+
+def _pf_colour(sc):
+    """The view transform the file is written through. A display format written with Raw (or display None) holds
+    scene-linear values unconverted and reads dark; other departures from the defaults are named as warnings."""
+    img = sc.render.image_settings
+    override = getattr(img, "color_management", "FOLLOW_SCENE") == "OVERRIDE"
+    view = img.view_settings if override else sc.view_settings
+    disp = img.display_settings if override else sc.display_settings
+    fmt = img.file_format
+    value = {"displayDevice": disp.display_device, "viewTransform": view.view_transform, "look": view.look,
+             "exposure": round(float(view.exposure), 4), "gamma": round(float(view.gamma), 4),
+             "fileOverride": override, "fileFormat": fmt}
+    if fmt not in _FLOAT_FORMATS and (view.view_transform == "Raw" or disp.display_device == "None"):
+        return _row("colourManagement", False, value,
+                    "the %s file is written through view transform %s / display %s, so it holds scene-linear values "
+                    "with no display conversion and reads dark - set_color_management viewTransform Standard or AgX, or "
+                    "write OPEN_EXR" % (fmt, view.view_transform, disp.display_device))
+    odd = []
+    if abs(view.exposure) > 1e-6:
+        odd.append("exposure %g" % view.exposure)
+    if abs(view.gamma - 1.0) > 1e-6:
+        odd.append("gamma %g" % view.gamma)
+    if view.look not in ("None", ""):
+        odd.append("look %s" % view.look)
+    if override:
+        odd.append("the file overrides the scene's colour management")
+    if odd:
+        return _row("colourManagement", False, value, "differs from the defaults (%s) - right if meant"
+                    % ", ".join(odd), status="warn")
+    return _row("colourManagement", True, value)
+
+
+def _pf_device(sc):
+    """ops_render's device guard, read: a Cycles scene that asks for the GPU with no device of the chosen backend
+    enabled renders on the CPU and says nothing."""
+    from .ops_render import cycles_device_state, gpu_request_unmet, gpu_unmet_message
+    if "CYCLES" not in sc.render.engine:
+        return _row("renderDevice", True, {"engine": sc.render.engine}, "not a Cycles render", status="skip")
+    unmet = gpu_request_unmet(sc)
+    if unmet is not None:
+        return _row("renderDevice", False, unmet, gpu_unmet_message(unmet, "").strip())
+    return _row("renderDevice", True, cycles_device_state(sc))
+
+
+def _pf_time(sc, params):
+    if not take_bool(params, "estimateTime", default=True):
+        return _row("timeEstimate", True, None, "estimateTime false", status="skip")
+    if sc.camera is None:
+        return _row("timeEstimate", True, None, "no camera to time (the camera row fails)", status="skip")
+    call = {"probeScale": params["probeScale"]} if params.get("probeScale") is not None else {}
+    try:
+        est = op_render_time_estimate(call)
+    except MifOpError as exc:
+        return _row("timeEstimate", False, None, "render_time_estimate refused: %s" % exc)
+    value = {k: est.get(k) for k in ("engine", "secondsPerFrame", "frames", "totalSeconds", "overInProcessLimit",
+                                     "inProcessLimitSeconds")}
+    value["target"] = est.get("target")
+    if est.get("overInProcessLimit"):
+        return _row("timeEstimate", False, value, "a frame takes about %.0f s, past the add-on's %s s for one call - "
+                    "render it with render_animation, which runs out of process"
+                    % (est["secondsPerFrame"], est["inProcessLimitSeconds"]), status="warn")
+    return _row("timeEstimate", True, value)
+
+
+def op_render_preflight(params):
+    """Every way a render can run and come out wrong without saying so, checked in one read-only call before a long
+    render: camera, output folder, both compositor switches, the passes the compositor reads against the passes the
+    view layer outputs, missing images, colour management, the Cycles render device and a time estimate. Each is a row {check, status pass |
+    fail | warn | skip, value (what was read), why}; nothing in the scene is changed.
+
+    The checks are the ops that own them, called: compositor_info (switches and blockers), manage_external_data's
+    file reader (missing images), render_time_estimate (two small timed renders, removed after) and the add-on's
+    writable-folder probe.
+
+    params:
+      viewLayer (str)       the layer compositor_info reports passes for (default the active one)
+      estimateTime (bool)   run render_time_estimate (default true; it renders two small probes)
+      probeScale (float)    passed to render_time_estimate
+    Reply: checks [...], failed [names], warned [names], ready (no row failed), and each row's value.
+    """
+    reject_unknown(params, RENDER_PREFLIGHT_PARAMS, "render_preflight")
+    from .ops_nodes import op_compositor_info
+    sc = bpy.context.scene
+    take_bool(params, "estimateTime", default=True)             # a bad value refused before any check runs
+    comp_call = {"viewLayer": params["viewLayer"]} if params.get("viewLayer") is not None else {}
+    info = op_compositor_info(comp_call)                         # refuses an unknown view layer by name
+    checks = [_pf_camera(sc), _pf_output(sc)]
+    comp_rows, tree = _pf_compositor(sc, info)
+    checks.extend(comp_rows)
+    checks.append(_pf_passes(sc, tree))
+    checks.append(_pf_images())
+    checks.append(_pf_colour(sc))
+    checks.append(_pf_device(sc))
+    checks.append(_pf_time(sc, params))
+    failed = [c["check"] for c in checks if c["status"] == "fail"]
+    return {"scene": sc.name, "engine": sc.render.engine, "viewLayer": info.get("viewLayer"), "checks": checks,
+            "failed": failed, "warned": [c["check"] for c in checks if c["status"] == "warn"],
+            "passed": sum(1 for c in checks if c["status"] == "pass"), "ready": not failed}
+
+
 # ----------------------------------------------------------------------------------------------- render_noise_report
 
 RENDER_NOISE_REPORT_PARAMS = ("image", "file", "tiles", "threshold", "listLimit")
@@ -419,5 +633,6 @@ def op_render_noise_report(params):
 OPS = {
     "render_batch": op_render_batch,
     "render_time_estimate": op_render_time_estimate,
+    "render_preflight": op_render_preflight,
     "render_noise_report": op_render_noise_report,
 }

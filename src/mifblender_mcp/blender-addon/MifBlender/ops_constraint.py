@@ -30,8 +30,8 @@ import math
 import bpy
 from mathutils import Matrix
 
-from .ops_common import (MifOpError, finite_float, finite_floats, finite_int, get_object,
-                         limit_rows, refuse_override_data, reject_unknown, require_editable, rna_properties, rnd, take,
+from .ops_common import (MifOpError, _rna_json, finite_float, rna_same, finite_floats, finite_int, get_object,
+                         limit_rows, refuse_override_data, reject_unknown, require_editable, rna_properties, take,
                          take_bool, take_float)
 
 
@@ -354,6 +354,8 @@ def op_list_constraints(params):
     muted = sum(1 for r in rows if r["mute"])
     total = len(rows)
     rows, extra = limit_rows(rows, params, "constraint(s)", excludes=False)
+    from .ops_common import empty_listing        # noqa: PLC0415 - the list ops' empty-result rule
+    extra.update(empty_listing("constraints", total, total))
     out = {}
     if getattr(obj, "override_library", None) is not None:
         out["overrideNote"] = ("'%s' is a library override: a constraint with fromLibrary true is the library's and "
@@ -472,9 +474,15 @@ def op_add_constraint(params):
 
     before = _evaluated_matrix(obj)
 
-    con = holder.constraints.new(type=kind)
-    if named:
-        con.name = str(named)
+    # NAMED AT CREATION where the build can (2026-12-02): 5.3 added constraints.new(type, name=); before it the
+    # constraint is made under its type's default name and renamed. namedBy in the reply says which.
+    native_name = bool(named) and "name" in holder.constraints.bl_rna.functions["new"].parameters.keys()
+    if native_name:
+        con = holder.constraints.new(type=kind, name=str(named))
+    else:
+        con = holder.constraints.new(type=kind)
+        if named:
+            con.name = str(named)
     if target is not None:
         if not hasattr(con, "target"):
             holder.constraints.remove(con)
@@ -527,6 +535,7 @@ def op_add_constraint(params):
                        "already in place moves nothing. Read it beside isValid: valid and inert is "
                        "'nothing to do', INVALID and inert is a target that does not resolve."),
         "constraintCount": len(holder.constraints),
+        "namedBy": ("constraints.new(name=)" if native_name else "renamed after creation") if named else None,
     }
 
 
@@ -567,9 +576,10 @@ def op_remove_constraint(params):
     refuse_override_data(con, obj, "constraint")
     require_editable(obj, "remove a constraint from")
     bpy.context.view_layer.update()
-    # a bone's own world matrix with keepResult (the object's never moves for a bone constraint); the object's otherwise,
-    # as this op always measured
-    before = obj.matrix_world @ holder.matrix if keep and holder is not obj else _evaluated_matrix(obj)
+    # A BONE'S OWN WORLD MATRIX for a bone constraint, kept or removed (2026-12-02): the object's never moves for one, so
+    # a plain bone removal answered movedDistance 0 and wasDoingSomething false while keepResult already measured the
+    # bone (found 2026-11-29). The object's for an object constraint, as this op always measured.
+    before = obj.matrix_world @ holder.matrix if holder is not obj else _evaluated_matrix(obj)
     basis_before = holder.matrix_basis.copy()
     count_before = len(holder.constraints)
     if keep:
@@ -587,8 +597,11 @@ def op_remove_constraint(params):
     else:
         holder.constraints.remove(con)
     bpy.context.view_layer.update()
-    after = obj.matrix_world @ holder.matrix if keep and holder is not obj else _evaluated_matrix(obj)
+    after = obj.matrix_world @ holder.matrix if holder is not obj else _evaluated_matrix(obj)
     moved = (after.to_translation() - before.to_translation()).length
+    # THE TURN TOO: a Damped Track or Track To on a bone rotates it about its head, which stays put
+    turned = math.degrees(before.to_quaternion().rotation_difference(after.to_quaternion()).angle)
+    turned = min(turned, 360.0 - turned)
     basis_moved = (holder.matrix_basis.to_translation() - basis_before.to_translation()).length
     basis_turned = math.degrees(holder.matrix_basis.to_quaternion().rotation_difference(
         basis_before.to_quaternion()).angle)
@@ -604,7 +617,9 @@ def op_remove_constraint(params):
         "movedDistance": round(float(moved), 6),
         "keptResult": keep,
         "basisChange": {"distance": round(float(basis_moved), 6), "degrees": round(float(basis_turned), 4)},
-        "wasDoingSomething": (basis_moved > 1e-6 or basis_turned > 1e-4) if keep else moved > 1e-6,
+        "turnedDegrees": round(float(turned), 4),
+        "measured": "bone" if holder is not obj else "object",
+        "wasDoingSomething": (basis_moved > 1e-6 or basis_turned > 1e-4) if keep else (moved > 1e-6 or turned > 1e-4),
     }
 
 
@@ -692,11 +707,11 @@ def op_copy_constraints(params):
             plan.append((b, c, subs))
     if bad:
         raise MifOpError("subtarget(s) that would not resolve: %s. NOTHING was copied." % "; ".join(bad[:10]))
-    rows = []
+    rows, checked, mismatched = [], 0, []
     for b, c, subs in plan:
         pb = obj.pose.bones[b]
         new = pb.constraints.new(type=c.type)
-        failed = []
+        failed, wrote = [], {}
         for prop in c.bl_rna.properties:
             ident = prop.identifier
             if ident in _COPY_SKIP or prop.is_readonly or prop.type == "COLLECTION":
@@ -704,17 +719,29 @@ def op_copy_constraints(params):
             value = subs[ident][0] if ident in subs else getattr(c, ident)
             try:
                 setattr(new, ident, value)
+                wrote[ident] = _rna_json(value)
             except (AttributeError, TypeError, ValueError):
                 failed.append(ident)
+        # READ BACK (2026-12-04, op audit): every setting written is read again off the new constraint, after all of
+        # them are in - a later write can reset an earlier one (a target cleared clears its subtarget), and Blender
+        # clamps or renames silently (a constraint name the bone already holds comes back suffixed).
+        differ = sorted(k for k, v in wrote.items() if not rna_same(_rna_json(getattr(new, k)), v))
+        checked += len(wrote)
+        mismatched.extend("%s.%s.%s" % (b, new.name, k) for k in differ)
         rows.append({"bone": b, "constraint": new.name, "type": new.type, "from": c.name,
                      "subtarget": getattr(new, "subtarget", None) or None,
                      "renamedBy": ("%s -> %s" % subs["subtarget"][1]) if subs.get("subtarget", (0, None))[1] else None,
-                     "isValid": bool(getattr(new, "is_valid", True)), "notCopied": failed or None})
+                     "isValid": bool(getattr(new, "is_valid", True)), "notCopied": failed or None,
+                     "readBackDiffers": {k: _rna_json(getattr(new, k)) for k in differ} or None})
     collections = sorted({p.identifier for c in cons for p in c.bl_rna.properties if p.type == "COLLECTION"
                           and p.identifier not in _COPY_SKIP})
     out = {"object": obj.name, "from": src_name, "constraintsPerBone": len(cons), "bones": len(to),
            "made": rows[:200], "madeCount": len(rows), "invalid": [r["bone"] + "." + r["constraint"] for r in rows
-                                                                   if not r["isValid"]][:50]}
+                                                                   if not r["isValid"]][:50],
+           "readBack": {"settings": checked, "matches": not mismatched, "differs": mismatched[:50] or None}}
+    if mismatched:
+        out["warnings"] = ["%d copied setting(s) read back different from the source - see readBackDiffers on each row: "
+                           "%s" % (len(mismatched), ", ".join(mismatched[:10]))]
     if collections:
         out["collectionsNote"] = ("list settings (%s) are not copied - set them with set_constraint."
                                   % ", ".join(collections))

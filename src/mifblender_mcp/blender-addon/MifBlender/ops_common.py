@@ -8,6 +8,8 @@ background mode). bpy calls are therefore legal below this line.
 from __future__ import annotations
 
 import array
+import contextlib
+import functools
 import itertools
 import math
 import os
@@ -36,11 +38,81 @@ class MifOpError(Exception):
 
 
 # ---------------------------------------------------------------------------
+# Colour spaces: by name, and by interop id where the build has them
+# ---------------------------------------------------------------------------
+
+# INTEROP IDS (2026-12-02). Blender 5.3 added ColorManagedInputColorspaceSettings.interop_id, a writable enum of the
+# Color Interop Forum ids ('data', 'srgb_rec709_scene', 'lin_rec709_scene', ...; measured on 5.3.0 - 5.0.1 has none). An
+# id means the same colour space under any OpenColorIO config, where a name like 'sRGB' or 'Non-Color' belongs to one
+# config (5.3 projects can choose ACES 1.3 / 2.0). So a colour space is matched by its name first, then by its interop
+# id where the build has them, a data map is set by the id 'data' there, and a read reports both.
+
+def colorspace_interop(cs):
+    """The interop id of a colour-space settings struct, or None (before 5.3, or a space without one)."""
+    v = getattr(cs, "interop_id", None)
+    return None if v in (None, "", "NONE") else v
+
+
+def colorspace_set(cs, value):
+    """Set a colour space by its name, else by its interop id (5.3+). Returns 'name' or 'interopId'; raises TypeError
+    naming both lists when neither matches."""
+    try:
+        cs.name = value
+        return "name"
+    except TypeError:
+        if not hasattr(cs, "interop_id"):
+            raise
+    try:
+        cs.interop_id = value
+        return "interopId"
+    except TypeError:
+        raise TypeError("'%s' is neither a colour-space name (%s) nor an interop id (%s)"
+                        % (value, ", ".join(colorspace_names(cs)), ", ".join(colorspace_interop_ids(cs)))) from None
+
+
+def colorspace_names(cs):
+    return [i.identifier for i in cs.bl_rna.properties["name"].enum_items]
+
+
+def colorspace_interop_ids(cs):
+    if "interop_id" not in cs.bl_rna.properties:
+        return []
+    return [i.identifier for i in cs.bl_rna.properties["interop_id"].enum_items if i.identifier != "NONE"]
+
+
+def colorspace_match(cs, value):
+    """The settings' own name for `value` - a name in any case, or (5.3+) an interop id - or None."""
+    low = str(value).lower()
+    hit = next((n for n in colorspace_names(cs) if n.lower() == low), None)
+    if hit is None and value in colorspace_interop_ids(cs):
+        # read off a scratch image: a colour-space change regenerates a generated image's pixels (set_material_texture)
+        probe = bpy.data.images.new("MifColorspaceProbe", 1, 1)
+        try:
+            probe.colorspace_settings.interop_id = value
+            hit = probe.colorspace_settings.name
+        finally:
+            bpy.data.images.remove(probe)
+    return hit
+
+
+def set_data_colorspace(cs):
+    """A data map's colour space (no transform): the interop id 'data' where the build has interop ids, which holds
+    under any OpenColorIO config, else the name Non-Color."""
+    if hasattr(cs, "interop_id"):
+        try:
+            cs.interop_id = "data"
+            return
+        except TypeError:
+            pass
+    cs.name = "Non-Color"
+
+
+# ---------------------------------------------------------------------------
 # The caller's deadline
 # ---------------------------------------------------------------------------
 
 # THE CALLER'S DEADLINE (1.4, FOUND 2026-11-07). The MCP server stamps each request with `deadline`, the wall-clock
-# second its read gives up. A background Blender serves one connection at a time, so a request can wait in the accept
+# second its read gives up. A background Blender serves one request at a time, so a request can wait in the accept
 # backlog behind another client's open socket long past that - and then it ran: a bake_texture_set start whose caller
 # had been told "timed out" 23 minutes earlier baked the session as the caller had changed it since. server._execute
 # holds the request's deadline here for the length of the call, so an op that starts something lasting (a child
@@ -240,6 +312,17 @@ def rnd(seq, places=6):
     return [round(float(v), places) for v in seq]
 
 
+def fast_key(points, frame, value, key_type="KEYFRAME"):
+    """keyframe_points.insert(frame, value, options={'FAST'}) with the key's type set after it.
+
+    FOUND 2026-11-29, FIXED 2026-12-02: a FAST insert makes a MOVING_HOLD key on Blender 3.6.23 (keyframe_type
+    'KEYFRAME' passed or not) and a KEYFRAME on 4.2 and later, so every op inserting FAST keys left 3.6 keys drawn as
+    holds - display only, the motion was right. Every FAST insert in the add-on goes through here."""
+    kp = points.insert(frame, value, options={"FAST"})
+    kp.type = key_type
+    return kp
+
+
 # ---------------------------------------------------------------------------
 # Param plumbing
 # ---------------------------------------------------------------------------
@@ -294,6 +377,223 @@ def take(params, *names, default=None, required=False, kind=None):
         raise MifOpError("'%s' is required" % names[0]
                          + (" (aliases: %s)" % ", ".join(names[1:]) if len(names) > 1 else ""))
     return default
+
+
+# ONE ALIAS SET PER CONCEPT (op audit, 2026-12-04). A file path was `file` in 47 ops, `filepath` in 36, `path` in 31,
+# `output` in 12, and filePath, outputPath, destination or outPath elsewhere; a frame range frameStart/frameEnd in ~30
+# ops and start/end, endFrame or last in a dozen; a frame never `at`. A caller who had just used one op spelt the next
+# one's key wrong. Each set is named ONCE here. SPELLINGS says per op which key of a set is the op's own (its canonical
+# key, the one describe_op and the docs name); with_spellings, the op table's wrapper, reads every other key of the set as
+# that one before the op runs and reports each in argsRenamed, {sent: read as} - on a refusal too. So the op's own
+# reads, its reject_unknown guard and its helpers see the canonical key only, and no take() site changes.
+#
+# An entry is "key", or ("key", "other", ...) when the op ALSO reads a key of the set with another meaning (a node's
+# output beside its file): those are left alone. An op that reads a key of a set with another meaning entirely (an RNA
+# data `path`, an object's `destination`, a folder) is not here; a dev test fails on an op that
+# reads a set's key and is in neither this table nor its list of other meanings, and on an entry that does not match
+# the op's source. The MCP server names the same sets, snake_cased, in _BL_SPELLING_GROUPS; the audit keeps them equal.
+SPELLING_GROUPS = {
+    "file path": ("file", "filepath", "filePath", "path", "output", "outputPath", "outPath", "destination"),
+    "frame start": ("frameStart", "start", "startFrame", "first"),
+    "frame end": ("frameEnd", "end", "endFrame", "last"),
+    "frame": ("frame", "at"),
+}
+SPELLINGS = {
+    "action_json": {"file path": "file"},
+    "add_dynamic_paint": {"frame start": "frameStart", "frame end": "frameEnd"},
+    "add_nla_strip": {"frame start": "start"},
+    "add_particles": {"frame start": "frameStart", "frame end": "frameEnd"},
+    "add_sound": {"file path": "file", "frame": "frame"},
+    "add_strip": {"file path": "file", "frame": "frame"},
+    "anim_action_trim": {"frame start": "frameStart", "frame end": "frameEnd"},
+    "anim_loop_cycle": {"frame start": "frameStart", "frame end": "frameEnd"},
+    "anim_pose_diff": {"frame": "frame"},
+    "anim_sample": {"frame start": "frameStart", "frame end": "frameEnd"},
+    "append_from_file": {"file path": "filepath"},
+    "asset_bundle": {"file path": "file"},
+    "bake_grease_pencil": {"frame start": "frameStart", "frame end": "frameEnd"},
+    "bake_hidden_face_map": {"file path": "outputPath"},
+    "bake_mesh_cache": {"file path": "file", "frame start": "frameStart", "frame end": "frameEnd"},
+    "bake_modifier_texture": {"file path": "filepath"},
+    "bake_physics": {"frame start": "start", "frame end": "end"},
+    "bake_sim_to_shape_keys": {"frame start": "frameStart", "frame end": "frameEnd"},
+    "bake_sound_keys": {"file path": "file", "frame start": "frameStart"},
+    "bake_texture": {"file path": "filepath"},
+    "bake_to_keyframes": {"frame start": "frameStart", "frame end": "frameEnd"},
+    "build_lod_chain": {"file path": "file"},
+    "build_pass_composite": {"file path": ("filePath", "output")},
+    "build_road": {"file path": "file"},
+    "camera_rig_orbit": {"frame start": "frameStart", "frame end": "frameEnd"},
+    "channel_pack_image": {"file path": "filepath"},
+    "clean_keyframes": {"frame start": "frameStart", "frame end": "frameEnd"},
+    "collect_vdb_frames": {"frame start": "start", "frame end": "end"},
+    "compose_atlas": {"file path": "output"},
+    "create_mesh": {"file path": "file"},
+    "create_texture": {"file path": "file"},
+    "create_udim_image": {"file path": "filepath"},
+    "create_volume": {"file path": "filepath"},
+    "delete_keyframe": {"frame": "frame"},
+    "derive_image_map": {"file path": "filepath"},
+    "draw_grease_pencil_strokes": {"frame": "frame"},
+    "edit_clip_tracks": {"frame": "frame"},
+    "edit_fcurve": {"frame": "frame"},
+    "edit_grease_pencil_strokes": {"frame": "frame"},
+    "edit_strip": {"frame": "frame"},
+    "enable_addon": {"file path": "file"},
+    "evaluate_at_frame": {"frame": "frame"},
+    "export_camera": {"file path": "file"},
+    "export_groom": {"file path": "file"},
+    "export_mesh": {"file path": "file"},
+    "export_mesh_cache": {"file path": "file", "frame start": "frameStart", "frame end": "frameEnd"},
+    "export_scene": {"file path": "file", "frame start": "frameStart", "frame end": "frameEnd"},
+    "export_uv_layout": {"file path": "file"},
+    "export_vertex_positions": {"file path": "file"},
+    "file_recover": {"file path": "file"},
+    "filter_keys": {"frame start": "frameStart", "frame end": "frameEnd"},
+    "gltf_validate": {"file path": "file"},
+    "gp_from_mesh_animation": {"frame start": "frameStart", "frame end": "frameEnd"},
+    "gp_to_curve": {"frame": "frame"},
+    "heightmap_from_mesh": {"file path": "file"},
+    "image_stats": {"file path": "file"},
+    "import_mesh": {"file path": "file"},
+    "import_pbr_texture_set": {"file path": "file"},
+    "import_scene": {"file path": "file"},
+    "io_roundtrip_check": {"file path": "file"},
+    "key_pose": {"frame": "frame"},
+    "layout_json": {"file path": "file"},
+    "light_gobo": {"file path": "filepath"},
+    "list_exr_layers": {"file path": "file"},
+    "list_library_assets": {"file path": "file"},
+    "load_clip": {"file path": "filepath"},
+    "load_image": {"file path": "filepath"},
+    "markers_from_keyframes": {"frame start": "frameStart", "frame end": "frameEnd"},
+    "match_world_transform": {"frame start": "frameStart", "frame end": "frameEnd"},
+    "material_preview_render": {"file path": "filepath"},
+    "mesh_from_heightmap": {"file path": "file"},
+    "mesh_quality": {"frame": "frame"},
+    "mesh_stats": {"frame": "frame"},
+    "mixdown_audio": {"file path": "filepath", "frame start": "frameStart", "frame end": "frameEnd"},
+    "motion_path_to_curve": {"frame start": "frameStart", "frame end": "frameEnd"},
+    "motion_paths": {"frame start": "frameStart", "frame end": "frameEnd"},
+    "move_keyframes": {"frame start": "frameStart", "frame end": "frameEnd"},
+    "object_info": {"frame": "frame"},
+    "open_file": {"file path": "filepath"},
+    "open_for_review": {"file path": "filepath", "frame": "frame"},
+    "pose_json": {"file path": "file"},
+    "ray_cast": {"frame": "frame"},
+    "read_mesh_data": {"file path": "file"},
+    "recipe_game_ready": {"frame": "frame"},
+    "render_animation": {"frame start": "frameStart", "frame end": "frameEnd"},
+    "render_farm_job": {"frame start": "frameStart", "frame end": "frameEnd"},
+    "render_noise_report": {"file path": "file"},
+    "render_still": {"file path": "filePath", "frame": "frame"},
+    "render_viewport": {"file path": "filePath", "frame start": "frameStart", "frame end": "frameEnd"},
+    "resize_image": {"file path": "filepath"},
+    "rigify_snap": {"frame": "frame"},
+    "run_python": {"file path": "file"},
+    "save_file": {"file path": "filepath"},
+    "save_image": {"file path": "filepath"},
+    "scene_keyframe_summary": {"frame start": "frameStart", "frame end": "frameEnd"},
+    "set_cache_file": {"file path": "file"},
+    "set_collection_exporter": {"file path": "filepath"},
+    "set_frame_range": {"frame start": "start", "frame end": "end"},
+    "set_image_properties": {"file path": "filepath"},
+    "set_keyframe": {"frame": "frame"},
+    "set_keyframe_type": {"frame start": "frameStart", "frame end": "frameEnd"},
+    "set_keying_set": {"frame": "frame"},
+    "set_library": {"file path": "filepath"},
+    "set_light_ies": {"file path": "filepath"},
+    "set_marker": {"frame": "frame"},
+    "set_material_texture": {"file path": "file"},
+    "set_mesh_attribute": {"file path": "file"},
+    "set_mesh_vertices": {"file path": "file"},
+    "set_particles": {"frame start": "frameStart", "frame end": "frameEnd"},
+    "set_render_settings": {"file path": "filePath"},
+    "set_speaker": {"frame": "frame"},
+    "snap_keyframes": {"frame start": "frameStart", "frame end": "frameEnd"},
+    "spread_pose": {"frame end": "endFrame", "frame": "frame"},
+    "step_simulation": {"frame start": "start", "frame end": "end"},
+    "trace_image_to_strokes": {"file path": "file", "frame": "frame"},
+    "transform_grease_pencil_points": {"frame": "frame"},
+    "uefn_check": {"file path": "file"},
+    "uefn_marker_manifest": {"file path": "file"},
+    "usd_stage_report": {"file path": "file"},
+    "uv_info": {"frame": "frame"},
+    "vse_export_edl": {"file path": "file"},
+    "vse_export_subtitles": {"file path": "file"},
+    "vse_import_subtitles": {"file path": "file"},
+    "vse_ripple": {"frame": "frame"},
+}
+
+
+def spellings_of(name):
+    """{set: {"canonical": key, "alsoAccepted": [keys read as it]}} for op `name`, from SPELLINGS - what describe_op
+    reports; {} for an op that has none."""
+    out = {}
+    for group, entry in (SPELLINGS.get(name) or {}).items():
+        canon, skip = (entry, ()) if isinstance(entry, str) else (entry[0], tuple(entry[1:]))
+        out[group] = {"canonical": canon,
+                      "alsoAccepted": [k for k in SPELLING_GROUPS[group] if k != canon and k not in skip]}
+    return out
+
+
+def _spelling_plan(name):
+    """[(canonical, (other keys of its set...))] for op `name`; [] for an op that has none."""
+    return [(v["canonical"], tuple(v["alsoAccepted"])) for v in spellings_of(name).values()]
+
+
+def respell(name, params):
+    """(params with each other spelling of a set renamed to op `name`'s canonical key, {sent: read as}). Two spellings
+    of one set with different values are refused by name, as take() refuses them; equal values pass as one."""
+    plan = _spelling_plan(name)
+    if not plan or not isinstance(params, dict):
+        return params, {}
+    out, renamed = params, {}
+    for canon, others in plan:
+        sent = [k for k in others if k in out]
+        if not sent:
+            continue
+        given = [k for k in (canon,) + tuple(sent) if k in out and out[k] is not None]
+        for k in given[1:]:
+            if out[k] != out[given[0]]:
+                raise MifOpError(
+                    "'%s' and '%s' are two names for the same parameter (%s reads both as '%s') and were given "
+                    "different values (%r and %r). Send one, or send the same value for both - this op cannot tell "
+                    "which you meant." % (given[0], k, name, canon, out[given[0]], out[k]))
+        if out is params:
+            out = dict(params)
+        value = out[given[0]] if given else None
+        for k in sent:
+            out.pop(k)
+            renamed[k] = canon
+        if canon not in out or out[canon] is None:
+            out[canon] = value
+    return out, renamed
+
+
+def with_spellings(name, fn):
+    """The op table's wrapper for an op with SPELLINGS: fn runs on respell's params, and argsRenamed in its reply (or in
+    its refusal's payload) carries the renames beside any of the op's own. functools.wraps keeps __name__, __module__
+    and the docstring, which describe_op reads. An op without SPELLINGS is returned as it is."""
+    if not _spelling_plan(name):
+        return fn
+
+    @functools.wraps(fn)
+    def spelled(params, *args, **kwargs):
+        params, renamed = respell(name, params)
+        if not renamed:
+            return fn(params, *args, **kwargs)
+        try:
+            result = fn(params, *args, **kwargs)
+        except MifOpError as exc:
+            payload = dict(getattr(exc, "payload", None) or {})
+            payload["argsRenamed"] = dict(renamed, **(payload.get("argsRenamed") or {}))
+            exc.payload = payload
+            raise
+        if isinstance(result, dict):
+            result = dict(result, argsRenamed=dict(renamed, **(result.get("argsRenamed") or {})))
+        return result
+    return spelled
 
 
 _TRUE_WORDS = ("1", "true", "yes", "on")
@@ -716,6 +1016,19 @@ def _rna_json(value):
         return [_rna_json(v) for v in value]
     except TypeError:
         return None
+
+
+def rna_same(a, b, tol=1e-5):
+    """Two values as _rna_json gives them, equal within a float32 tolerance that grows with the value - the compare
+    half of a read-back. A float is stored as float32, so 0.1 written reads
+    0.10000000149 and an exact == calls a good write a mismatch."""
+    if isinstance(a, bool) or isinstance(b, bool):
+        return a == b
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return abs(float(a) - float(b)) <= tol * max(1.0, abs(float(a)), abs(float(b)))
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(rna_same(x, y, tol) for x, y in zip(a, b))
+    return a == b
 
 
 def _is_id_struct(struct):
@@ -1298,6 +1611,46 @@ def mesh_counts(obj):
     }
 
 
+def evaluated_triangles_and_area(obj):
+    """(triangles, world area in square units) of an object as it RENDERS: its modifiers evaluated with each Subdivision
+    Surface and Multires at its render levels (put back after), triangles counted off the loop triangulation and the
+    area summed in world space."""
+    swapped = []
+    for m in obj.modifiers:
+        if m.type == "SUBSURF" and m.levels != m.render_levels:
+            swapped.append((m, "levels", m.levels))
+            m.levels = m.render_levels
+        elif m.type == "MULTIRES" and m.levels != m.render_levels:
+            swapped.append((m, "levels", m.levels))
+            m.levels = m.render_levels
+    try:
+        deps = bpy.context.evaluated_depsgraph_get()
+        deps.update()
+        ev = obj.evaluated_get(deps)
+        me = ev.to_mesh()
+        try:
+            import numpy as np                                  # noqa: PLC0415
+            me.calc_loop_triangles()
+            nt = len(me.loop_triangles)
+            if not nt:
+                return 0, 0.0
+            tv = np.empty(nt * 3, dtype=np.int64)
+            me.loop_triangles.foreach_get("vertices", tv)
+            co = np.empty(len(me.vertices) * 3, dtype=np.float64)
+            me.vertices.foreach_get("co", co)
+            co = co.reshape(-1, 3)
+            mw = np.array(obj.matrix_world, dtype=np.float64)
+            co = co @ mw[:3, :3].T + mw[:3, 3]
+            t = co[tv.reshape(-1, 3)]
+            area = float(0.5 * np.linalg.norm(np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0]), axis=1).sum())
+            return nt, area
+        finally:
+            ev.to_mesh_clear()
+    finally:
+        for m, attr, v in swapped:
+            setattr(m, attr, v)
+
+
 def bone_segment(obj, bone, armature, what):
     """(armature object, bone name, head, tail) in WORLD space from the bone's REST position - where a base mesh is.
 
@@ -1505,6 +1858,12 @@ def light_readback(obj, data):
     if "use_temperature" in data.bl_rna.properties.keys():
         out["useTemperature"] = bool(data.use_temperature)
         out["temperature"] = round(float(data.temperature), 3)
+    # EXPOSURE AND NORMALIZE (5.0+), read back where the RNA has them - set_light and create_light write both since
+    # 2026-12-02.
+    if "exposure" in data.bl_rna.properties.keys():
+        out["exposure"] = round(float(data.exposure), 6)
+    if "normalize" in data.bl_rna.properties.keys():
+        out["normalize"] = bool(data.normalize)
     # Reported when this Blender has the property at all, through the same lookup the writers use,
     # so the read and the write can never disagree about which attribute the shadow flag lives on.
     _sh = shadow_attr(data)
@@ -2318,6 +2677,57 @@ def limit_rows(rows, params, what, excludes=True):
 
 
 # ---------------------------------------------------------------------------
+# An empty listing - the rule every list_* op follows (2026-12-04)
+# ---------------------------------------------------------------------------
+#
+# FOUND in the op audit: list_objects with a type, pattern or near filter that matched nothing
+# answered {"count": 0, "objects": []}, the same bytes as an empty file, and 26 other list ops had no empty guard at
+# all. A caller could not tell "there is none" from "your filter missed" from "nothing was looked at".
+#
+# THE RULE, decided per op in the internal notes section "Empty-result policy for the list ops":
+#   * A LISTING IS A QUERY, so a zero it MEASURED is an answer, not a failure: "is there an armature", "which objects are
+#     within 2 m" and "SOCKET_*" are asked through these ops (the MCP server's own send path probes list_objects with a
+#     pattern and reads a zero as "none"). Such a zero carries emptyResult, which names every filter that was active,
+#     how many items the filters ran over (searched), and a sample of what IS there - so a typo in a filter is visible
+#     in the reply that missed, and an empty source reads differently from a filter that matched nothing.
+#   * A REFUSAL is for a scan that looked at nothing the caller pointed it at (refuse_unscanned): a folder with no
+#     readable .blend, a file with no parts. That zero was never measured, so it must not look like one - the project
+#     rule "an empty result set must fail".
+# A NEW list op calls empty_listing on every return path that hands back rows; a dev test
+# fails the offline gate for a list_* op that does not.
+def empty_listing(what, matched, searched, filters=None, present=None, refuse_unscanned=None):
+    """{} when the listing has rows; else {"emptyResult": {...}} - or a MifOpError when refuse_unscanned names what
+    was supposed to be scanned and `searched` is 0.
+
+    what      the rows' noun, plural ("objects", "vertex groups")
+    matched   rows that matched, BEFORE any limit (a limit of 0 is the caller's choice, not an empty result)
+    searched  items the filters ran over - the unfiltered source's size
+    filters   {name: value} as the caller sent them; None / "" / [] values are not active and are left out (pass a
+              boolean filter as None when it is off, since enabled:false is a filter and usedOnly:false is not)
+    present   names in the source, for the sample (sorted here, ten kept)
+    """
+    if matched:
+        return {}
+    active = {k: v for k, v in (filters or {}).items() if v is not None and v != "" and v != [] and v != {}}
+    if refuse_unscanned and not searched:
+        raise MifOpError("no %s were listed because nothing was scanned: %s. An empty result from a scan of nothing "
+                         "is not a measured zero." % (what, refuse_unscanned))
+    sample = sorted(str(n) for n in (present or ()))[:10]
+    if searched and active:
+        reason = "filter"
+        note = ("0 of the %d %s searched matched %s - a measured zero, not a failure to look." %
+                (searched, what, ", ".join("%s=%r" % kv for kv in sorted(active.items()))))
+    else:
+        reason = "source"
+        note = "there are no %s to list%s - a measured zero." % (
+            what, " (the filters had nothing to run over)" if active else "")
+    out = {"reason": reason, "searched": int(searched or 0), "filters": active, "note": note}
+    if sample:
+        out["present"] = sample
+    return {"emptyResult": out}
+
+
+# ---------------------------------------------------------------------------
 # A frame change that would step a live simulation
 # ---------------------------------------------------------------------------
 
@@ -2591,3 +3001,93 @@ class sequencer_scene_guard:
             except (AttributeError, TypeError, ReferenceError):
                 pass
         return False
+
+
+# THE BASE-WHILE-STEPPING GUARD. A Blender bug, reproduced in plain bpy with no
+# add-on loaded: a rigid body whose mesh_source is DEFORM (rigidbody.object_add's default) and which carries a
+# COLLISION or PARTICLE_SYSTEM modifier, whose mesh is written and whose frame then changes, crashes Blender on a
+# depsgraph worker (BKE_rigidbody_rebuild_* > rigidbody_validate_sim_shape_helper > the mesh's positions or bounds).
+# EVERY BUILD: 150 reps of write-then-frame_set(1,2,3,1) crash DEFORM 3 of 3 on 3.6.23 and 4.2.17 (the stack goes
+# through BKE_mesh_minmax / Mesh::bounds_min_max there); 5.3.0 crashed 3 of 3 at 60 reps, 5.2.1 and 5.0.1 1 of 3.
+# FINAL, the first guard, holds on 5.0-5.3 but NOT before: 150 reps crash it 2 of 3 on 3.6 and 4.2, 1 of 3 on 4.4.
+# BASE survives 3 of 3 on all six (3.6, 4.2, 4.4, 5.0, 5.2, 5.3), so the guard holds BASE while the op runs and puts
+# DEFORM back after. No modifier, SUBSURF, DISPLACE or no mesh write: 0 crashes. view_layer.update(), update_tag,
+# re-assigning mesh_source or collision_shape, a BASE->DEFORM flip, toggling the Collision modifier or the rigid body
+# world: all still crash. In the version matrix the crash moved run to run between
+# mixdown_audio, export_actions, bake_grease_pencil and bake_physics - whichever op stepped frames first after the body's
+# mesh was written - so the guard wraps EVERY op the table answers (server._op_table) rather than a list of
+# frame-moving ops that would rot as ops are added. It costs a scan of each rigid body world's bodies, and nothing at
+# all when no body matches. An op that runs a job AFTER it returns is not covered: the guard ends with the call.
+# Restored only while it still reads BASE, so an op that set another value keeps it. Ops that read or write
+# mesh_source themselves, load another file or undo, or run the caller's own code see the real value (B653_UNGUARDED).
+B653_MODIFIERS = frozenset(("COLLISION", "PARTICLE_SYSTEM"))
+B653_UNGUARDED = frozenset((
+    "add_rigid_body",    # copyFrom copies mesh_source and update writes it: must read and keep the caller's value
+    "physics_info",      # reports rigid body settings as they are
+    "run_python",        # the caller's own code may read or set mesh_source
+    "call_operator",     # likewise, through any bpy.ops operator
+    "undo", "redo", "open_file", "file_recover",   # replace the data the guard would restore into
+))
+
+
+def b653_bodies():
+    """Rigid bodies in the crashing state (B653): mesh_source DEFORM and a COLLISION or PARTICLE_SYSTEM modifier, on
+    every build (4.2 and 4.4 crash too, only less often). Empty when no scene has a rigid body world."""
+    found, seen = [], set()
+    for sc in bpy.data.scenes:
+        rbw = getattr(sc, "rigidbody_world", None)
+        coll = getattr(rbw, "collection", None) if rbw is not None else None
+        if coll is None:
+            continue
+        for ob in coll.all_objects:
+            key = ob.as_pointer()
+            if key in seen:
+                continue
+            rb = getattr(ob, "rigid_body", None)
+            if rb is None or rb.mesh_source != "DEFORM":
+                continue
+            if any(m.type in B653_MODIFIERS for m in ob.modifiers):
+                seen.add(key)
+                found.append(ob)
+    return found
+
+
+@contextlib.contextmanager
+def base_while_stepping():
+    """Hold every B653 body at mesh_source BASE for the block, then put DEFORM back where it still reads BASE.
+    Yields the names it flipped. A scan or a write that fails leaves that body alone rather than failing the op."""
+    flipped = []
+    try:
+        bodies = b653_bodies()
+    except Exception:   # noqa: BLE001 - the guard must never be the thing that fails an op
+        bodies = []
+    for ob in bodies:
+        try:
+            ob.rigid_body.mesh_source = "BASE"
+            flipped.append(ob)
+        except (AttributeError, TypeError, RuntimeError, ReferenceError):
+            pass
+    try:
+        yield [ob.name for ob in flipped]
+    finally:
+        for ob in flipped:
+            try:
+                rb = ob.rigid_body
+                if rb is not None and rb.mesh_source == "BASE":
+                    rb.mesh_source = "DEFORM"
+            except (AttributeError, TypeError, RuntimeError, ReferenceError):
+                pass   # the op deleted the body or its rigid body: nothing to restore
+
+
+def guard_stepping(name, fn):
+    """The op table's wrapper: fn under base_while_stepping, unless name is in B653_UNGUARDED. functools.wraps keeps
+    __name__, __module__ and the docstring, which describe_op and the UI read."""
+    if name in B653_UNGUARDED or getattr(fn, "_mif_b653_guarded", False):
+        return fn
+
+    @functools.wraps(fn)
+    def guarded(*args, **kwargs):
+        with base_while_stepping():
+            return fn(*args, **kwargs)
+    guarded._mif_b653_guarded = True
+    return guarded

@@ -334,7 +334,7 @@ def op_rigid_body_settle(params):
 # ------------------------------------------------------------------------------------------------------ cloth_settle
 
 CLOTH_SETTLE_PARAMS = ("object", "name", "maxFrames", "settleSpeed", "settleFrames", "maxSpeed", "maxSeconds",
-                       "result", "shapeKey", "keepCloth", "allowSimulation")
+                       "result", "shapeKey", "keepCloth", "allowSimulation", "writeAtEnd")
 
 
 def _local_positions(obj, deps):
@@ -364,6 +364,8 @@ def op_cloth_settle(params):
       keepCloth (bool)     default false: the cloth modifier is removed after the write, as applying it would; true
                            keeps it (it then starts from the draped shape)
       allowSimulation (bool) step other live simulations too (refused otherwise)
+      writeAtEnd (bool)    default false: a cloth still moving at maxFrames is written as it is at that frame (a
+                           pinned settle run for a fixed number of frames); a runaway or non-finite cloth never is
     The modifiers after the cloth are switched off while it steps and put back; a modifier before it that changes the
     vertex count is refused. Refused, nothing changed: no CLOTH modifier, MESH on a mesh with shape keys (use
     SHAPE_KEY), a shapeKey name the mesh has, other live simulations without allowSimulation.
@@ -397,6 +399,7 @@ def op_cloth_settle(params):
     if result == "SHAPE_KEY" and keys is not None and keys.key_blocks.get(key_name) is not None:
         raise MifOpError("'%s' already has a shape key '%s' - give another shapeKey. %s" % (obj.name, key_name, tail))
     keep = take_bool(params, "keepCloth", default=False)
+    write_end = take_bool(params, "writeAtEnd", default=False)
     allow = take_bool(params, "allowSimulation", default=False)
     pc = cloth.point_cache
     start = int(pc.frame_start)
@@ -447,6 +450,8 @@ def op_cloth_settle(params):
                 stopped, settled_at = "settled", frame
                 local = _local_positions(obj, deps)
                 break
+        if stopped == "maxFrames" and write_end and speeds:
+            local = _local_positions(obj, deps)
         box_after = [rnd(prev.min(axis=0), 6), rnd(prev.max(axis=0), 6)]
     finally:
         for m in switched:
@@ -462,7 +467,7 @@ def op_cloth_settle(params):
         out["simulationsStepped"] = others
     sc.frame_set(start)
     written = False
-    if settled and local is not None:
+    if (settled or (write_end and stopped == "maxFrames")) and local is not None:
         me = obj.data
         base = [v.co.copy() for v in me.vertices]
         mw = obj.matrix_world
@@ -488,7 +493,8 @@ def op_cloth_settle(params):
     out["written"] = written
     out["frame"] = int(sc.frame_current)
     if not settled:
-        out["note"] = "not written: the cloth did not come to rest (%s)" % stopped
+        out["note"] = ("written at maxFrames, still moving (writeAtEnd)" if written else
+                       "not written: the cloth did not come to rest (%s)" % stopped)
     return out
 
 

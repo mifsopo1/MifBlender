@@ -1,47 +1,43 @@
-MifBlender 1.5.1.
+MifBlender 1.5.2.
 
-724 tools (1.5.0 had 469), tested on Blender 3.6.23, 4.2.17, 4.4.0, 5.0.1, 5.2.1 and 5.3.0 on Windows.
+735 tools (1.5.1 had 724), tested on Blender 3.6.23, 4.2.17, 4.4.0, 5.0.1, 5.2.1 and 5.3.0 on Windows.
 
 New in this release:
 
-- **3D printing.** Check a model and get it ready for a printer, in millimetres: whether it will slice, wall
-  thickness, overhangs, the best way up, real size, hollow shells, splitting into parts with dowel pins, mounts and
-  openings, and a 3MF or STL file.
-- **Print fits by name.** Dowel pins, seams and hinges take a fit - press, slide or loose - instead of a clearance in
-  millimetres.
-- **Roads.** `bl_build_road` lays a race road along a curve, and `bl_road_report` measures it.
-- **Render on another PC.** `bl_render_seats` checks the render machines you list, and `bl_render_offload` renders an
-  animation's frames on them and brings the frames back.
-- **Many more tools** for modelling, mesh editing, UVs, materials, rigging, animation, curves, geometry nodes, sculpting,
-  scenes, files and video.
-- **Blender 5.3 support.** The supported range is now Blender 3.6 to 5.3.
-- **macOS support: process memory and child-process tracking via the system library, and Blender.app resolved for
-  review windows - contributed by Hudsoonvid.** The memory limits on background jobs and simulations now work on a
-  Mac, and `bl_open_for_review` accepts Blender.app. Setup also finds a Blender installed through Steam,
-  `--blender` takes a Blender.app, and on a Mac the server finds a Homebrew ffmpeg for GIF and WebP previews. On Linux
-  and macOS a child process left open for you now starts in a session of its own, so a Ctrl+C in the terminal that
-  started Blender does not end it.
-  macOS: tested by the contributor on Apple Silicon with Blender 5.3; not tested by us.
-  On a Mac: install uv (`brew install uv`), quit Blender, then run `uvx mifblender-mcp setup` in Terminal.
+- **Check a render before it runs.** `bl_render_preflight` looks at a scene for every way a render can run and come
+  out wrong without saying so: the camera, the output folder, the compositor switches, the passes the compositor reads,
+  missing images and the render device. It changes nothing.
+- **Compositor recipes.** `bl_compositor_recipe` puts a named chain on the scene compositor - denoise, glare, a grade
+  with a 1D LUT, lens distortion, a file output, or several in order - switches the compositor on, and renders one
+  small frame with and without the chain so you can see that it changed the picture.
+- **Where two meshes cross.** `bl_mesh_crossing_report` gives the intersection of two meshes as loops of points, each
+  with its length and how deep it goes. Instances count as geometry.
+- **Rigging and skinning.** `bl_weights_smooth` smooths a skin's weights along its edges and normalises them;
+  `bl_limit_weights` keeps each bone's weights inside a capsule round the bone; `bl_rig_deform_test` takes a sweep
+  that turns each bone through a range of angles and measures what the mesh does.
+- **Multires.** `bl_multires_manage` adds levels, applies the base, reshapes from another mesh or rebuilds lower
+  levels from a dense one, and reports the levels and the largest displacement before and after.
+- **Moving parts for 3D printing.** `bl_print_motion` sweeps hinges and slides through their range and reports the
+  first collision and the gap at each step against the fit, without moving anything.
+- **Cloth hems.** `bl_hem_fold_report` measures a garment's hem: folds per metre, how far they go in and out, and
+  whether it reads as cloth, flat, crumpled or banded.
+- **Faces.** `bl_fill_eye_well` brings the skin between an eye and its socket rim forward to the face.
+- **Review marks.** `bl_map_review_marks` reads coloured marks a reviewer drew on a render and says which objects,
+  materials and vertex groups they cover.
+- **Error reports you keep.** `bl_error_report` writes an anonymised report of failed calls to a local file; nothing
+  is sent anywhere.
+- **Writes read themselves back.** Tools that change the scene answer `readBack`: what they read again from Blender
+  after the change, so a write that did not take shows up in the reply.
 
 Fixed:
 
-- **bl_import_mesh no longer clears the scene unless clear_scene is true.** Reading back an exported file used to delete
-  everything else in the scene.
-- **A baked material glows like its source.** A material built from an emission bake kept an Emission Strength of 0.
-- **A DIFFUSE color bake warns that it is not the albedo**, and names BASE_COLOR, the pass for an albedo map.
-- **Weathering preset "stylized"**: edge wear with no grime and no color variation, for flat stylized colors.
-- **Checking on a bake no longer fills the undo history.**
-- **No more false "server out of date" warning** from bl_status, and a call that timed out can be looked up with
-  `bl_request_status`.
+- **Glare on Blender 4.4.** The compositor's glare threshold now reaches the setting Blender 4.4 actually uses; before,
+  a glare could be built and change nothing in the frame.
+- **A GPU render that would fall back to the CPU says so.** When the scene asks Cycles for the GPU and no GPU device
+  is enabled, the render is refused with the reason and the backends that do have a device, instead of rendering
+  slowly on the CPU without a word. `allowCpuFallback` lets it render on the CPU anyway, and tells you.
+- **Overlap checks name a lamp or camera first.** `bl_objects_overlap` and the crossing report refuse an object with
+  no surface before they evaluate the scene.
 
-The book: Building Games With AI Agents: The MifBridge Field Manual is free (CC BY-NC-ND 4.0) and covers MifBlender.
-Its update 2, for MifBlender 1.5.1, lands with this release:
+The book: Building Games With AI Agents: The MifBridge Field Manual is free (CC BY-NC-ND 4.0) and covers MifBlender:
 https://github.com/mifsopo1/MifBridge-Field-Manual/releases/latest
-
-Known issue on Blender 5.3.0: in our test runs, one long Blender session running every MifBlender operation in turn
-crashed Blender inside its own rigid-body code when the frame changed. Each operation passed on its own, MifBlender's
-suites pass on 5.3.0, and 1.5.0 does the same. It is being looked into.
-
-The add-on zip is attached below as `MifBlender-1.5.1.zip`. To install or upgrade with uv: `uvx mifblender-mcp setup`
-(or `--upgrade`).

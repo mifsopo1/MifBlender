@@ -48,7 +48,7 @@ import re
 import bmesh
 import bpy
 
-from .ops_common import (remove_objects, data_name_report, write_rna_property, MifOpError, assign_id_name, check_axis_dict, finite_float, finite_floats,
+from .ops_common import (colorspace_set, remove_objects, data_name_report, write_rna_property, MifOpError, assign_id_name, check_axis_dict, finite_float, finite_floats,
                          finite_int, get_object, mesh_counts, mesh_shape, object_info,
                          reject_unknown, require_editable, rnd, selection_restore,
                          selection_snapshot, select_only, take, take_bool, take_float, take_int, drawn_instances,
@@ -194,6 +194,12 @@ def op_create_primitive(params):
     """
     reject_unknown(params, CREATE_PRIMITIVE_PARAMS, "create_primitive")
     kind = (take(params, "kind", "type", required=True, kind=str) or "").lower()
+    # A SEPARATED SPELLING OF A KIND IS THAT KIND (found from a user's error report, 2026-12-03): Blender's own operator is
+    # primitive_uv_sphere_add, so uv_sphere and UV_SPHERE were refused against an accepted list that says uvsphere. Only
+    # separators are dropped, so no other guess is mapped; the reply names the kind it was read as (kindReadAs).
+    spelled = kind
+    if kind not in PRIMITIVES and kind.replace("_", "").replace(" ", "").replace("-", "") in PRIMITIVES:
+        kind = kind.replace("_", "").replace(" ", "").replace("-", "")
     if kind not in PRIMITIVES:
         raise MifOpError("unknown primitive kind '%s' - accepted: %s. Refused rather than "
                          "defaulted, because a substituted shape looks like success."
@@ -335,13 +341,21 @@ def op_create_primitive(params):
         out["nameNote"] = ("Blender renamed this to '%s' because '%s' was already taken - it "
                            "appends a number rather than failing or overwriting."
                            % (obj.name, name))
+    if spelled != kind:
+        out["kindReadAs"] = kind
     return out
 
 
 def op_transform_object(params):
-    """Move, rotate or scale an object WITHOUT baking it into the mesh data.
+    """Move, rotate or scale an object WITHOUT baking it into the mesh data. rotation [x, y, z] is in RADIANS.
 
     apply_transform and set_origin both bake; there was no way to simply place something.
+
+    THE ROTATION THE OBJECT REALLY HAS (2026-12-02, found 2026-11-26 on a glTF mesh): rotation [180, 0, 0] was taken
+    as radians and the reply's object.rotationEulerRad read [0, 0, 0], because that is rotation_euler, which a
+    QUATERNION object ignores. after.rotationInForce now reads the property the mode uses (rotation_quaternion w x y z,
+    rotation_axis_angle angle x y z, or the Euler in its order), and a component over 2*pi - almost always degrees - is
+    named in degreesWarning. The angles are still written; a turn past a full circle can be meant.
 
     ROTATION GOES TO THE FIELD THE OBJECT ACTUALLY USES. Blender evaluates rotation_euler ONLY when
     rotation_mode is one of the Euler orders; a QUATERNION or AXIS_ANGLE object ignores it entirely.
@@ -430,6 +444,17 @@ def op_transform_object(params):
         "scale": rnd(list(obj.matrix_world.to_scale())),
         "rotationMode": obj.rotation_mode,
     }
+    out["after"]["rotationInForce"] = _rotation_in_force(obj)
+    out["rotationUnit"] = "radians"
+    if want_rot is not None:
+        big = [axis for axis, v in zip("xyz", want_rot) if abs(v) > 2 * math.pi + 1e-9]
+        if big:
+            out["degreesWarning"] = (
+                "rotation %s %s past 2*pi (%s) - rotation is in RADIANS, and a value that large is almost always "
+                "degrees. It was written as radians; if degrees were meant, send %s."
+                % ("/".join(big), "is" if len(big) == 1 else "are",
+                   ", ".join("%s=%g" % (a, v) for a, v in zip("xyz", want_rot) if a in big),
+                   rnd([math.radians(v) for v in want_rot], 6)))
     out["bakedNote"] = ("this changed the OBJECT transform only - the mesh data is untouched. "
                         "apply_transform is what bakes it in, and export writes the object "
                         "transform unless you do.")
@@ -455,6 +480,18 @@ def op_transform_object(params):
         # for every mode but XYZ.
         out["rotationModeNote"] = rotation_mode_note(obj, written[-1])
     return out
+
+
+def _rotation_in_force(obj):
+    """{mode, property, value}: the rotation property obj's rotation_mode evaluates, as stored (radians)."""
+    mode = obj.rotation_mode
+    if mode == "QUATERNION":
+        return {"mode": mode, "property": "rotation_quaternion", "value": rnd(list(obj.rotation_quaternion), 6),
+                "order": "w x y z"}
+    if mode == "AXIS_ANGLE":
+        return {"mode": mode, "property": "rotation_axis_angle", "value": rnd(list(obj.rotation_axis_angle), 6),
+                "order": "angle x y z"}
+    return {"mode": mode, "property": "rotation_euler", "value": rnd(list(obj.rotation_euler), 6), "order": mode}
 
 
 def _transform_pivot(obj, raw, want_loc, want_rot, want_scale, relative):
@@ -652,9 +689,14 @@ def op_set_parent(params):
       includeParents (bool)  with bones; default true for ARMATURE_AUTO, false for ARMATURE_NAME: each named bone's
                              deform parent joins the run, so a finger added to a weighted hand takes its share FROM the
                              hand rather than doubling it
+      capsules (dict)        with ARMATURE_AUTO (2026-12-02): {bone: radius | [headRadius, tailRadius]} metres, world -
+                             after the weights are made, each named bone keeps weight only inside a capsule round its rest
+                             segment and hands the rest to its parent chain (limit_weights; reply capsules) - heat carried
+                             hair fused to a sleeve with the arm
     """
     reject_unknown(params, ("object", "name", "parent", "clear", "keepTransform", "type", "bone", "fallback",
-                            "maxInfluences", "bones", "includeParents", "headTail", "vertices", "memoryBudgetGB"),
+                            "maxInfluences", "bones", "includeParents", "headTail", "vertices", "memoryBudgetGB",
+                            "capsules"),
                    "set_parent")
     # HEAD TO TAIL (2026-10-06; 5.2 adds the slider): a bone parent's space sits at the bone's tail; headTail 0 puts
     # it at the head, 0.5 at the middle - through the parent inverse, on every build.
@@ -678,6 +720,13 @@ def op_set_parent(params):
             params.get("type") or "").upper() != "ARMATURE_AUTO":
         raise MifOpError("fallback and maxInfluences fill what automatic weights left empty - they go with type "
                          "ARMATURE_AUTO. NOTHING was changed.")
+    capsules = None
+    if params.get("capsules") is not None:
+        if str(params.get("type") or "").upper() != "ARMATURE_AUTO":
+            raise MifOpError("capsules limit what automatic weights give each bone - they go with type ARMATURE_AUTO. "
+                             "NOTHING was changed.")
+        from .ops_rig import parse_capsules                     # noqa: PLC0415
+        capsules = parse_capsules(params["capsules"], "NOTHING was changed.")
     if params.get("memoryBudgetGB") is not None and str(params.get("type") or "").upper() != "ARMATURE_AUTO":
         raise MifOpError("memoryBudgetGB bounds heat weighting's memory - it goes with type ARMATURE_AUTO. NOTHING was "
                          "changed.")
@@ -758,6 +807,8 @@ def op_set_parent(params):
             # WITH BONES TOO (FOUND 2026-11-09): the fallback was refused beside bones, so a heat run that failed on a
             # large mesh left no typed way on; it fills the unweighted vertices from the named bones (and their parents)
             out.update(_fill_unweighted(obj, new_parent, fallback, max_inf, only=set(out.get("groupsWritten") or [])))
+        if capsules is not None:
+            out["capsules"] = _capsules_after(obj, new_parent, capsules)
         return out
     import mathutils
     bpy.context.view_layer.update()
@@ -768,6 +819,8 @@ def op_set_parent(params):
         out = _parent_to_armature(obj, new_parent, ptype, keep, parent_before)
         if fallback != "NONE":
             out.update(_fill_unweighted(obj, new_parent, fallback, max_inf))
+        if capsules is not None:
+            out["capsules"] = _capsules_after(obj, new_parent, capsules)
         return out
     before_parent, before_world = parent_of(obj), world()
     kept = obj.matrix_world.copy()
@@ -807,6 +860,18 @@ def op_set_parent(params):
                           "child's own transform cannot always undo that.")
     if clear and before_parent is None:
         out["note"] = "'%s' had no parent, so there was nothing to clear." % obj.name
+    return out
+
+
+def _capsules_after(obj, arm, capsules):
+    """set_parent ARMATURE_AUTO capsules: limit_weights over what heat weighting wrote. A bone named in capsules with no
+    group on the mesh (heat gave it nothing) is reported, not refused - the parenting has already happened."""
+    from .ops_rig import limit_weights_to_capsules            # noqa: PLC0415
+    have = {n: r for n, r in capsules.items() if obj.vertex_groups.get(n) is not None}
+    out = limit_weights_to_capsules(obj, arm, have) if have else {"bones": [], "verticesChanged": 0}
+    missing = sorted(set(capsules) - set(have))
+    if missing:
+        out["noGroup"] = missing
     return out
 
 
@@ -1988,18 +2053,29 @@ def op_join_objects(params):
     its own name (a copy under its source's) - as a face count and [start, end) runs, read off an INT face attribute put
     on every part before the join and removed after it (_tag_join_sources / _read_join_ranges), since join() does not
     say in which order it appends them.
+
+    uvIntoFreeSpace (2026-12-02; FOUND 2026-11-26: a join kept every source's 0-1 layout on top of the target's, so the
+    joined mesh's islands overlapped until a full repack moved the target's too): true or {margin} keeps the target's
+    UVs where they are and moves each source's layout, as one block scaled uniformly, into the largest free rectangle
+    left (ops_mesh.uv_into_free_space, by faceRanges). The reply's uvIntoFreeSpace names each block's scale and place,
+    targetUvDrift (0 when the target's UVs did not move) and overlappingIslandPairsAfter; a source with no room left is
+    named in its warning, its UVs not moved. Works on every build: no pack_islands option is needed.
     """
     # previewId is the change cap's commit (cap.PREVIEWABLE): server.py hands {previewId} alone to cap.take_commit, which
     # swaps in the stored request before this runs, so the op never reads it - it is listed so the declared contract
     # (describe_op, parity_check) matches what a caller sends, as every other previewed op lists it.
     reject_unknown(params, ("target", "objects", "sources", "pattern", "collection", "renameSuffix", "keepSources",
-                            "visible", "previewId"), "join_objects")
+                            "visible", "previewId",
+                            # each source's UV layout moved into the space the target's leaves free (2026-12-02)
+                            "uvIntoFreeSpace"), "join_objects")
     _require_object_mode("join_objects")
     keep = take_bool(params, "keepSources", default=False)
     visible = take_bool(params, "visible", default=False)
     probe = get_object(take(params, "target", required=True))
     params, selected = join_selection(params, probe)
     if probe.type == "ARMATURE":
+        if params.get("uvIntoFreeSpace") not in (None, False):
+            raise MifOpError("uvIntoFreeSpace moves mesh UVs; an armature has none. NOTHING was changed.")
         if keep:
             raise MifOpError("keepSources joins copies of MESH sources; an armature join renames and repoints bones, so "
                              "it consumes its sources. NOTHING was changed.")
@@ -2009,6 +2085,17 @@ def op_join_objects(params):
         return out
     if params.get("renameSuffix") is not None:
         raise MifOpError("renameSuffix is for joining armatures. NOTHING was changed.")
+    free_uv = params.get("uvIntoFreeSpace")
+    free_margin = None
+    if free_uv not in (None, False):
+        if free_uv is True:
+            free_uv = {}
+        if not isinstance(free_uv, dict) or any(k != "margin" for k in free_uv):
+            raise MifOpError("uvIntoFreeSpace is true or {margin} (a 0-0.2 share of the tile, default 0.01), not %r. "
+                             "NOTHING was changed." % (params.get("uvIntoFreeSpace"),))
+        free_margin = free_uv.get("margin", 0.01)
+        if isinstance(free_margin, bool) or not isinstance(free_margin, (int, float)) or not 0.0 <= free_margin <= 0.2:
+            raise MifOpError("uvIntoFreeSpace.margin is 0 to 0.2 of the tile, not %r. NOTHING was changed." % free_margin)
     target = get_object(take(params, "target", required=True), want_mesh=True)
     names = take(params, "objects", "sources", required=True)
     if not hasattr(names, "__len__") or isinstance(names, str):
@@ -2104,6 +2191,9 @@ def op_join_objects(params):
             "whatever WAS merged; re-read it before continuing."
             % (len(gone), len(names), ", ".join(left)))
 
+    free_rows = None
+    if free_margin is not None:
+        free_rows = _join_uv_free_space(target, face_ranges, free_margin)
     slots_after = [s.material.name if s.material else None for s in target.material_slots]
     if visible:
         target.hide_render = False                  # visible: the joined mesh renders (a hidden part made it keep hide_render)
@@ -2129,6 +2219,7 @@ def op_join_objects(params):
         # where each part's faces landed in the joined mesh: [start, end) runs, read off a tag put on before the join
         "faceRanges": face_ranges,
         "sourceModifiersDropped": dropped_mods or None,
+        **({"uvIntoFreeSpace": free_rows} if free_rows is not None else {}),
         "modifierWarning": ("the join kept '%s''s modifier stack and dropped every source's: %s. Their geometry "
                             "joined without them - re-add on the target what it still needs (a Smooth by Angle, "
                             "a Weighted Normal), or apply them on the sources before joining."
@@ -2168,6 +2259,38 @@ def join_selection(params, target):
     out["objects"] = names
     return out, {"selector": sel, sel: params[sel], "matched": len(matched), "skippedNotJoinable": skipped or None}
 _JOIN_TAG = "mif_join_part"
+
+
+def _join_uv_free_space(target, face_ranges, margin):
+    """join_objects uvIntoFreeSpace: the target's UVs stay, and each source's layout is moved as a block into the space
+    the ones before it leave free (ops_mesh.uv_into_free_space), on the joined mesh's active UV layer. Read back: the
+    target's UVs unchanged, and every placed block inside the tile."""
+    from .ops_mesh import _layer_overlaps, uv_into_free_space          # noqa: PLC0415
+    me = target.data
+    if not me.uv_layers or not face_ranges:
+        return {"moved": [], "note": "the joined mesh has no UV layer, or its parts could not be read - nothing moved"}
+    name = (me.uv_layers.active or me.uv_layers[0]).name
+    parts = [(row["object"], [i for a, b in row["ranges"] for i in range(a, b)]) for row in face_ranges]
+    lay = me.uv_layers[name]
+    before = [0.0] * (2 * len(lay.data))
+    lay.data.foreach_get("uv", before)
+    rows = uv_into_free_space(me, name, parts, margin)
+    after = [0.0] * (2 * len(me.uv_layers[name].data))
+    me.uv_layers[name].data.foreach_get("uv", after)
+    fixed = [li for fi in parts[0][1] for li in range(me.polygons[fi].loop_start,
+                                                      me.polygons[fi].loop_start + me.polygons[fi].loop_total)]
+    drift = max((abs(after[2 * li + k] - before[2 * li + k]) for li in fixed for k in (0, 1)), default=0.0)
+    ov = _layer_overlaps(me, name)
+    out = {"layer": name, "margin": margin, "kept": parts[0][0], "moved": rows,
+           "targetUvDrift": round(drift, 9), "overlappingIslandPairsAfter": ov["shared"] + ov["unconfirmed"],
+           "note": ("each source's layout is moved whole and scaled uniformly to fit the largest free rectangle, so "
+                    "a block's islands keep their places and density relative to each other; scale says how much "
+                    "texel density each source gave up")}
+    unplaced = [r["object"] for r in rows if r["placedAt"] is None]
+    if unplaced:
+        out["warning"] = ("no free space was left for %s - their UVs were not moved. A smaller margin, or uv_pack on the "
+                          "joined mesh, makes room" % ", ".join(str(u) for u in unplaced))
+    return out
 
 
 def _tag_join_sources(objs):
@@ -2505,6 +2628,7 @@ def op_separate_mesh(params):
 
     before = set(bpy.data.objects.keys())
     snapshot = selection_snapshot()
+    mode_note = None
     try:
         bpy.ops.object.select_all(action="DESELECT")
         obj.select_set(True)
@@ -2519,8 +2643,9 @@ def op_separate_mesh(params):
         try:
             if bpy.context.mode != "OBJECT":
                 bpy.ops.object.mode_set(mode="OBJECT")
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001 - the separate stands; a mode not put back is in warnings
+            mode_note = ("Blender is still in %s mode after the separate: OBJECT mode would not come back (%s: %s)"
+                         % (bpy.context.mode, type(exc).__name__, exc))
         selection_restore(snapshot)
 
     made = sorted(n for n in bpy.data.objects.keys() if n not in before)
@@ -2535,6 +2660,8 @@ def op_separate_mesh(params):
         out["note"] = ("nothing was separated - the mesh has only one %s, so there was nothing to "
                        "split on. createdCount:0 is the measured result, not a failure."
                        % ("loose part" if mode == "loose" else "material in use"))
+    if mode_note:
+        out["warnings"] = [mode_note]
     return out
 
 
@@ -2931,7 +3058,7 @@ def op_convert_object(params):
         me = ev.to_mesh()
         evaluated_verts = len(me.vertices)
         ev.to_mesh_clear()
-    except Exception:                                                         # noqa: BLE001
+    except Exception:  # noqa: BLE001 - probe: an object with no mesh form has nothing to compare
         pass                     # an object with no mesh form (an empty) has nothing to compare, and says so below
     # WHAT THE CONVERSION DESTROYS AND THE BAKE COUNT CANNOT SEE. MEASURED 2026-09-16 on 3.6.23, 4.2.17, 4.4.0, 5.0.1
     # and 5.2.1 through this op (scratchpad measure_instances_through_ops.py, measure_instance_sources_convert.py): a
@@ -4347,6 +4474,8 @@ CREATE_CURVES_PARAMS = (
     "surface", "uvMap", "count", "length", "pointsPerCurve", "direction", "customDirection", "densityGroup", "seed",
     # Blender's own Empty Hair, and its Quick Fur preset (2026-10-06)
     "surfaceDeform", "preset", "density", "radius", "viewPercentage", "applyHairGuides", "useNoise", "useFrizz",
+    # curves from point arrays (2026-12-04): radius above is then each point's
+    "curves",
 )
 _CURVES_NOTES = dict(_GN_NOTES, points="a Curves object's points come from a geometry node group, or from surface "
                                        "and count here: guide curves spawned on the surface mesh.")
@@ -4654,6 +4783,201 @@ def _spawn_guides(obj, req):
     return out
 
 
+_ARRAY_MAX_POINTS = 1000000
+_ARRAY_CURVE_TYPE = 0      # CATMULL_ROM, what Curves.add_curves leaves on 4.2-5.x and Blender's hair tools draw with
+_ARRAY_TOL = 1e-5          # float32 positions and radii round-trip well inside this at metre scale
+
+
+def _arrays_request(params):
+    """curves [[x, y, z, ...], ...] (each curve flat, or a list of [x, y, z]) and radius (one number, or a list per
+    curve of one per point), checked before anything is created. Every refusal ends 'NOTHING was created.'"""
+    tail = "NOTHING was created."
+    others = [k for k in ("surface", "uvMap", "count", "length", "pointsPerCurve", "direction", "customDirection",
+                          "densityGroup", "seed", "surfaceDeform", "preset", "density", "viewPercentage",
+                          "applyHairGuides", "useNoise", "useFrizz") if params.get(k) is not None]
+    if others:
+        raise MifOpError("curves gives the points themselves; %s %s for curves grown on a surface - give one or the "
+                         "other. %s" % (", ".join(others), "is" if len(others) == 1 else "are", tail))
+    raw = params["curves"]
+    if not isinstance(raw, list) or not raw:
+        raise MifOpError("curves is a list of curves, each [x, y, z, x, y, z, ...] or [[x, y, z], ...], got %r. %s"
+                         % (type(raw).__name__ if isinstance(raw, list) else raw, tail))
+    if len(raw) > _GUIDE_MAX:
+        raise MifOpError("curves holds %d curves; at most %d in one call. %s" % (len(raw), _GUIDE_MAX, tail))
+    pts, sizes = [], []
+    for i, c in enumerate(raw):
+        if not isinstance(c, list):
+            raise MifOpError("curves[%d] is a list of coordinates, got %r. %s" % (i, c, tail))
+        if c and all(isinstance(p, (list, tuple)) for p in c):
+            if any(len(p) != 3 for p in c):
+                raise MifOpError("curves[%d] holds points that are not [x, y, z]. %s" % (i, tail))
+            flat = [x for p in c for x in p]
+        else:
+            flat = c
+        if len(flat) % 3:
+            raise MifOpError("curves[%d] has %d numbers, not a whole number of [x, y, z] points. %s"
+                             % (i, len(flat), tail))
+        if len(flat) < 6:
+            raise MifOpError("curves[%d] has %d point(s); a curve takes at least 2. %s" % (i, len(flat) // 3, tail))
+        try:
+            vals = finite_floats(flat, "curves[%d]" % i)
+        except MifOpError as exc:
+            raise MifOpError("%s %s" % (str(exc).rstrip("."), tail))
+        pts.extend(vals)
+        sizes.append(len(vals) // 3)
+    total = sum(sizes)
+    if total > _ARRAY_MAX_POINTS:
+        raise MifOpError("curves holds %d points; at most %d in one call. %s" % (total, _ARRAY_MAX_POINTS, tail))
+    rad = params.get("radius")
+    radii = None
+    if rad is not None:
+        if isinstance(rad, list):
+            if len(rad) != len(sizes):
+                raise MifOpError("radius has %d entries and curves %d - give one list per curve (one radius per "
+                                 "point), or one number for every point. %s" % (len(rad), len(sizes), tail))
+            radii = []
+            for i, (r, n) in enumerate(zip(rad, sizes)):
+                if not isinstance(r, list) or len(r) != n:
+                    raise MifOpError("radius[%d] must list %d radii, one per point of curves[%d], got %r. %s"
+                                     % (i, n, i, r, tail))
+                try:
+                    radii.extend(finite_floats(r, "radius[%d]" % i))
+                except MifOpError as exc:
+                    raise MifOpError("%s %s" % (str(exc).rstrip("."), tail))
+        else:
+            try:
+                radii = [finite_float(rad, "radius")] * total
+            except MifOpError as exc:
+                raise MifOpError("%s %s" % (str(exc).rstrip("."), tail))
+        if min(radii) < 0.0:
+            raise MifOpError("radius %g is negative; a radius is 0 or more. %s" % (min(radii), tail))
+    return {"points": pts, "sizes": sizes, "radii": radii}
+
+
+def _write_curve_arrays(obj, plan):
+    """Fill the empty Curves object `obj` with the planned curves, then read every position and radius back off its
+    data. Curves.add_curves writes them on 4.2 and later; on 3.3-4.1, which have no way to resize a Curves datablock
+    from Python, a POLY legacy curve holding the points is converted with object.convert(target='CURVES') (measured
+    on 3.6.23: positions and radii carried exactly) and its data handed to `obj`."""
+    import numpy as np                                    # noqa: PLC0415 - Blender bundles numpy on every build
+    sizes, pts, radii = plan["sizes"], plan["points"], plan["radii"]
+    curves = obj.data
+    if "add_curves" in bpy.types.Curves.bl_rna.functions:
+        route = "Curves.add_curves"
+        curves.add_curves(sizes)
+        curves.attributes["position"].data.foreach_set("vector", np.asarray(pts, np.float32).ravel())
+        if radii is not None:
+            at = curves.attributes.get("radius") or curves.attributes.new("radius", "FLOAT", "POINT")
+            at.data.foreach_set("value", np.asarray(radii, np.float32))
+    else:
+        route = "object.convert(target='CURVES')"
+        curves = _arrays_by_convert(obj, plan)
+    ct = curves.attributes.get("curve_type")
+    if ct is None:
+        ct = curves.attributes.new("curve_type", "INT8", "CURVE")
+    ct.data.foreach_set("value", [_ARRAY_CURVE_TYPE] * len(sizes))
+    curves.update_tag()
+    back, lens = _curves_read_back(curves, plan)
+    if not back["matches"]:
+        raise MifOpError("the curves read back off '%s' differ from the arrays given (%s)" % (obj.name, back))
+    return {"curveCount": len(lens), "pointsPerCurve": lens if len(lens) <= 64 else None,
+            "radiusPerPoint": radii is not None, "curveType": "CATMULL_ROM", "madeBy": route, "readBack": back,
+            "space": "the object's own (local) space"}
+
+
+def _curves_read_back(curves, plan):
+    """Every position and radius re-read off the Curves datablock and compared with the plan: (readBack, lengths)."""
+    import numpy as np                                    # noqa: PLC0415
+    sizes, pts, radii = plan["sizes"], plan["points"], plan["radii"]
+    n_pts = len(curves.points)
+    got = np.empty(n_pts * 3, np.float32)
+    curves.attributes["position"].data.foreach_get("vector", got)
+    lens = [c.points_length for c in curves.curves]
+    want = np.asarray(pts, np.float64)
+    pos_err = float(np.abs(got.astype(np.float64) - want).max()) if n_pts * 3 == len(want) else None
+    back = {"curves": len(lens), "points": n_pts, "pointsPerCurveMatch": lens == sizes,
+            "maxPositionError": round(pos_err, 9) if pos_err is not None else None}
+    rat = curves.attributes.get("radius")
+    if radii is not None:
+        if rat is None:
+            back["maxRadiusError"] = None
+        else:
+            rg = np.empty(n_pts, np.float32)
+            rat.data.foreach_get("value", rg)
+            back["maxRadiusError"] = round(float(np.abs(rg.astype(np.float64) - np.asarray(radii)).max()), 9) \
+                if n_pts == len(radii) else None
+            back["radiusMin"], back["radiusMax"] = round(float(rg.min()), 6), round(float(rg.max()), 6)
+    back["matches"] = (back["curves"] == len(sizes) and back["points"] == sum(sizes) and back["pointsPerCurveMatch"]
+                       and pos_err is not None and pos_err <= _ARRAY_TOL
+                       and (radii is None or (back.get("maxRadiusError") is not None
+                                              and back["maxRadiusError"] <= _ARRAY_TOL)))
+    return back, lens
+
+
+def _arrays_by_convert(obj, plan):
+    """3.3-4.1: a POLY legacy curve with the points, converted to CURVES; its new datablock replaces obj's empty one.
+    The temporary object, the legacy curve and the empty Curves datablock are removed; the attributes the legacy curve
+    brings that add_curves would not (tilt, normal_mode, cyclic, and radius when none was asked) are dropped, so the
+    two routes hand back the same datablock."""
+    sizes, pts, radii = plan["sizes"], plan["points"], plan["radii"]
+    cu = bpy.data.curves.new(obj.name + "_mifarr", "CURVE")
+    cu.dimensions = "3D"
+    k = 0
+    for n in sizes:
+        sp = cu.splines.new("POLY")
+        sp.points.add(n - 1)
+        for p in sp.points:
+            p.co = (pts[3 * k], pts[3 * k + 1], pts[3 * k + 2], 1.0)
+            p.radius = radii[k] if radii is not None else 1.0
+            k += 1
+    tmp = bpy.data.objects.new(cu.name, cu)
+    bpy.context.scene.collection.objects.link(tmp)
+    view_layer = bpy.context.view_layer
+    was_active = view_layer.objects.active
+    was_selected = [o for o in view_layer.objects if o.select_get()]
+    try:
+        bpy.ops.object.select_all(action="DESELECT")
+        tmp.select_set(True)
+        view_layer.objects.active = tmp
+        try:
+            bpy.ops.object.convert(target="CURVES")
+        except RuntimeError as exc:
+            raise MifOpError("Blender %s could not convert the points to a Curves datablock: %s"
+                             % (bpy.app.version_string, str(exc).strip()))
+        if tmp.type != "CURVES":
+            raise MifOpError("Blender %s left the points as a %s, not CURVES" % (bpy.app.version_string, tmp.type))
+        new = tmp.data
+    finally:
+        try:
+            bpy.ops.object.select_all(action="DESELECT")
+        except RuntimeError:
+            pass
+        in_layer = {o.name for o in view_layer.objects}   # once: a bpy collection lookup per object is quadratic
+        for o in was_selected:
+            if o.name in in_layer:
+                o.select_set(True)
+        view_layer.objects.active = was_active if was_active is not None and \
+            was_active.name in in_layer else None
+    empty = obj.data
+    obj.data = new
+    new.name = empty.name
+    remove_objects([tmp])
+    if empty.users == 0:
+        bpy.data.hair_curves.remove(empty)
+    # THE LEGACY CURVE KEEPS ONE USER AFTER THE CONVERT (measured on 3.6.23, with no object left holding it), so it is
+    # removed when no object uses it rather than when its count says 0
+    if not any(o.data == cu for o in bpy.data.objects):
+        bpy.data.curves.remove(cu)
+    for nm in ("tilt", "normal_mode", "cyclic") + (("radius",) if radii is None else ()):
+        at = new.attributes.get(nm)
+        if at is not None:
+            try:
+                new.attributes.remove(at)
+            except RuntimeError:
+                pass
+    return new
+
+
 def op_create_curves(params):
     """A CURVES object - Blender's hair/curves type, driven by geometry nodes, or grown as guides on a surface.
 
@@ -4692,8 +5016,33 @@ def op_create_curves(params):
         density (str)            LOW (1000 curves) | MEDIUM (default, 10000) | HIGH (100000)
         length (m)               default 0.1; radius (m) default 0.001; viewPercentage 0-1, default 1
         applyHairGuides / useNoise / useFrizz (bool)   default true
+      curves (list)              CURVES FROM POINT ARRAYS (2026-12-04): [[x, y, z, x, y, z, ...], ...] - each curve
+                                 flat, or a list of [x, y, z] - at least 2 points a curve, in the object's own space.
+                                 Not with surface or the guide keys. radius then is one number for every point, or a
+                                 list per curve with one radius per point. Reply: curveCount, pointCount, curveType
+                                 CATMULL_ROM, madeBy (Curves.add_curves on 4.2+, object.convert on 3.3-4.1) and readBack
+                                 {curves, points, pointsPerCurveMatch, maxPositionError, maxRadiusError, radiusMin,
+                                 radiusMax, matches}: every position and radius re-read off the datablock.
     """
     reject_unknown(params, CREATE_CURVES_PARAMS, "create_curves", _CURVES_NOTES)
+    if params.get("curves") is not None:
+        plan = _arrays_request(params)
+        out = _gn_object(params, "hair_curves", "create_curves", "Curves")
+        obj = bpy.data.objects.get(out["name"])
+        try:
+            out.update(_write_curve_arrays(obj, plan))
+        except MifOpError as exc:
+            # A build that cannot make the curves is known only once it tries: the object goes again.
+            data = obj.data
+            remove_objects([obj])
+            if data is not None and data.users == 0:
+                bpy.data.hair_curves.remove(data)
+            raise MifOpError("%s NOTHING was created." % str(exc).rstrip("."))
+        out["isEmpty"] = out["curveCount"] == 0
+        out["pointCount"] = out["readBack"]["points"]
+        out["note"] = ("the curves are stored on the object itself, in its own space (location, rotation and scale "
+                       "place them); a geometry node group on it reads them as its input curves")
+        return out
     req = _guide_request(params)
     if req is not None and (req["deform"] or req["fur"] is not None):
         return _create_blender_hair(params, req)
@@ -5674,24 +6023,8 @@ def op_create_texture(params):
     except MifOpError as exc:
         raise MifOpError("%s NOTHING was created." % str(exc).rstrip("."))
 
-    loaded_now = False
-    cs_note = None
-    if path is not None:
-        from .ops_material import load_image_file   # noqa: PLC0415 - the one loader set_material_texture uses
-        img, loaded_now = load_image_file(path, tail="NOTHING was created.")
-        chosen = str(want_cs) if want_cs else "Non-Color"
-        try:
-            img.colorspace_settings.name = chosen
-        except TypeError:
-            cs_valid = [i.identifier for i in img.colorspace_settings.bl_rna.properties["name"].enum_items]
-            if loaded_now:
-                bpy.data.images.remove(img)
-            raise MifOpError("'%s' is not a colour space on this Blender. Available: %s. NOTHING was created."
-                             % (chosen, ", ".join(cs_valid)))
-        if not loaded_now:
-            cs_note = ("'%s' was already loaded, so the existing datablock is used and its colour space is now %s - "
-                       "that applies everywhere it is used." % (img.name, img.colorspace_settings.name))
-
+    # settings are checked before the image load below, which can load an image or retype an existing one's colour
+    # space - a settings refusal after it said NOTHING was created with that change already made
     settings = params.get("settings")
     if settings is not None:
         if not isinstance(settings, dict) or not settings:
@@ -5708,29 +6041,56 @@ def op_create_texture(params):
         if unknown:
             raise MifOpError("a %s texture has no writable %s. It has: %s. NOTHING was created."
                              % (kind, ", ".join(unknown), ", ".join(sorted(writable))))
-    tex = existing if existing is not None else bpy.data.textures.new(name, type=kind)
+    loaded_now = False
+    cs_note = None
+    cs_was = None
+    tex = None
     applied = {}
-    if settings:
-        undo = []
-        try:
-            for k, v in settings.items():
-                old = getattr(tex, k)
-                undo.append((k, old if not hasattr(old, "__len__") or isinstance(old, str) else list(old)))
-                write_rna_property(tex, k, v, "NOTHING was created.", "texture '%s' (%s)" % (tex.name, kind), kind,
-                                   ())
-                got = getattr(tex, k)
-                applied[k] = round(got, 6) if isinstance(got, float) else (list(got) if hasattr(got, "__len__")
-                                                                           and not isinstance(got, str) else got)
-        except MifOpError:
-            if existing is None:
-                bpy.data.textures.remove(tex)
-            else:
-                for k, old in reversed(undo):
-                    try:
-                        setattr(tex, k, old)
-                    except (TypeError, ValueError, AttributeError):
-                        pass
-            raise
+    undo = []
+    # ONE rollback for everything this makes or changes: a settings value Blender refuses is found only by writing it,
+    # after the image is loaded (or an already-loaded one's colour space retyped), so that refusal takes back the
+    # image as well as the texture - it said NOTHING was created with the image left behind (read 2026-12-03)
+    try:
+        if path is not None:
+            from .ops_material import load_image_file   # noqa: PLC0415 - the one loader set_material_texture uses
+            img, loaded_now = load_image_file(path, tail="NOTHING was created.")
+            chosen = str(want_cs) if want_cs else "Non-Color"
+            if not loaded_now:
+                cs_was = img.colorspace_settings.name
+            try:
+                colorspace_set(img.colorspace_settings, chosen)
+            except TypeError:
+                cs_valid = [i.identifier for i in img.colorspace_settings.bl_rna.properties["name"].enum_items]
+                raise MifOpError("'%s' is not a colour space on this Blender. Available: %s. NOTHING was created."
+                                 % (chosen, ", ".join(cs_valid)))
+            if not loaded_now:
+                cs_note = ("'%s' was already loaded, so the existing datablock is used and its colour space is now %s "
+                           "- that applies everywhere it is used." % (img.name, img.colorspace_settings.name))
+        tex = existing if existing is not None else bpy.data.textures.new(name, type=kind)
+        for k, v in (settings or {}).items():
+            old = getattr(tex, k)
+            undo.append((k, old if not hasattr(old, "__len__") or isinstance(old, str) else list(old)))
+            write_rna_property(tex, k, v, "NOTHING was created.", "texture '%s' (%s)" % (tex.name, kind), kind, ())
+            got = getattr(tex, k)
+            applied[k] = round(got, 6) if isinstance(got, float) else (list(got) if hasattr(got, "__len__")
+                                                                       and not isinstance(got, str) else got)
+    except MifOpError:
+        if tex is not None and existing is None:
+            bpy.data.textures.remove(tex)
+        elif tex is not None:
+            for k, old in reversed(undo):
+                try:
+                    setattr(tex, k, old)
+                except (TypeError, ValueError, AttributeError):
+                    pass
+        if loaded_now:
+            bpy.data.images.remove(img)
+        elif cs_was is not None:
+            try:
+                colorspace_set(img.colorspace_settings, cs_was)
+            except TypeError:
+                pass
+        raise
     if img is not None:
         tex.image = img
     if intensity is not None:
@@ -6154,7 +6514,7 @@ def op_create_mesh(params):
                                          side the normal should face
       edges [[a,b], ...]                 loose edges (an edge already on a face is reported in edgesOnFaces)
       materialIndices [int, ...]         one slot per face; without 'materials' the slots are made empty, for
-                                         set_material_slots or assign_material to fill
+                                         set_material_slots to fill
       materials [name, ...]              existing materials, one per slot, in order
       uvs {layer: [[[u,v], ...], ...]}   one row per face, one [u,v] per corner in the face's order; the first layer
                                          is the active one

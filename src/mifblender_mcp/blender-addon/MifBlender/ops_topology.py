@@ -24,7 +24,7 @@ import bmesh
 import bpy
 from mathutils import Matrix, Vector
 
-from .ops_common import (remove_objects, MifOpError, finite_floats, get_object, mesh_counts, reject_unknown, require_editable, rnd,
+from .ops_common import (remove_objects, MifOpError, finite_float, finite_floats, finite_int, get_object, mesh_counts, reject_unknown, require_editable, rnd,
                          shared_data_note, take, take_bool, take_float, take_int, _open_collapsed_uvs, triangulate_ngons)
 
 
@@ -151,6 +151,15 @@ def op_extrude_mesh(params):
     vertices. The originals of a face extrude are removed (the region's bottom is inside the new walls), as Blender's
     own extrude does. Reply: per step the new vertex, edge and face indices; the last step's are top*, ready for the
     next call; counts before and after.
+
+    MANIFOLD (2026-12-02), Blender's Extrude Manifold: mode MANIFOLD on FACES extrudes the region as REGION does, then
+    folds away every side wall that lies in the plane of the face across its rim edge - the doubled wall an inward
+    extrude along a side leaves, or the seam an outward one leaves - by welding the rim's old vertices onto their moved
+    copies, so that neighbour shrinks or stretches in its own plane. A cube's top pushed down 0.5 is a shorter closed
+    cube, not one with a second wall inside each side. A rim vertex where a wall stands on open surface (a pocket's
+    wall) keeps its wall, as REGION does, counted in wallsLeft. One step, by distance or offset only; a move past a
+    neighbour's far side is refused. Reply: manifold {wallsOnNeighbours, wallsRemoved, rimVerticesWelded,
+    neighboursResized, wallsLeft}, and boundaryEdgesBefore / After.
     """
     reject_unknown(params, _EXTRUDE_KEYS, "extrude_mesh")
     obj = _target(params, "extrude_mesh")
@@ -158,8 +167,15 @@ def op_extrude_mesh(params):
     if kind not in ("FACES", "EDGES", "VERTS"):
         raise MifOpError("elements must be FACES, EDGES or VERTS, got %r. NOTHING was changed." % kind)
     mode = str(take(params, "mode", default="REGION", kind=str)).upper()
-    if mode not in ("REGION", "INDIVIDUAL"):
-        raise MifOpError("mode must be REGION or INDIVIDUAL, got %r. NOTHING was changed." % mode)
+    if mode not in ("REGION", "INDIVIDUAL", "MANIFOLD"):
+        raise MifOpError("mode must be REGION, INDIVIDUAL or MANIFOLD, got %r. NOTHING was changed." % mode)
+    if mode == "MANIFOLD":
+        if kind != "FACES":
+            raise MifOpError("mode MANIFOLD extrudes a region of FACES. NOTHING was changed.")
+        bad = [k for k in ("scale", "rotate", "steps") if params.get(k) is not None]
+        if bad:
+            raise MifOpError("mode MANIFOLD is one move (distance or offset); %s is for REGION. NOTHING was changed."
+                             % ", ".join(bad))
     if mode == "INDIVIDUAL" and kind != "FACES":
         raise MifOpError("mode INDIVIDUAL is for FACES; edges and vertices always extrude on their own. NOTHING was "
                          "changed.")
@@ -210,8 +226,10 @@ def op_extrude_mesh(params):
             raise MifOpError("a wire edge has no faces and so no normal to extrude along - pass offset. NOTHING was "
                              "changed.")
         per_step = []
+        manifold = None
+        bnd_before = sum(1 for e in bm.edges if len(e.link_faces) == 1)
         for _ in range(steps):
-            if kind == "FACES" and mode == "REGION":
+            if kind == "FACES" and mode in ("REGION", "MANIFOLD"):
                 normal = sum((f.normal * f.calc_area() for f in current), Vector())
                 r = bmesh.ops.extrude_face_region(bm, geom=list(current), use_normal_flip=flip)
                 bmesh.ops.delete(bm, geom=list(current), context="FACES_ONLY")
@@ -220,6 +238,14 @@ def op_extrude_mesh(params):
                 new_f = [g for g in r["geom"] if isinstance(g, bmesh.types.BMFace)]
                 groups = [(new_v, normal)]
                 current = new_f
+                nv_set = set(new_v)
+                # the extrude's output lists the region's copy, not the wall edges joining it to the old rim
+                rim_map = {}
+                for v in new_v:
+                    for e in v.link_edges:
+                        o = e.other_vert(v)
+                        if o not in nv_set:
+                            rim_map[o] = v
             elif kind == "FACES":
                 r = bmesh.ops.extrude_discrete_faces(bm, faces=list(current), use_normal_flip=flip)
                 new_f = list(r["faces"])
@@ -260,8 +286,15 @@ def op_extrude_mesh(params):
                         if scale is not None:
                             d = Vector((d.x * scale.x, d.y * scale.y, d.z * scale.z))
                         v.co = c + rm @ d
+            if mode == "MANIFOLD":
+                manifold = _extrude_manifold(bm, [f for f in new_f if all(v in nv_set for v in f.verts)], rim_map)
+                new_v = [v for v in new_v if v.is_valid]
+                new_e = [e for e in new_e if e.is_valid]
+                new_f = [f for f in new_f if f.is_valid]
+                current = [f for f in current if f.is_valid]
             per_step.append((new_v, new_e, new_f))
         bm.normal_update()
+        bnd_after = sum(1 for e in bm.edges if len(e.link_faces) == 1)
         _commit(bm, obj)
         steps_out = [{"vertices": _idx(v), "edges": _idx(e), "faces": _idx(f)} for v, e, f in per_step]
     finally:
@@ -271,9 +304,69 @@ def op_extrude_mesh(params):
            "space": space, "before": before, "after": mesh_counts(obj), "perStep": steps_out,
            "topVertices": last["vertices"], "topEdges": last["edges"] if kind != "FACES" else None,
            "topFaces": last["faces"] if kind == "FACES" else None}
+    if manifold is not None:
+        out["manifold"] = manifold
+        out["boundaryEdgesBefore"] = bnd_before
+        out["boundaryEdgesAfter"] = bnd_after
     out.update(shared_data_note(obj))
     return out
 
+
+def _extrude_manifold(bm, top, old_rim):
+    """After a REGION extrude has moved `top`: every side wall that lies in the plane of the face across its rim edge
+    is folded away by welding the rim's old vertices onto their moved copies.
+
+    A wall lying on its neighbour's plane is the doubled wall Blender's Extrude Manifold removes (an inward extrude
+    along a side) or the seam it dissolves (outward). Welding old vertex a onto its moved copy a' collapses the wall to
+    nothing and slides the neighbour's edge to the new rim: the neighbour shrinks or stretches in its own plane, and the
+    mesh stays closed. A rim vertex is welded only when EVERY wall at it lies on a neighbour and every other face at it
+    is one of those neighbours - otherwise moving it would tilt a face - and that wall is left as REGION leaves it
+    (wallsLeft). A neighbour turned over by the weld (the move passed its far side) refuses the call.
+    old_rim maps each old rim vertex to its moved copy."""
+    top = set(top)
+    bm.normal_update()
+    lo = [min(v.co[i] for v in bm.verts) for i in range(3)]
+    hi = [max(v.co[i] for v in bm.verts) for i in range(3)]
+    eps = max(1e-9, 1e-5 * max(hi[i] - lo[i] for i in range(3)))
+    moved = set(old_rim.values())
+    walls = [f for f in bm.faces if f not in top and any(v in moved for v in f.verts)
+             and any(v in old_rim for v in f.verts)]
+    on_plane = {}
+    for w in walls:
+        hit = None
+        for e in w.edges:
+            if not all(v in old_rim for v in e.verts):
+                continue
+            for n in e.link_faces:
+                if n is w or n in top:
+                    continue
+                if abs(abs(w.normal.dot(n.normal)) - 1.0) <= 1e-4 and all(
+                        abs((v.co - n.verts[0].co).dot(n.normal)) <= eps for v in w.verts):
+                    hit = n
+        on_plane[w] = hit
+    nbrs = {n for n in on_plane.values() if n is not None}
+    walls_set = set(walls)
+    target = {}
+    for a, a2 in old_rim.items():
+        at_walls = [f for f in a.link_faces if f in walls_set]
+        others = [f for f in a.link_faces if f not in walls_set and f not in top]
+        if at_walls and all(on_plane[w] is not None for w in at_walls) and all(f in nbrs for f in others):
+            target[a] = a2
+    folded = [w for w in walls if all(v in target or v in moved for v in w.verts)
+              and all(v in target for v in w.verts if v in old_rim)]
+    left = len(walls) - len(folded)
+    nbr_normals = {n: n.normal.copy() for n in nbrs}
+    if target:
+        bmesh.ops.weld_verts(bm, targetmap=target)
+    bm.normal_update()
+    turned = [n for n, before in nbr_normals.items() if n.is_valid and n.normal.dot(before) < 0.0]
+    if turned:
+        raise MifOpError("the move passes the far side of %d neighbouring face(s): welded there, they would turn over "
+                         "and the solid would fold through itself. Extrude less far. NOTHING was changed." % len(turned))
+    still = sum(1 for w in folded if w.is_valid)
+    return {"wallsOnNeighbours": sum(1 for w in walls if on_plane[w] is not None), "wallsRemoved": len(folded) - still,
+            "rimVerticesWelded": len(target), "neighboursResized": sum(1 for n in nbrs if n.is_valid),
+            "wallsLeft": left + still}
 
 # --------------------------------------------------------------------------------------------- loops and rings
 
@@ -541,6 +634,26 @@ def op_loop_cut(params):
 
 
 _SLIDE_KEYS = ("object", "name", "edges", "factor", "clamp")
+_SLIDE_TOL = 1e-5      # float32 vertex coordinates: a metre-scale value round-trips within ~1e-7
+
+
+def _slide_read_back(obj, want):
+    """Every moved vertex re-read from obj.data after the write (not from the bmesh that wrote it) and compared with
+    its target. Found in the 2026-12-04 op audit: the op wrote vert.co and returned the indices it meant to move."""
+    verts = obj.data.vertices
+    worst, worst_i, off = 0.0, None, 0
+    for i, p in want.items():
+        if i >= len(verts):
+            d = float("inf")
+        else:
+            co = verts[i].co
+            d = max(abs(co[0] - p[0]), abs(co[1] - p[1]), abs(co[2] - p[2]))
+        if d > _SLIDE_TOL:
+            off += 1
+        if d > worst or worst_i is None:
+            worst, worst_i = d, i
+    return {"checked": len(want), "off": off, "maxError": round(worst, 9) if worst != float("inf") else None,
+            "worstVertex": worst_i, "tolerance": _SLIDE_TOL, "matches": off == 0}
 
 
 def op_slide_edges(params):
@@ -553,7 +666,9 @@ def op_slide_edges(params):
     loop slide past the rail's end along its line - how a turned-back cuff or hem is pushed past the original edge.
 
     A vertex with no rail on the asked side (a chain end on a boundary) is left and counted. Reply: each moved vertex's
-    index, the rail lengths' range, and counts.
+    index, the rail lengths' range, and counts. readBack {checked, off, maxError, worstVertex, tolerance, matches}: every
+    moved vertex re-read from the mesh after the write and compared with its target (per axis, 1e-5); a mismatch is an
+    error that says the mesh was changed.
     """
     reject_unknown(params, _SLIDE_KEYS, "slide_edges")
     obj = _target(params, "slide_edges")
@@ -621,11 +736,18 @@ def op_slide_edges(params):
         bm.normal_update()
         _commit(bm, obj)
         moved_i = _idx(moved)
+        want = {vert.index: tuple(p) for vert, p in targets.items()}   # indices as the mesh numbers them after _commit
     finally:
         bm.free()
+    back = _slide_read_back(obj, want)
     out = {"object": obj.name, "factor": factor, "clamp": clamp, "verticesMoved": len(moved_i), "vertices": moved_i,
            "verticesWithoutRail": skipped,
-           "railLength": {"min": round(min(lengths), 6), "max": round(max(lengths), 6)} if lengths else None}
+           "railLength": {"min": round(min(lengths), 6), "max": round(max(lengths), 6)} if lengths else None,
+           "readBack": back}
+    if not back["matches"]:
+        raise MifOpError("slide_edges wrote %d vertices and %d read back off the mesh away from their targets (worst "
+                         "%.6g at vertex %s) - the mesh WAS changed; bl_undo takes it back."
+                         % (back["checked"], back["off"], back["maxError"], back["worstVertex"]))
     out.update(shared_data_note(obj))
     return out
 
@@ -1432,6 +1554,11 @@ def op_fill_mesh_loop(params):
     vertex `offset` along it and fills between them with quads; a loop of 2 x (span + m) vertices gets span x m quads.
     The new faces take their material and smooth flag from the neighbouring faces, and each corner's UV from that
     vertex's UV in a neighbouring face. Reply: the new face indices and the boundary edge count before and after.
+
+    TWO VERTICES MAKE AN EDGE (2026-12-02): Blender's Make Edge/Face (F) on two vertices that share no face adds a wire
+    edge between them; vertices needed three here and knife_cut vertexPairs cuts across a face. vertices [a, b] adds
+    that edge (newEdge, its index; newFaces empty). Refused when the edge exists, and when the two share a face - F
+    would lay a loose edge over it, and knife_cut vertexPairs splits the face instead.
     """
     reject_unknown(params, _FILL_KEYS, "fill_mesh_loop")
     obj = _target(params, "fill_mesh_loop")
@@ -1455,8 +1582,10 @@ def op_fill_mesh_loop(params):
         bnd_before = sum(1 for e in bm.edges if len(e.link_faces) == 1)
         if given[0] == "vertices":
             verts = _elements(params, "vertices", bm.verts, "vertex", obj)
+            if len(verts) == 2:
+                return _make_wire_edge(obj, bm, verts, before, bnd_before)
             if len(verts) < 3:
-                raise MifOpError("a face needs at least 3 vertices. NOTHING was changed.")
+                raise MifOpError("a face needs at least 3 vertices (two make an edge). NOTHING was changed.")
             edges = None
         else:
             if given[0] == "edges":
@@ -1523,6 +1652,35 @@ def op_fill_mesh_loop(params):
     if mode == "GRID":
         out["span"] = span
         out["offset"] = offset
+    out.update(shared_data_note(obj))
+    return out
+
+
+def _make_wire_edge(obj, bm, verts, before, bnd_before):
+    """fill_mesh_loop vertices [a, b]: the edge between them, as Blender's F makes it. Writes and frees nothing - the
+    caller's finally frees bm."""
+    a, b = verts
+    if a is b:
+        raise MifOpError("vertices names vertex %d twice - an edge needs two vertices. NOTHING was changed." % a.index)
+    if any(e.other_vert(a) is b for e in a.link_edges):
+        old = next(e for e in a.link_edges if e.other_vert(a) is b)
+        raise MifOpError("vertices %d and %d are already joined by edge %d. NOTHING was changed."
+                         % (a.index, b.index, old.index))
+    shared = set(a.link_faces) & set(b.link_faces)
+    if shared:
+        raise MifOpError("vertices %d and %d share face %d - an edge between them would lie loose over it. knife_cut "
+                         "vertexPairs splits the face along that line instead. NOTHING was changed."
+                         % (a.index, b.index, min(f.index for f in shared)))
+    ia, ib = a.index, b.index
+    e = bm.edges.new((a, b))
+    bm.edges.index_update()
+    new_index = e.index
+    _commit(bm, obj)
+    out = {"object": obj.name, "mode": "EDGE", "newEdge": new_index, "edgeVertices": [ia, ib], "newFaces": [],
+           "boundaryEdgesBefore": bnd_before, "boundaryEdgesAfter": bnd_before, "before": before,
+           "after": mesh_counts(obj),
+           "lengthWorld": round((obj.matrix_world @ obj.data.vertices[ia].co
+                                 - obj.matrix_world @ obj.data.vertices[ib].co).length, 6)}
     out.update(shared_data_note(obj))
     return out
 
@@ -1805,7 +1963,242 @@ def op_relax_loop(params):
 
 # --------------------------------------------------------------------------------------------- offset edges
 
-_OFFSET_KEYS = ("object", "name", "edges", "distance", "sideFace", "space", "clampOverlap")
+_OFFSET_KEYS = ("object", "name", "edges", "distance", "sideFace", "space", "clampOverlap", "output", "band", "tube",
+                "material", "newName", "samples", "lift")
+
+
+def _oe_field(bm, seeds):
+    """Distance over the surface from the seed vertices: shortest paths along edges and across each quad's diagonals
+    (a quad grid's paths then bend at 45 degrees as well as 90, so a straight line across it reads at most ~8% long
+    instead of ~41%), {vertex index: distance}."""
+    import heapq   # noqa: PLC0415
+    adj = {v.index: [] for v in bm.verts}
+    for e in bm.edges:
+        a, b = e.verts
+        w = (a.co - b.co).length
+        adj[a.index].append((b.index, w))
+        adj[b.index].append((a.index, w))
+    for f in bm.faces:
+        if len(f.verts) == 4:
+            v = f.verts
+            for i, j in ((0, 2), (1, 3)):
+                w = (v[i].co - v[j].co).length
+                adj[v[i].index].append((v[j].index, w))
+                adj[v[j].index].append((v[i].index, w))
+    dist = {v.index: float("inf") for v in bm.verts}
+    heap = []
+    for v in seeds:
+        dist[v.index] = 0.0
+        heap.append((0.0, v.index))
+    heapq.heapify(heap)
+    while heap:
+        d, i = heapq.heappop(heap)
+        if d > dist[i]:
+            continue
+        for j, w in adj[i]:
+            nd = d + w
+            if nd < dist[j]:
+                dist[j] = nd
+                heapq.heappush(heap, (nd, j))
+    return dist
+
+
+def _oe_isolines(bm, dist, level):
+    """The surface's lines where the distance field equals level: [(points, normals, closed)], each chained across
+    faces through the edges it crosses."""
+    cross, seg_adj = {}, {}
+    for f in bm.faces:
+        hits = []
+        loops = list(f.loops)
+        for lp in loops:
+            e = lp.edge
+            a, b = e.verts
+            da, db = dist[a.index], dist[b.index]
+            if math.isinf(da) or math.isinf(db) or (da - level) * (db - level) >= 0.0:
+                continue
+            if e.index not in cross:
+                t = (level - da) / (db - da)
+                cross[e.index] = [a.co.lerp(b.co, t), Vector()]
+            cross[e.index][1] += f.normal
+            hits.append(e.index)
+        for k in range(0, len(hits) - 1, 2):
+            seg_adj.setdefault(hits[k], []).append(hits[k + 1])
+            seg_adj.setdefault(hits[k + 1], []).append(hits[k])
+    lines, seen = [], set()
+    for start in sorted(seg_adj, key=lambda k: len(seg_adj[k])):
+        if start in seen:
+            continue
+        chain, prev, cur = [start], None, start
+        seen.add(start)
+        closed = False
+        while True:
+            nxt = [n for n in seg_adj[cur] if n != prev]
+            if not nxt:
+                break
+            if nxt[0] == start:
+                closed = True
+                break
+            if nxt[0] in seen:
+                break
+            chain.append(nxt[0])
+            seen.add(nxt[0])
+            prev, cur = cur, nxt[0]
+        if len(chain) >= 2:
+            lines.append(([cross[k][0].copy() for k in chain],
+                          [cross[k][1].normalized() if cross[k][1].length > 1e-12 else Vector((0, 0, 1)) for k in chain],
+                          closed))
+    return lines
+
+
+def _oe_resample(pts, nrm, closed, n):
+    """n points (and normals) evenly spaced by arc length along the polyline."""
+    ring = pts + [pts[0]] if closed else list(pts)
+    nr = nrm + [nrm[0]] if closed else list(nrm)
+    cum = [0.0]
+    for a, b in zip(ring, ring[1:]):
+        cum.append(cum[-1] + (b - a).length)
+    total = cum[-1]
+    out_p, out_n = [], []
+    count = n if closed else n
+    for k in range(count):
+        x = total * k / (n if closed else max(1, n - 1))
+        j = min(len(cum) - 2, max(0, next((i for i in range(1, len(cum)) if cum[i] >= x), len(cum) - 1) - 1))
+        span = cum[j + 1] - cum[j]
+        t = (x - cum[j]) / span if span > 0 else 0.0
+        out_p.append(ring[j].lerp(ring[j + 1], t))
+        out_n.append(nr[j].lerp(nr[j + 1], t).normalized())
+    return out_p, out_n, total
+
+
+def _oe_align(pts, nrm, closed, ref):
+    """Turn and roll the line so it starts nearest ref[0] and runs ref's way."""
+    if closed:
+        k = min(range(len(pts)), key=lambda i: (pts[i] - ref[0]).length)
+        pts, nrm = pts[k:] + pts[:k], nrm[k:] + nrm[:k]
+        probe = max(1, len(ref) // 8)
+        fwd = (pts[probe % len(pts)] - ref[probe % len(ref)]).length
+        rp, rn = [pts[0]] + pts[1:][::-1], [nrm[0]] + nrm[1:][::-1]
+        if (rp[probe % len(rp)] - ref[probe % len(ref)]).length < fwd:
+            pts, nrm = rp, rn
+    elif (pts[-1] - ref[0]).length < (pts[0] - ref[0]).length:
+        pts, nrm = pts[::-1], nrm[::-1]
+    return pts, nrm
+
+
+def _oe_emit(obj, params, order, closed, d_unit, unit, side_face_idx, tail):
+    """offset_edges output BAND or TUBE: a new object along the loop's surface offset (see op_offset_edges)."""
+    mode = str(params.get("output")).upper()
+    mw = obj.matrix_world
+    nmat = mw.to_3x3().inverted_safe().transposed()
+    samples = take_int(params, "samples", default=None)
+    lift = take_float(params, "lift", default=0.0005)
+    if samples is not None and not 3 <= samples <= 20000:
+        raise MifOpError("samples is 3-20000 points along the line. %s" % tail)
+    if not (math.isfinite(lift) and lift >= 0):
+        raise MifOpError("lift is 0 or more (metres off the surface). %s" % tail)
+    mat = params.get("material")
+    if mat is not None and (not isinstance(mat, str) or mat not in bpy.data.materials):
+        raise MifOpError("material %r is not a material in this file. %s" % (mat, tail))
+    if mode == "BAND":
+        band = params.get("band")
+        if not isinstance(band, dict) or "to" not in band or set(band) - {"from", "to", "thickness", "rows"}:
+            raise MifOpError("output BAND needs band {from (default 0, the loop), to, thickness, rows} - distances over "
+                             "the surface from the loop. %s" % tail)
+        lv = [finite_float(band.get("from", 0.0), "band.from"), finite_float(band["to"], "band.to")]
+        thick = finite_float(band.get("thickness", 0.0), "band.thickness")
+        rows = finite_int(band.get("rows", 1), "band.rows")
+        if not (0 <= lv[0] < lv[1]) or thick < 0 or not 1 <= rows <= 64:
+            raise MifOpError("band: 0 <= from < to, thickness 0 or more, rows 1-64. %s" % tail)
+        levels = [(lv[0] + (lv[1] - lv[0]) * k / rows) / unit for k in range(rows + 1)]
+    elif mode == "TUBE":
+        tube = params.get("tube")
+        if not isinstance(tube, dict) or "radius" not in tube or set(tube) - {"radius", "sides"}:
+            raise MifOpError("output TUBE needs tube {radius, sides}; the tube runs at distance over the surface from the "
+                             "loop. %s" % tail)
+        radius = finite_float(tube["radius"], "tube.radius")
+        if not radius > 0:
+            raise MifOpError("tube.radius must be above 0. %s" % tail)
+        levels = [d_unit]
+        thick = 0.0
+    else:
+        raise MifOpError("output is CARVE (the default: the loop carved into the mesh), BAND or TUBE (a new object), got "
+                         "%r. %s" % (params.get("output"), tail))
+    bm = _open(obj)
+    try:
+        loop_v = [bm.verts[i] for i in order]
+        dist = _oe_field(bm, loop_v)
+        ref = [v.co.copy() for v in loop_v]
+        side_c = bm.faces[side_face_idx].calc_center_median() if side_face_idx is not None else None
+        lines_out = []
+        for lev in levels:
+            if lev <= 0.0:
+                lines_out.append(([v.co.copy() for v in loop_v], [v.normal.copy() for v in loop_v], closed))
+                continue
+            found = _oe_isolines(bm, dist, lev)
+            if not found:
+                raise MifOpError("nothing on '%s' lies %g from the loop over its surface - the surface ends sooner. %s"
+                                 % (obj.name, lev * unit, tail))
+            if len(found) > 1:
+                if side_c is None:
+                    raise MifOpError("%d lines lie %g from the loop (the loop has faces on both sides) - pass sideFace, a "
+                                     "face on the side to follow. %s" % (len(found), lev * unit, tail))
+                found = [min(found, key=lambda ln: min((p - side_c).length for p in ln[0]))]
+            pts, nrm, cl = found[0]
+            lines_out.append((pts, nrm, cl))
+    finally:
+        bm.free()
+    n = samples or (len(order) if closed else len(order))
+    res = []
+    for pts, nrm, cl in lines_out:
+        pts, nrm = _oe_align(pts, nrm, cl, ref)
+        rp, rn, length = _oe_resample(pts, nrm, cl, n)
+        res.append(([mw @ p for p in rp], [(nmat @ q).normalized() for q in rn], cl, length * unit))
+    line_rows = [{"level": round(lev * unit, 6), "closed": cl, "length": round(ln, 6)} for lev, (_p, _n, cl, ln)
+                 in zip(levels, res)]
+    any_closed = res[0][2]
+    if mode == "TUBE":
+        from .ops_kit import op_build_tube   # noqa: PLC0415
+        pts = [list(p + q * (radius + lift)) for p, q in zip(res[0][0], res[0][1])]
+        sub = {"points": pts, "closed": any_closed, "radius": radius, "name": params.get("newName") or obj.name + "_tube"}
+        if tube.get("sides") is not None:
+            sub["sides"] = tube["sides"]
+        if mat is not None:
+            sub["material"] = mat
+        made = op_build_tube(sub)
+        return {"object": obj.name, "output": "TUBE", "lines": line_rows, "made": made, "name": made.get("name"),
+                "radius": radius, "lift": lift}
+    off = lift + thick
+    verts = [list(p + q * off) for r in res for p, q in zip(r[0], r[1])]
+    faces = []
+    wrap = n if any_closed else n - 1
+    for r in range(len(res) - 1):
+        for s in range(wrap):
+            s2 = (s + 1) % n
+            faces.append([r * n + s, r * n + s2, (r + 1) * n + s2, (r + 1) * n + s])
+    if faces:
+        a, b, c = (Vector(verts[i]) for i in faces[0][:3])
+        if (b - a).cross(c - a).dot(res[0][1][0]) < 0:
+            faces = [f[::-1] for f in faces]
+    from .ops_create import op_create_mesh   # noqa: PLC0415
+    sub = {"name": params.get("newName") or obj.name + "_band", "vertices": verts, "faces": faces}
+    if mat is not None:
+        sub["materials"] = [mat]
+        sub["materialIndices"] = [0] * len(faces)
+    made = op_create_mesh(sub)
+    if thick > 0:
+        new = bpy.data.objects[made["name"]]
+        bm2 = bmesh.new()
+        try:
+            bm2.from_mesh(new.data)
+            bm2.normal_update()
+            bmesh.ops.solidify(bm2, geom=bm2.faces[:], thickness=float(thick))
+            bm2.to_mesh(new.data)
+        finally:
+            bm2.free()
+        new.data.update()
+        made["counts"] = mesh_counts(new)
+    return {"object": obj.name, "output": "BAND", "lines": line_rows, "made": made, "name": made.get("name"),
+            "band": {"from": lv[0], "to": lv[1], "thickness": thick, "rows": rows}, "lift": lift}
 
 
 def _edge_walk(edges):
@@ -1891,6 +2284,32 @@ def op_offset_edges(params):
     as it was) and counts before and after.
     """
     reject_unknown(params, _OFFSET_KEYS, "offset_edges")
+    output = str(params.get("output") or "CARVE").upper()
+    if output != "CARVE":
+        obj = get_object(take(params, "object", "name", required=True, kind=str), want_mesh=True)
+        space = _space(params)
+        unit = 1.0 if space == "LOCAL" else _uniform_scale(obj)
+        distance = take_float(params, "distance", required=output == "TUBE")
+        if distance is not None and not distance > 0.0:
+            raise MifOpError("distance must be above 0, got %r. NOTHING was created." % distance)
+        d = _length(obj, distance, space, "distance") if distance is not None else None
+        side_face = take_int(params, "sideFace", default=None)
+        bm = _open(obj)
+        try:
+            edges = _elements(params, "edges", bm.edges, "edge", obj)
+            order, closed = _edge_walk(edges)
+            order = [v.index for v in order]
+            if side_face is not None and not 0 <= side_face < len(bm.faces):
+                raise MifOpError("sideFace %d is not a face index of '%s'. NOTHING was created." % (side_face, obj.name))
+        finally:
+            bm.free()
+        out = _oe_emit(obj, params, order, closed, d, unit, side_face, "NOTHING was created.")
+        out.update({"closed": closed, "loopVertices": order, "space": space})
+        return out
+    for k in ("band", "tube", "material", "newName", "samples", "lift"):
+        if params.get(k) is not None:
+            raise MifOpError("%s goes with output BAND or TUBE (a new object); CARVE cuts the loop into the mesh. NOTHING "
+                             "was changed." % k)
     obj = _target(params, "offset_edges")
     space = _space(params)
     distance = take_float(params, "distance", required=True)
@@ -3407,7 +3826,182 @@ def op_cloth_filter(params):
 # --------------------------------------------------------------------------------------------- mesh_from_outline
 
 _OUTLINE_KEYS = ("name", "outline", "holes", "height", "plane", "edgeLength", "materials", "uvScale", "boundaryGroup",
-                 "location", "rotation", "scale", "collection", "takeOverName")
+                 "location", "rotation", "scale", "collection", "takeOverName", "template", "cut", "size")
+
+# CONSTRUCTION TEMPLATES (2026-12-02, spec "Extend bl_mesh_from_outline: construction templates"): every size is a
+# STARTING VALUE TO CONFIRM BY MEASUREMENT, none a citation. Per panel, world units.
+OUTLINE_TEMPLATES = {
+    ("CAPE", "TRAPEZOID"): {"neck": 0.25, "hem": 0.9, "length": 1.0},
+    ("CAPE", "SECTOR"): {"neckRadius": 0.15, "length": 1.0, "angle": 90.0},
+    ("MANTLE", "SECTOR"): {"neckRadius": 0.15, "length": 0.35, "angle": 90.0},
+    ("MANTLE", "TRAPEZOID"): {"neck": 0.25, "hem": 0.45, "length": 0.35},
+    ("HOOD", None): {"width": 0.55, "height": 0.7, "chamfer": 0.2646},
+    ("COLLAR", None): {"length": 0.5, "depth": 0.18},
+}
+_TEMPLATE_GAP = 0.1
+
+
+def _arc_pts(r, a0, a1, step):
+    n = max(1, int(math.ceil(abs(a1 - a0) * r / step - 1e-9)))
+    return [(r * math.cos(a0 + (a1 - a0) * k / n), r * math.sin(a0 + (a1 - a0) * k / n)) for k in range(n + 1)]
+
+
+def _template_panels(template, cut, size, step):
+    """[(panel name, outline [(x, y)] counter-clockwise, {seam name: polyline [(x, y)] on that outline})], the seam
+    pairs [(seam name, panel A, panel B)] - in panel-local coordinates, before the panels are laid side by side."""
+    def mirror(pts):
+        return [(-x, y) for x, y in pts]
+    if template in ("CAPE", "MANTLE"):
+        if cut == "TRAPEZOID":
+            a, b, ln = size["neck"], size["hem"], size["length"]
+            right = [(0.0, 0.0), (b, 0.0), (a, ln), (0.0, ln)]
+            back = [(0.0, ln), (0.0, 0.0)]
+        else:
+            r1, r2, th = size["neckRadius"], size["neckRadius"] + size["length"], math.radians(size["angle"])
+            a0 = -math.pi / 2.0
+            outer = _arc_pts(r2, a0, a0 + th, step)
+            inner = _arc_pts(r1, a0 + th, a0, step)
+            right = outer + inner
+            back = [(0.0, -r1), (0.0, -r2)]
+        left = mirror(right)[::-1]
+        pre = template.capitalize()
+        return [(pre + "Left", left, {"centreBack": mirror(back)}), (pre + "Right", right, {"centreBack": back})], \
+            [("centreBack", pre + "Left", pre + "Right")]
+    if template == "HOOD":
+        w, h, c = size["width"], size["height"], size["chamfer"]
+        right = [(0.0, 0.0), (w, 0.0), (w, h - c), (w - c, h), (0.0, h)]
+        crown = [(w, 0.0), (w, h - c), (w - c, h), (0.0, h)]
+        return [("HoodLeft", mirror(right)[::-1], {"crown": mirror(crown)}), ("HoodRight", right, {"crown": crown})], \
+            [("crown", "HoodLeft", "HoodRight")]
+    ln, d = size["length"], size["depth"]
+    rect = [(0.0, 0.0), (ln, 0.0), (ln, d), (0.0, d)]
+    seams = {"top": [(0.0, d), (ln, d)], "endA": [(0.0, 0.0), (0.0, d)], "endB": [(ln, 0.0), (ln, d)]}
+    return [("CollarOuter", rect, seams), ("CollarUnder", list(rect), dict(seams))], \
+        [(k, "CollarOuter", "CollarUnder") for k in ("top", "endA", "endB")]
+
+
+def _on_polyline(p, line):
+    return any(_seg_dist(p, a, b) < 1e-7 for a, b in zip(line, line[1:]))
+
+
+def _seam_run(ring_pts, ring_idx, line, tail):
+    """The ring's vertex indices along a seam polyline, from its first point to its last."""
+    n = len(ring_pts)
+    find = [min(range(n), key=lambda i, q=q: math.dist(ring_pts[i], q)) for q in (line[0], line[-1])]
+    if any(math.dist(ring_pts[i], q) > 1e-7 for i, q in zip(find, (line[0], line[-1]))):
+        raise MifOpError("a template seam's end is not on its panel's outline (internal error). %s" % tail)
+    for d in (1, -1):
+        run, i = [find[0]], find[0]
+        while i != find[1] and len(run) <= n:
+            i = (i + d) % n
+            run.append(i)
+        if all(_on_polyline(ring_pts[j], line) for j in run):
+            return [ring_idx[j] for j in run]
+    raise MifOpError("a template seam does not follow its panel's outline (internal error). %s" % tail)
+
+
+def _outline_template(params, tail):
+    template = str(params.get("template")).upper()
+    cut = params.get("cut")
+    cut = str(cut).upper() if cut is not None else None
+    if template in ("CAPE", "MANTLE"):
+        cut = cut or "SECTOR"
+        if cut not in ("SECTOR", "TRAPEZOID"):
+            raise MifOpError("cut is SECTOR or TRAPEZOID for %s, got %r. %s" % (template, params.get("cut"), tail))
+    elif template in ("HOOD", "COLLAR"):
+        if cut is not None:
+            raise MifOpError("cut belongs to CAPE and MANTLE; %s has one shape. %s" % (template, tail))
+    else:
+        raise MifOpError("template must be CAPE, MANTLE, HOOD or COLLAR, got %r. %s" % (params.get("template"), tail))
+    for k in ("outline", "holes", "materials"):
+        if params.get(k) is not None:
+            raise MifOpError("%s and template both say what the panels are - pass one. %s" % (k, tail))
+    if take_float(params, "height", default=0.0):
+        raise MifOpError("a template makes flat panels; height must be 0. %s" % tail)
+    defaults = OUTLINE_TEMPLATES[(template, cut)]
+    raw = params.get("size") or {}
+    if not isinstance(raw, dict) or set(raw) - set(defaults):
+        raise MifOpError("size for %s%s takes %s, got %r. %s" % (template, " " + cut if cut else "",
+                                                                  ", ".join(defaults), raw, tail))
+    size = dict(defaults)
+    for k, v in raw.items():
+        size[k] = take_float(raw, k)
+        if not (math.isfinite(size[k]) and size[k] > 0):
+            raise MifOpError("size.%s must be above 0, got %r. %s" % (k, v, tail))
+    if template == "HOOD" and not (size["chamfer"] < min(size["width"], size["height"])):
+        raise MifOpError("size.chamfer must be under the hood's width and height. %s" % tail)
+    if template in ("CAPE", "MANTLE") and cut == "TRAPEZOID" and size["neck"] >= size["hem"]:
+        raise MifOpError("a trapezoid cut flares: size.neck must be under size.hem. %s" % tail)
+    if template in ("CAPE", "MANTLE") and cut == "SECTOR" and not size["angle"] < 180.0:
+        raise MifOpError("size.angle is each panel's sector in degrees, under 180. %s" % tail)
+    step = take_float(params, "edgeLength", default=0.02)
+    if not step > 0:
+        raise MifOpError("edgeLength must be above 0, got %g. %s" % (step, tail))
+    uv_scale = take_float(params, "uvScale", default=1.0)
+    if not uv_scale > 0:
+        raise MifOpError("uvScale must be above 0 (metres per UV unit), got %g. %s" % (uv_scale, tail))
+    plane = str(take(params, "plane", default="XY", kind=str)).upper()
+    if plane not in _PLANES:
+        raise MifOpError("plane must be XY, XZ or YZ, got %r. %s" % (plane, tail))
+    group = params.get("boundaryGroup", "Boundary")
+    panels, pairs = _template_panels(template, cut, size, step)
+    est = sum(1.2 * abs(_signed_area(o)) / (step * step * 0.866) for _n, o, _s in panels)
+    if est > 200000:
+        raise MifOpError("edgeLength %g would make about %d vertices (more than 200,000). %s" % (step, est, tail))
+    u_ax, v_ax, n_ax = (Vector(a) for a in _PLANES[plane])
+    verts, faces, uvs, groups, rows, seam_runs = [], [], [], {}, [], {}
+    x_next = 0.0
+    for pname, outline, seams in panels:
+        if _signed_area(outline) < 0:
+            outline = outline[::-1]
+        pts, cap, bound = _fill_rings([outline], step)
+        ring = _resample_ring(outline, step)
+        if len(ring) != len(bound[0]):
+            raise MifOpError("panel %s's outline lost a vertex in the fill (internal error). %s" % (pname, tail))
+        dx = x_next - min(p[0] for p in pts)
+        base = len(verts)
+        verts += [list(u_ax * (p[0] + dx) + v_ax * p[1]) for p in pts]
+        faces += [[base + i for i in f] for f in cap]
+        uvs += [[[(pts[i][0] + dx) / uv_scale, pts[i][1] / uv_scale] for i in f] for f in cap]
+        groups[pname] = list(range(base, base + len(pts)))
+        ring_pts = [pts[i] for i in bound[0]]
+        for sname, line in seams.items():
+            seam_runs[(sname, pname)] = [base + i for i in _seam_run(ring_pts, bound[0], line, tail)]
+        if group:
+            groups.setdefault(group, []).extend(base + i for i in bound[0])
+        perim = sum(math.dist(a, b) for a, b in zip(outline, outline[1:] + outline[:1]))
+        rows.append({"name": pname, "vertexGroup": pname, "area": round(abs(_signed_area(outline)), 6),
+                     "vertices": len(pts), "faces": len(cap), "perimeter": round(perim, 6),
+                     "offsetX": round(dx, 6)})
+        x_next = max(p[0] for p in pts) + dx + _TEMPLATE_GAP
+    sub = {"name": params.get("name") or template.capitalize(), "vertices": verts, "faces": faces,
+           "uvs": {"UVMap": uvs}, "vertexGroups": groups}
+    for k in ("location", "rotation", "scale", "collection", "takeOverName"):
+        if params.get(k) is not None:
+            sub[k] = params[k]
+    from .ops_create import op_create_mesh   # noqa: PLC0415
+    out = op_create_mesh(sub)
+    oname = out["name"]
+    seam_rows = []
+    for sname, pa, pb in pairs:
+        ra, rb = seam_runs[(sname, pa)], seam_runs[(sname, pb)]
+        perim = {r["name"]: r["perimeter"] for r in rows}
+        seam_len = sum(math.dist(verts[i], verts[j]) for i, j in zip(ra, ra[1:]))
+        way = "LONG" if seam_len > 0.5 * perim[pa] else None
+        run_a = dict({"from": ra[0], "to": ra[-1]}, **({"way": way} if way else {}))
+        run_b = dict({"from": rb[0], "to": rb[-1]}, **({"way": way} if way else {}))
+        seam_rows.append({"name": sname, "panels": [pa, pb], "vertexCount": [len(ra), len(rb)],
+                          "length": round(seam_len, 6), "verticesA": ra, "verticesB": rb,
+                          "joinBoundaryLoops": {"object": oname, "mode": "SEW", "runA": run_a, "runB": run_b},
+                          "clothSewing": {"object": oname, "verticesA": ra, "verticesB": rb, "pairing": "ORDER"}})
+    out.update({"op": "mesh_from_outline", "template": template, "cut": cut, "size": size, "plane": plane,
+                "edgeLength": step, "uvScale": uv_scale, "panels": rows,
+                "totalArea": round(sum(r["area"] for r in rows), 6), "seams": seam_rows,
+                "boundaryGroup": group or None,
+                "sizesNote": "starting values to confirm by measurement, none is a citation",
+                "next": "sew with each seam's joinBoundaryLoops (SEW) or, after add_cloth, its clothSewing; each "
+                        "panel's hem is checked after the drape with hem_fold_report"})
+    return out
 # The 2D outline's (u, v) in the plane, the plane's normal (the extrusion direction) - u x v = normal, so an outline
 # drawn counter-clockwise faces along the normal.
 _PLANES = {"XY": ((1, 0, 0), (0, 1, 0), (0, 0, 1)), "XZ": ((1, 0, 0), (0, 0, 1), (0, -1, 0)),
@@ -3559,9 +4153,25 @@ def op_mesh_from_outline(params):
 
     Refused before anything is made: fewer than three points, a repeated point, edges that cross, a hole outside the
     outline, a negative height, an edgeLength not above 0 or one that would make more than 200,000 vertices.
+
+    TEMPLATES (2026-12-02, spec "Extend bl_mesh_from_outline: construction templates"): template CAPE | MANTLE | HOOD |
+    COLLAR, in place of outline, makes named flat panels in ONE object (each panel a vertex group of its name, laid
+    side by side 0.1 apart along x) and the seam pairs to sew them. CAPE and MANTLE: mirrored left and right panels
+    with a centre-back seam, cut SECTOR (default; size {neckRadius, length, angle} per panel - the flare makes the
+    folds) or TRAPEZOID ({neck, hem, length}); HOOD: two mirrored halves seamed along the crown ({width, height,
+    chamfer}, about 0.35 m2 each); COLLAR: an outer and an under rectangle ({length 0.5, depth 0.18}, a tall stand
+    collar) seamed along the top and both ends. Defaults per template are STARTING VALUES TO CONFIRM BY MEASUREMENT.
+    edgeLength defaults to 0.02. The reply lists each panel (area, vertices, faces, perimeter) and each seam with its
+    vertices on both sides in sewing order, as joinBoundaryLoops (SEW, runA / runB) and clothSewing (verticesA /
+    verticesB, ORDER) take them. A mantle, capelet or yoke is its own call, with its own hem.
     """
     tail = "NOTHING was created."
     reject_unknown(params, _OUTLINE_KEYS, "mesh_from_outline")
+    if params.get("template") is not None:
+        return _outline_template(params, tail)
+    for k in ("cut", "size"):
+        if params.get(k) is not None:
+            raise MifOpError("%s belongs to a template; pass template too. %s" % (k, tail))
     outline = _poly2d(params.get("outline"), "outline", tail)
     holes_raw = params.get("holes") or []
     if not isinstance(holes_raw, (list, tuple)):
@@ -3592,7 +4202,7 @@ def op_mesh_from_outline(params):
             raise MifOpError("no material named %s. %s" % (", ".join(repr(m) for m in missing), tail))
         if not height:
             raise MifOpError("materials name a slab's top, side and bottom slots; a flat panel (height 0) has one face "
-                             "set - assign_material sets it. %s" % tail)
+                             "set - set_material_slots {object, slots: [material]} sets it. %s" % tail)
     if _signed_area(outline) < 0:
         outline.reverse()
     holes = [h if _signed_area(h) < 0 else h[::-1] for h in holes]
@@ -4368,7 +4978,7 @@ def op_circularize(params):
 
 # --------------------------------------------------------------------------------------------- surface snapping
 _SNAP_KEYS = ("object", "name", "target", "vertices", "vertexGroup", "mode", "axis", "offset", "outsideOnly",
-              "maxDistance")
+              "maxDistance", "riders")
 _SNAP_MODES = ("NEAREST", "PROJECT_NORMAL", "PROJECT_AXIS")
 _QUAD_KEYS = ("object", "name", "target", "fromEdges", "quads", "distance", "direction", "steps", "snap", "offset",
               "mirror", "weldDistance")
@@ -4470,8 +5080,27 @@ def _snap_parse(params, obj):
 
 
 def op_snap_to_surface(params):
+    """Snap a mesh's vertices onto another mesh's surface; riders carry the meshes lying on it along (see below)."""
+    from .ops_meshdata import riders_apply, riders_parse, world_positions   # noqa: PLC0415
+    reject_unknown(params, _SNAP_KEYS, "snap_to_surface")   # before the riders are read, not only in the core
+    obj = get_object(take(params, "object", "name", required=True, kind=str), want_mesh=True)
+    riders = riders_parse(params, obj, "NOTHING was changed.")
+    if not riders:
+        return _snap_core(params)
+    before = world_positions(obj)
+    out = _snap_core({k: v for k, v in params.items() if k != "riders"})
+    out["riders"] = riders_apply(riders, before, world_positions(obj))
+    return out
+
+
+def _snap_core(params):
     """Snap a mesh's vertices onto another mesh's surface: nearest point, or projected along each vertex normal or a
     world axis, lifted by an offset, optionally only the ones that sit inside it.
+
+    RIDERS (2026-12-02; FOUND pulling eye skin forward on a character, with lashes and lid lines on it left behind as
+    floating fragments): riders [{object, radius (0.003), offset (0), rule LARGEST | NEAREST}] move each rider vertex
+    by the largest (or nearest) skin move within radius of it, less offset; reply riders gives each one's moved-vertex
+    count and largest move. set_mesh_vertices and fill_eye_well take the same riders.
 
     THE GAP (spec "Draw quads onto a body surface and snap vertices to it", 2026-10-06): a shell traced over a body is
     snapped to it vertex by vertex; the only routes were ray_cast or closest_point_on_mesh per position plus a write, or
@@ -4526,10 +5155,19 @@ def op_snap_to_surface(params):
         me.vertices[i].co = inv @ q
     me.update()
     bpy.context.view_layer.update()
+    # READ BACK (2026-12-04, op audit): every moved vertex re-read off the mesh, in world space, against the point it
+    # was snapped to. The write is a plain co assignment, so a mismatch means something else holds the mesh.
+    mw = obj.matrix_world
+    err = max(((mw @ me.vertices[i].co) - q).length for i, q in new.items()) if new else 0.0
+    size = max([1.0] + [q.length for q in new.values()])     # float32 storage: the tolerance grows with the coordinate
+    if err > 1e-5 * size:
+        raise MifOpError("snap_to_surface wrote %d vertices of '%s' and read one back %.6g from its snapped point. The "
+                         "vertices WERE moved; check what else edits this mesh." % (len(new), obj.name, err))
     out = {"object": obj.name, "target": tgt.name, "mode": cfg["mode"], "axis": cfg["axis"], "offset": cfg["offset"],
            "outsideOnly": cfg["outsideOnly"], "selection": cfg["selection"], "considered": len(cfg["indices"]),
            "moved": len(new), "alreadyOutside": kept, "missedCount": len(missed), "missed": missed[:200],
-           "missedTruncated": len(missed) > 200, "maxMove": round(max_move, 6)}
+           "missedTruncated": len(missed) > 200, "maxMove": round(max_move, 6),
+           "readBack": {"vertices": len(new), "maxError": round(err, 9), "matches": True}}
     out.update(shared_data_note(obj))
     return out
 
@@ -4991,13 +5629,20 @@ def op_subdivide_multires(params):
 _REMESH_KEYS = ("object", "name", "mode", "targetFaces", "targetRatio", "targetEdgeLength", "symmetry", "preserveSharp",
                 "preserveBoundary", "preserveAttributes", "smoothNormals", "seed", "voxelSize", "adaptivity",
                 "fixPoles", "preserveVolume", "preserveVertexColors", "preserveFaceSets", "preserveMask", "capHoles",
-                "allowNewHoles", "excludeGroup", "boundaryCleanup")
+                "allowNewHoles", "excludeGroup", "boundaryCleanup", "fallback", "maxDeviation", "prepare",
+                "weldDistance", "allowOpen", "keepLargest")
 _QUADRIFLOW_ONLY = ("targetRatio", "targetEdgeLength", "symmetry", "preserveSharp", "preserveBoundary",
-                    "smoothNormals", "seed", "capHoles", "allowNewHoles", "excludeGroup", "boundaryCleanup")
+                    "smoothNormals", "seed", "capHoles", "allowNewHoles", "excludeGroup", "boundaryCleanup",
+                    "fallback", "maxDeviation", "prepare", "weldDistance")
 _CLEANUP_KEYS = ("sliverWidth", "planar", "relax")
 _SLIVER_PASSES = 8
 _VOXEL_ONLY = ("voxelSize", "adaptivity", "fixPoles", "preserveVolume", "preserveVertexColors", "preserveFaceSets",
-               "preserveMask")
+               "preserveMask", "allowOpen", "keepLargest")
+# NEAR-DUPLICATE VERTICES (2026-12-02): a closed 216,994-quad voxel shell with 0 boundary and 0 non-manifold edges still
+# answered CANCELLED, and a 0.1 mm weld of 226 vertices made the same call succeed. Vertices closer than this share of
+# the bounding diagonal are counted before the solve (the default weld distance for prepare; a design choice: 0.1 mm on
+# a 1 m diagonal).
+_NEAR_DUP_SHARE = 1e-4
 _VOXEL_MAX_CELLS = 200_000_000
 # VOXEL TO A FACE COUNT (2026-11-29): the voxel remesh takes a size, not a count, so targetFaces is turned into one - the
 # mesh's area / targetFaces, square-rooted (a voxel remesh is about one quad per voxel face it crosses) - run, counted,
@@ -5258,6 +5903,170 @@ def boundary_cleanup(me, plan):
         bm.free()
 
 
+def near_duplicate_report(me, dist):
+    """Vertices within dist of another vertex (KD tree, mesh space) and faces of no area: {nearDuplicateVertices,
+    pairs[:10], degenerateFaces, distance}. What QuadriFlow trips on that its own manifold check does not name."""
+    from mathutils.kdtree import KDTree                     # noqa: PLC0415
+    n = len(me.vertices)
+    kd = KDTree(n)
+    for v in me.vertices:
+        kd.insert(v.co, v.index)
+    kd.balance()
+    dup, pairs = set(), []
+    for v in me.vertices:
+        for _co, j, _d in kd.find_range(v.co, dist):
+            if j != v.index:
+                dup.add(v.index)
+                if j > v.index and len(pairs) < 10:
+                    pairs.append([v.index, j])
+    degenerate = sum(1 for p in me.polygons if p.area <= 1e-12)
+    return {"nearDuplicateVertices": len(dup), "pairs": pairs, "degenerateFaces": degenerate,
+            "distance": round(dist, 9)}
+
+
+def _shape_print(me):
+    """Vertex count, face count and the first and last vertex positions - enough to tell a mesh a solver left alone."""
+    n = len(me.vertices)
+    return (n, len(me.polygons), tuple(me.vertices[0].co) if n else None, tuple(me.vertices[n - 1].co) if n else None)
+
+
+def _untouched(me, given):
+    return _shape_print(me) == given
+
+
+def _bbox_diagonal(me):
+    if not len(me.vertices):
+        return 0.0
+    lo = [min(v.co[k] for v in me.vertices) for k in range(3)]
+    hi = [max(v.co[k] for v in me.vertices) for k in range(3)]
+    return math.sqrt(sum((hi[k] - lo[k]) ** 2 for k in range(3)))
+
+
+def surface_deviation(me_a, me_b):
+    """Closest-point distance both ways between two meshes in the same space: every vertex of a to b's surface and every
+    vertex of b to a's. {max, mean, aToB, bToA} in mesh units."""
+    from mathutils.bvhtree import BVHTree                   # noqa: PLC0415
+
+    def one_way(src, dst):
+        bm = bmesh.new()
+        try:
+            bm.from_mesh(dst)
+            tree = BVHTree.FromBMesh(bm)
+        finally:
+            bm.free()
+        ds = []
+        for v in src.vertices:
+            hit = tree.find_nearest(v.co)
+            if hit[0] is not None:
+                ds.append(hit[3])
+        return ds
+    a = one_way(me_a, me_b)
+    b = one_way(me_b, me_a)
+    both = a + b
+    return {"max": round(max(both), 6) if both else 0.0, "mean": round(sum(both) / len(both), 6) if both else 0.0,
+            "aToBMax": round(max(a), 6) if a else 0.0, "bToAMax": round(max(b), 6) if b else 0.0}
+
+
+def _decimate_to(obj, target):
+    """Decimate (collapse) obj's mesh in place to about target faces; the faces it came to."""
+    me = obj.data
+    ratio = min(1.0, max(1e-4, target / max(1, len(me.polygons))))
+    mod = obj.modifiers.new("MifFallbackDecimate", "DECIMATE")
+    try:
+        mod.decimate_type = "COLLAPSE"
+        mod.ratio = ratio
+        deps = bpy.context.evaluated_depsgraph_get()
+        ev = obj.evaluated_get(deps)
+        tmp = bpy.data.meshes.new_from_object(ev, preserve_all_data_layers=True, depsgraph=deps)
+    finally:
+        obj.modifiers.remove(mod)
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(tmp)
+        bm.to_mesh(me)
+    finally:
+        bm.free()
+        bpy.data.meshes.remove(tmp)
+    me.update()
+    return len(me.polygons)
+
+
+def _islands_by_faces(bm):
+    """Face islands of a BMesh (linked by edges), largest first, as lists of faces."""
+    seen, out = set(), []
+    for f in bm.faces:
+        if f.index in seen:
+            continue
+        stack, isl = [f], []
+        seen.add(f.index)
+        while stack:
+            g = stack.pop()
+            isl.append(g)
+            for e in g.edges:
+                for h in e.link_faces:
+                    if h.index not in seen:
+                        seen.add(h.index)
+                        stack.append(h)
+        out.append(isl)
+    out.sort(key=len, reverse=True)
+    return out
+
+
+def _voxel_open(obj, size, adapt, keep_largest):
+    """VOXEL over open or non-manifold input: the Remesh modifier's VOXEL mode, which closes what the voxel operator
+    refuses, applied through the evaluated mesh; then, with keep_largest, every island but the largest removed (the
+    bubbles a voxel pass leaves inside a hollow). {partsBefore, partsRemoved, facesRemoved, closed, boundaryEdges}."""
+    me = obj.data
+    mod = obj.modifiers.new("MifVoxelOpen", "REMESH")
+    try:
+        mod.mode = "VOXEL"
+        mod.voxel_size = size
+        if adapt is not None:
+            mod.adaptivity = adapt
+        # this modifier sits after any others for the evaluation only; the others stay on the object as they were
+        deps = bpy.context.evaluated_depsgraph_get()
+        others = [m for m in obj.modifiers if m != mod and m.show_viewport]
+        for m in others:
+            m.show_viewport = False
+        try:
+            deps.update()
+            ev = obj.evaluated_get(deps)
+            tmp = bpy.data.meshes.new_from_object(ev, preserve_all_data_layers=True, depsgraph=deps)
+        finally:
+            for m in others:
+                m.show_viewport = True
+    finally:
+        obj.modifiers.remove(mod)
+    if not len(tmp.polygons):
+        bpy.data.meshes.remove(tmp)
+        raise MifOpError("the Remesh modifier at voxelSize %g made no faces from '%s' - the size is larger than the "
+                         "shape. NOTHING was changed." % (size, obj.name))
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(tmp)
+        bm.faces.ensure_lookup_table()
+        islands = _islands_by_faces(bm)
+        removed_faces = 0
+        if keep_largest and len(islands) > 1:
+            drop = [f for isl in islands[1:] for f in isl]
+            removed_faces = len(drop)
+            bmesh.ops.delete(bm, geom=drop, context="FACES")
+            loose = [v for v in bm.verts if not v.link_faces]
+            if loose:
+                bmesh.ops.delete(bm, geom=loose, context="VERTS")
+        bm.to_mesh(me)
+    finally:
+        bm.free()
+        bpy.data.meshes.remove(tmp)
+    me.update()
+    open_e = _boundary_edge_count(me)
+    counts = _mesh_shape_counts(me)
+    return {"route": "Remesh modifier (VOXEL), applied", "partsBefore": len(islands),
+            "partsRemoved": (len(islands) - 1) if keep_largest and len(islands) > 1 else 0,
+            "facesRemoved": removed_faces, "boundaryEdges": open_e,
+            "closed": open_e == 0 and counts["nonManifoldEdges"] == 0}
+
+
 def _remesh_parse(params, obj):
     mode = str(take(params, "mode", default="", kind=str)).upper()
     if mode not in ("QUADRIFLOW", "VOXEL"):
@@ -5324,6 +6133,30 @@ def _remesh_parse(params, obj):
                 cfg["qf"]["target_faces"] = n
                 cfg["derived"]["targetFaces"] = n
         cfg["cleanup"] = cleanup_parse(params.get("boundaryCleanup"))
+        # WHEN QUADRIFLOW ANSWERS CANCELLED (2026-12-02): prepare welds near-duplicate vertices and runs it once more;
+        # fallback DECIMATE collapses to the same target and keeps it only within maxDeviation of the input.
+        fb = params.get("fallback")
+        if fb is not None and (not isinstance(fb, str) or fb.upper() not in ("DECIMATE", "NONE")):
+            raise MifOpError("fallback is DECIMATE (or NONE), got %r. NOTHING was changed." % (fb,))
+        cfg["fallback"] = fb.upper() if isinstance(fb, str) and fb.upper() != "NONE" else None
+        dev = take_float(params, "maxDeviation", default=None)
+        if cfg["fallback"] and dev is None:
+            raise MifOpError("fallback DECIMATE is kept only within maxDeviation (metres, object space) of the input, "
+                             "both ways by closest point - give maxDeviation. NOTHING was changed.")
+        if dev is not None and not cfg["fallback"]:
+            raise MifOpError("maxDeviation measures fallback DECIMATE's result - give fallback DECIMATE. NOTHING was "
+                             "changed.")
+        if dev is not None and not (math.isfinite(dev) and dev > 0.0):
+            raise MifOpError("maxDeviation is a length above 0 (metres, object space), got %r. NOTHING was changed."
+                             % dev)
+        cfg["maxDeviation"] = dev
+        cfg["prepare"] = take_bool(params, "prepare", default=False)
+        weld = take_float(params, "weldDistance", default=None)
+        if weld is not None and not cfg["prepare"]:
+            raise MifOpError("weldDistance is prepare's weld - give prepare true. NOTHING was changed.")
+        if weld is not None and not (math.isfinite(weld) and weld > 0.0):
+            raise MifOpError("weldDistance is a length above 0 (object space), got %r. NOTHING was changed." % weld)
+        cfg["weldDistance"] = weld
         sym = params.get("symmetry")
         if sym is not None and (not isinstance(sym, (list, tuple)) or len(sym) != 3
                                 or not all(isinstance(x, bool) for x in sym)):
@@ -5400,6 +6233,17 @@ def _remesh_parse(params, obj):
             if k in keep:
                 props[attr] = keep[k]
     cfg["props"] = props
+    cfg["allowOpen"] = take_bool(params, "allowOpen", default=False)
+    cfg["keepLargest"] = take_bool(params, "keepLargest", default=False)
+    if cfg["keepLargest"] and not cfg["allowOpen"]:
+        raise MifOpError("keepLargest clears the bubble islands the open-input route leaves - give allowOpen true. "
+                         "NOTHING was changed.")
+    if cfg["allowOpen"]:
+        extra = [k for k in ("targetFaces", "fixPoles", "preserveVolume", "preserveAttributes") + tuple(_VOXEL_LEGACY)
+                 if params.get(k) is not None]
+        if extra:
+            raise MifOpError("allowOpen runs the Remesh modifier's VOXEL mode, which takes voxelSize and adaptivity "
+                             "only; %s are the voxel operator's. NOTHING was changed." % ", ".join(extra))
     return cfg
 
 
@@ -5430,6 +6274,16 @@ def op_remesh_mesh(params):
     QUADRIFLOW is refused on Blender 4.4: it aborted 4.4.0 (std::bad_alloc) on a plain sphere, every run.
     Reply: faces, vertices, quads, triangles and poles before and after.
 
+    WHEN QUADRIFLOW ANSWERS CANCELLED (2026-12-02), the mesh is put back and the refusal names what is on it: open
+    boundary edges, vertices within weldDistance of another (default 1e-4 of the bounding diagonal) and zero-area faces.
+    prepare true welds those near-duplicates (and dissolves the zero-area faces) and runs QuadriFlow once more
+    (prepared {weldDistance, verticesMerged, retry}). fallback DECIMATE with maxDeviation (metres, object space): a Decimate
+    collapse to the same face count, kept only when every vertex of each mesh lies within maxDeviation of the other's
+    surface (fallback {facesBefore, facesAfter, maxDeviation, meanDeviation, cause}); past it the mesh is put back and the
+    call refused. VOXEL allowOpen true (2026-12-02) takes open and non-manifold input through the Remesh modifier's VOXEL
+    mode, which closes it (voxelSize and adaptivity only); keepLargest true then removes every island but the largest
+    (the bubbles it leaves): settings.openInput {partsBefore, partsRemoved, facesRemoved, closed, boundaryEdges}.
+
     A REGION WITH NO BUDGET AND A CLEAN RIM (QUADRIFLOW, 2026-11-26). excludeGroup names a vertex group: every face whose
     vertices all weigh 0.5 or more in it is deleted before the solve and the rim held (preserveBoundary), so the target is
     spent on the rest (excludedFaces, facesRemeshed; a derived target counts the rest only). boundaryCleanup
@@ -5458,10 +6312,11 @@ def op_remesh_mesh(params):
     if not before["faces"]:
         raise MifOpError("'%s' has no faces to remesh. NOTHING was changed." % obj.name)
     open_edges = _boundary_edge_count(me)
-    if cfg["mode"] == "VOXEL" and before["nonManifoldEdges"]:
-        raise MifOpError("'%s' has %d non-manifold edges (open or shared by 3+ faces) - %s needs a closed surface; close "
-                         "the holes first (fill_mesh_loop). NOTHING was changed."
-                         % (obj.name, before["nonManifoldEdges"], cfg["mode"]))
+    if cfg["mode"] == "VOXEL" and before["nonManifoldEdges"] and not cfg["allowOpen"]:
+        raise MifOpError("'%s' has %d non-manifold edges (open or shared by 3+ faces) - the voxel operator needs a closed "
+                         "surface. Pass allowOpen true (the Remesh modifier's VOXEL route closes it; keepLargest drops "
+                         "the bubbles), or close the holes first (fill_mesh_loop). NOTHING was changed."
+                         % (obj.name, before["nonManifoldEdges"]))
     ctx = dict(object=obj, active_object=obj, selected_objects=[obj], selected_editable_objects=[obj])
     pre = None
     if cfg["mode"] == "QUADRIFLOW":
@@ -5492,6 +6347,25 @@ def op_remesh_mesh(params):
             me.update()
             pre["zeroLengthEdgesCollapsed"] = blockers["zeroLengthEdges"]
             left = quadriflow_blockers(me)
+            if left["count"] and cfg["prepare"]:
+                # PREPARE: a weld at weldDistance instead of the collapse, from the mesh as it was
+                bm = bmesh.new()
+                try:
+                    bm.from_mesh(backup)
+                    weld = cfg["weldDistance"] or max(_NEAR_DUP_SHARE * _bbox_diagonal(backup), 1e-9)
+                    n0 = len(bm.verts)
+                    bmesh.ops.remove_doubles(bm, verts=bm.verts[:], dist=weld)
+                    bmesh.ops.dissolve_degenerate(bm, dist=weld, edges=bm.edges[:])
+                    merged = n0 - len(bm.verts)
+                    bm.to_mesh(me)
+                finally:
+                    bm.free()
+                me.update()
+                pre["zeroLengthEdgesCollapsed"] = 0
+                pre["prepared"] = {"weldDistance": round(weld, 9), "verticesMerged": merged, "before": "the solve",
+                                   "why": "%d edge(s) under 1e-4 that a collapse could not clear"
+                                          % blockers["zeroLengthEdges"]}
+                left = quadriflow_blockers(me)
             if left["count"]:
                 bm = bmesh.new()
                 try:
@@ -5503,7 +6377,8 @@ def op_remesh_mesh(params):
                 bpy.data.meshes.remove(backup)
                 raise MifOpError("'%s' had %d edge(s) under 1e-4 (QuadriFlow refuses a mesh for one), and collapsing them "
                                  "left %d zero-length, %d on 3+ faces, %d flipped and %d wire. Weld at a larger distance "
-                                 "first (clean_mesh mergeDistance) or decimate. The mesh was put back: NOTHING was changed."
+                                 "(prepare true with weldDistance, or clean_mesh mergeDistance) or decimate. The mesh was "
+                                 "put back: NOTHING was changed."
                                  % (obj.name, blockers["zeroLengthEdges"], left["zeroLengthEdges"],
                                     left["edgesOnThreeOrMoreFaces"], left["flippedEdges"], left["wireEdges"]))
     if cfg["mode"] == "QUADRIFLOW" and cfg["exclude"] is not None:
@@ -5523,6 +6398,28 @@ def op_remesh_mesh(params):
         pre["excludedFaces"] = len(skip)
         pre["facesRemeshed"] = len(me.polygons)
         open_edges = _boundary_edge_count(me)              # the rim the exclusion opened is the input's, not a new hole
+    if cfg["mode"] == "QUADRIFLOW" and cfg["prepare"] and "prepared" not in pre:
+        # PREPARE BEFORE THE SOLVE: vertices within the weld distance of another (not joined by an edge, so the
+        # zero-length collapse above never sees them) and zero-area faces are welded and dissolved first
+        weld = cfg["weldDistance"] or max(_NEAR_DUP_SHARE * _bbox_diagonal(me), 1e-9)
+        dups = near_duplicate_report(me, weld)
+        merged = 0
+        if dups["nearDuplicateVertices"] or dups["degenerateFaces"]:
+            bm = bmesh.new()
+            try:
+                bm.from_mesh(me)
+                n0 = len(bm.verts)
+                bmesh.ops.remove_doubles(bm, verts=bm.verts[:], dist=weld)
+                bmesh.ops.dissolve_degenerate(bm, dist=weld, edges=bm.edges[:])
+                merged = n0 - len(bm.verts)
+                bm.to_mesh(me)
+            finally:
+                bm.free()
+            me.update()
+            open_edges = _boundary_edge_count(me)          # a weld that closes a seam lowers the input's own rim count
+        pre["prepared"] = {"weldDistance": round(weld, 9), "verticesMerged": merged, "before": "the solve",
+                           "nearDuplicateVertices": dups["nearDuplicateVertices"],
+                           "degenerateFaces": dups["degenerateFaces"]}
     if cfg["mode"] == "QUADRIFLOW":
         mirror_before = (me.use_mirror_x, me.use_mirror_y, me.use_mirror_z)
         if cfg["symmetry"] is not None:
@@ -5530,6 +6427,7 @@ def op_remesh_mesh(params):
         import io                                                 # noqa: PLC0415
         from contextlib import redirect_stdout                   # noqa: PLC0415
         said = io.StringIO()
+        given = _shape_print(me)
 
         def put_back():
             bm = bmesh.new()
@@ -5544,29 +6442,110 @@ def op_remesh_mesh(params):
             with redirect_stdout(said), bpy.context.temp_override(**ctx):
                 r = bpy.ops.object.quadriflow_remesh(**cfg["qf"])
         except RuntimeError as exc:
-            me.use_mirror_x, me.use_mirror_y, me.use_mirror_z = mirror_before
-            put_back()
-            bpy.data.meshes.remove(backup)
-            raise MifOpError("QuadriFlow: %s. NOTHING was changed." % str(exc).strip()) from None
+            # "Remeshing failed" (a target of 4 on a sphere, 5.0.1) is a refusal like CANCELLED: the same diagnosis,
+            # prepare and fallback below
+            r = {"CANCELLED"}
+            said.write(str(exc).strip() + chr(10))
         finally:
             if cfg["symmetry"] is not None:
                 me.use_mirror_x, me.use_mirror_y, me.use_mirror_z = mirror_before
+        if "FINISHED" in r and _untouched(me, given):
+            # FINISHED WITH THE MESH AS IT WAS (measured 2026-12-02 on 3.6.23: target 4 on a 512-face UV sphere answered
+            # FINISHED, 512 faces after, and the call said ok) - a refusal, read the same way as CANCELLED
+            r = {"CANCELLED"}
+            said.write("QuadriFlow answered FINISHED and left the mesh as it was (%d faces)%s" % (given[1], chr(10)))
         report = [ln.strip() for ln in said.getvalue().splitlines() if "QuadriFlow" in ln]
+        fallback_block = None
         if "FINISHED" not in r:
-            put_back()
-            bpy.data.meshes.remove(backup)
-            raise MifOpError("QuadriFlow answered %s, saying: %s. Its own check found nothing here (no edge on 3+ faces, "
-                             "flipped, wire or zero-length), so it is likely the solver itself: decimate first "
-                             "(decimate_mesh COLLAPSE to a few times the target - a decimated copy of a mesh that "
-                             "CANCELLED remeshed at once), or try another seed. NOTHING was changed."
-                             % (sorted(r), " / ".join(report) or "nothing"))
+            # WHAT ELSE IS ON THE MESH (2026-12-02): the open rim and the near-duplicate vertices QuadriFlow's own check
+            # does not name, counted on the mesh it was given
+            diag = _bbox_diagonal(me)
+            weld = cfg["weldDistance"] or max(_NEAR_DUP_SHARE * diag, 1e-9)
+            dups = near_duplicate_report(me, weld)
+            cause = {"boundaryEdges": _boundary_edge_count(me), "nearDuplicateVertices": dups["nearDuplicateVertices"],
+                     "nearDuplicatePairs": dups["pairs"], "degenerateFaces": dups["degenerateFaces"],
+                     "nearDuplicateDistance": dups["distance"]}
+            prepared = pre.get("prepared")
+            if cfg["prepare"] and prepared is None and (dups["nearDuplicateVertices"] or dups["degenerateFaces"]):
+                bm = bmesh.new()
+                try:
+                    bm.from_mesh(me)
+                    n0 = len(bm.verts)
+                    bmesh.ops.remove_doubles(bm, verts=bm.verts[:], dist=weld)
+                    bmesh.ops.dissolve_degenerate(bm, dist=weld, edges=bm.edges[:])
+                    merged = n0 - len(bm.verts)
+                    bm.to_mesh(me)
+                finally:
+                    bm.free()
+                me.update()
+                said = io.StringIO()
+                welded = _shape_print(me)
+                try:
+                    if cfg["symmetry"] is not None:
+                        me.use_mirror_x, me.use_mirror_y, me.use_mirror_z = cfg["symmetry"]
+                    with redirect_stdout(said), bpy.context.temp_override(**ctx):
+                        r = bpy.ops.object.quadriflow_remesh(**cfg["qf"])
+                except RuntimeError:
+                    r = {"CANCELLED"}
+                finally:
+                    if cfg["symmetry"] is not None:
+                        me.use_mirror_x, me.use_mirror_y, me.use_mirror_z = mirror_before
+                if "FINISHED" in r and _untouched(me, welded):
+                    r = {"CANCELLED"}
+                report = [ln.strip() for ln in said.getvalue().splitlines() if "QuadriFlow" in ln] or report
+                prepared = {"weldDistance": round(weld, 9), "verticesMerged": merged,
+                            "retry": "FINISHED" if "FINISHED" in r else sorted(r)}
+                pre["prepared"] = prepared
+            if "FINISHED" not in r and cfg["fallback"] == "DECIMATE":
+                put_back()
+                faces_before = len(me.polygons)
+                got = _decimate_to(obj, cfg["qf"]["target_faces"])
+                dev = surface_deviation(me, backup)
+                if dev["max"] > cfg["maxDeviation"]:
+                    put_back()
+                    bpy.data.meshes.remove(backup)
+                    raise MifOpError("QuadriFlow answered CANCELLED (%s), and fallback DECIMATE to %d faces strayed %g "
+                                     "from the input (mean %g) - past maxDeviation %g. The mesh was put back: NOTHING was "
+                                     "changed." % (cause, got, dev["max"], dev["mean"], cfg["maxDeviation"]))
+                fallback_block = {"used": "DECIMATE", "quadriflow": "CANCELLED", "quadriflowSaid": report or None,
+                                  "cause": cause, "facesBefore": faces_before, "facesAfter": got,
+                                  "maxDeviation": dev["max"], "meanDeviation": dev["mean"],
+                                  "limit": cfg["maxDeviation"]}
+                r = {"FINISHED"}
+            if "FINISHED" not in r:
+                put_back()
+                bpy.data.meshes.remove(backup)
+                named = []
+                if cause["boundaryEdges"]:
+                    named.append("%d open boundary edge(s) (a QuadriFlow input it often refuses)" % cause["boundaryEdges"])
+                if cause["nearDuplicateVertices"]:
+                    named.append("%d vertices within %g of another (pairs %s) - weld them: prepare true"
+                                 % (cause["nearDuplicateVertices"], weld, cause["nearDuplicatePairs"][:5]))
+                if cause["degenerateFaces"]:
+                    named.append("%d faces of no area" % cause["degenerateFaces"])
+                raise MifOpError("QuadriFlow answered %s, saying: %s.%s%s Its own manifold check found no edge on 3+ "
+                                 "faces, flipped, wire or zero-length. fallback DECIMATE with maxDeviation collapses to the "
+                                 "target and keeps it only within that distance; or decimate first (decimate_mesh "
+                                 "COLLAPSE) or try another seed. NOTHING was changed."
+                                 % (sorted(r), " / ".join(report) or "nothing",
+                                    " On the mesh: " + "; ".join(named) + "." if named else
+                                    " Nothing else was found on the mesh (no open rim, near-duplicate vertex or "
+                                    "zero-area face), so it is likely the solver itself.",
+                                    " prepare welded %d vertices and QuadriFlow still failed." % prepared["verticesMerged"]
+                                    if prepared else ""))
         settings_report = report
         settings = dict(cfg["qf"], symmetry=cfg["symmetry"])
         settings["operatorReport"] = settings_report or None
         if cfg.get("derived"):
             settings["derivedFrom"] = cfg["derived"]
-        if cfg["symmetry"] is not None and any(cfg["symmetry"]):
+        if cfg["symmetry"] is not None and any(cfg["symmetry"]) and fallback_block is None:
             settings["seamWelded"] = _weld_symmetry_seam(obj, cfg["symmetry"])
+        if fallback_block is not None:
+            pre["fallback"] = fallback_block
+    elif cfg["allowOpen"]:
+        open_block = _voxel_open(obj, cfg["props"]["remesh_voxel_size"], cfg["props"].get("remesh_voxel_adaptivity"),
+                                 cfg["keepLargest"])
+        settings = {"voxelSize": round(cfg["props"]["remesh_voxel_size"], 6), "openInput": open_block}
     else:
         old = {k: getattr(me, k) for k in cfg["props"]}
         target = cfg.get("voxelTarget")
@@ -6025,6 +7004,8 @@ def _preview_specs():
 
 
 PREVIEW = _preview_specs()
+
+op_snap_to_surface.__doc__ = _snap_core.__doc__   # describe_op reads the op's own docstring
 
 OPS = {
     "relax_loop": op_relax_loop,

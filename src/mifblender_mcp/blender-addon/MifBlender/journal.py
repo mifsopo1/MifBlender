@@ -310,6 +310,28 @@ def current_seq():
     return _S["seq"]
 
 
+def active_call():
+    """The seq of the top-level call running now (a batch, not one of its ops), or None. ops_undo tags each undo step
+    with it, so the changes view can say which step holds which call."""
+    return _S.get("top")
+
+
+def mark(seq, **fields):
+    """Add fields to a call's ring row - `write` from ops_undo while the call runs. Never raises."""
+    if seq is None:
+        return
+    try:
+        with _LOCK:
+            row = _OPEN.get(seq)
+            if row is None:
+                row = next((r for r in _RING if r.get("seq") == seq), None)
+            if row is not None:
+                row.update(fields)
+                _S["version"] += 1
+    except Exception:                                                     # noqa: BLE001
+        pass
+
+
 def clean_agent(value):
     """The caller's self-reported name from the request frame's `agent` - the MCP server sends MIF_AGENT or the MCP
     client's own handshake name, the tag the UE side gets as X-Mif-Agent. Printable ASCII, 32 characters; None when
@@ -342,6 +364,8 @@ def call_start(ep, params, batch=None, index=None, agent=None):
                 row["i"] = record["i"] = index
             _RING.append(row)
             _OPEN[seq] = row
+            if batch is None:
+                _S["top"] = seq
             _S["total"] += 1
             _S["version"] += 1
             if disk_enabled():
@@ -357,9 +381,11 @@ def call_start(ep, params, batch=None, index=None, agent=None):
         return None
 
 
-def call_end(seq, ep, ok, err, ms, bulk=None):
+def call_end(seq, ep, ok, err, ms, bulk=None, verified=None):
     """Close a call: its ring row, and the end record when the file is open. Never raises. `bulk` is a bulk preview's or
-    commit's {mode, endpoint, previewId?, outcome, changes, targets[]} (ops_preview.py), the end record's "bulk" as on Unreal."""
+    commit's {mode, endpoint, previewId?, outcome, changes, targets[]} (ops_preview.py), the end record's "bulk" as on Unreal.
+    `verified` is the reply's own top-level verified bool, or None when it said nothing - the changes view's "checked",
+    never inferred."""
     try:
         with _LOCK:
             row = _OPEN.pop(seq, None) if seq is not None else None
@@ -368,11 +394,17 @@ def call_end(seq, ep, ok, err, ms, bulk=None):
             error = None if ok else (_clip(err, ERR_CHARS) if err else "failed, with no error message")
             if row is not None:
                 row.update(ok=ok, ms=ms, error=error)
+                if isinstance(verified, bool):
+                    row["verified"] = verified
+            if _S.get("top") == seq:
+                _S["top"] = None
             _S["version"] += 1
             record = {"t": iso(time.time()), "ev": "end", "pid": os.getpid(), "seq": seq, "ep": _name(ep), "ok": ok,
                       "ms": ms}
             if error is not None:
                 record["err"] = error
+            if isinstance(verified, bool):
+                record["verified"] = verified
             if bulk:
                 record["bulk"] = bulk
                 if row is not None:

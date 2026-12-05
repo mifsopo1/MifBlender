@@ -68,6 +68,8 @@ _INCLUDE_ELSEWHERE = {
     ("GP", "includeCameras"): "an SVG or PDF holds Grease Pencil strokes only",
     ("Collada", "includeLights"): "the Collada exporter has no such switch and decides for itself",
     ("Collada", "includeCameras"): "the Collada exporter has no such switch and decides for itself",
+    ("X3D", "includeLights"): "the X3D exporter has no such switch and decides for itself",
+    ("X3D", "includeCameras"): "the X3D exporter has no such switch and decides for itself",
 }
 
 # extension -> (candidate operators in order, selection kwarg, extra kwargs, human label)
@@ -104,7 +106,14 @@ _EXPORTERS = {
     # from 5.0.1 and 5.2.1 (Blender removed Collada in 5.0; measured by asking each build's operator registry). Its
     # selection switch is `selected`. On a build without it the refusal says it was removed, not that an add-on is off.
     ".dae":  (("wm.collada_export",), "selected", {}, "Collada"),
+    # X3D (2026-12-02): the io_scene_x3d add-on's export_scene.x3d, selection switch use_selection. Bundled with Blender
+    # to 4.1 (on 3.6.23 addon_utils lists it); from 4.2 it is an extension ("Web3D X3D/VRML2 format") and not bundled
+    # (5.3.0: no module, operator not registered). _x3d_enable turns a bundled or installed copy on for the session.
+    ".x3d":  (("export_scene.x3d",), "use_selection", {}, "X3D"),
 }
+_X3D_GONE = ("this Blender (%s) has no X3D exporter: io_scene_x3d was bundled with Blender up to 4.1, and from 4.2 it "
+             "is an extension (Web3D X3D/VRML2 format, extensions.blender.org) that is not installed here. glTF (.glb) "
+             "or USD carry the same meshes.")
 _COLLADA_GONE = ("Blender removed its Collada importer and exporter in 5.0, and this is %s (measured: wm.collada_export "
                  "and wm.collada_import are on 3.6.23, 4.2.17 and 4.4.0 and on no 5.x build). glTF (.glb) or FBX "
                  "(export_mesh) carry the same meshes, rigs and animation.")
@@ -153,7 +162,7 @@ _FRAME_KWARG = {".abc": ("start", "end"), ".usd": ("start", "end"), ".usda": ("s
 _MESHLIKE = ("MESH", "CURVE", "FONT", "META", "SURFACE")
 _FAMILY = {".glb": "glTF", ".gltf": "glTF", ".obj": "mesh", ".stl": "mesh", ".ply": "mesh",
            ".usd": "USD", ".usda": "USD", ".usdc": "USD", ".usdz": "USD", ".abc": "Alembic", ".svg": "GP", ".pdf": "GP",
-           ".dae": "Collada"}
+           ".dae": "Collada", ".x3d": "X3D"}
 
 
 def _carriage(family, obj, version, included=()):
@@ -223,8 +232,9 @@ def _carriage(family, obj, version, included=()):
         if t in ("GPENCIL", "GREASEPENCIL", "LATTICE", "LIGHT_PROBE", "SPEAKER"):
             return (None, "the USD exporter has no form for this type")
         return "unverified"
-    if family == "Collada":
-        # MEASURED for a mesh only (test_blender_io3 IO3108 imports the file back); every other type is unverified
+    if family in ("Collada", "X3D"):
+        # MEASURED for a mesh only (Collada: test_blender_io3 IO3108 imports the file back; X3D: test_blender_oi_bl3_c
+        # reads the written file's IndexedFaceSet); every other type is unverified
         return "carried" if t == "MESH" else "unverified"
     if family == "Alembic":
         if t in ("MESH", "CURVE", "META", "EMPTY", "CAMERA"):
@@ -357,8 +367,26 @@ def _op_exists(dotted):
     try:
         getattr(group, name).get_rna_type()
         return True
-    except Exception:                       # noqa: BLE001
+    except Exception:  # noqa: BLE001 - probe: get_rna_type raises for an operator that is not registered
         return False
+
+
+def _x3d_enable():
+    """Turn on an X3D exporter that is present and off - the bundled io_scene_x3d (to 4.1) or an installed extension -
+    for this session only. None when it was already on, the module's name when this turned it on; refused when none."""
+    if _op_exists("export_scene.x3d"):
+        return None
+    import addon_utils   # noqa: PLC0415
+    names = [m.__name__ for m in addon_utils.modules()
+             if m.__name__ == "io_scene_x3d" or m.__name__.endswith(".web3d_x3d_vrml2_format")]
+    for name in names:
+        try:
+            addon_utils.enable(name, default_set=False, persistent=False)
+        except Exception:  # noqa: BLE001 - probe: the next candidate is tried, and none left is refused below
+            continue
+        if _op_exists("export_scene.x3d"):
+            return name
+    raise MifOpError((_X3D_GONE % bpy.app.version_string) + " NOTHING was written.")
 
 
 def resolve_exporter(ext):
@@ -402,13 +430,14 @@ def _bvh_enable():
     if _op_exists("import_anim.bvh"):
         return None
     import addon_utils   # noqa: PLC0415
+    why = "it is not in this build"
     try:
         addon_utils.enable("io_anim_bvh", default_set=False, persistent=False)
-    except Exception:                                           # noqa: BLE001
-        pass
+    except Exception as exc:                                    # noqa: BLE001 - named in the refusal below
+        why = "%s: %s" % (type(exc).__name__, exc)
     if not _op_exists("import_anim.bvh"):
-        raise MifOpError("this Blender (%s) has no BVH importer/exporter (io_anim_bvh could not be enabled). NOTHING was "
-                         "changed." % bpy.app.version_string)
+        raise MifOpError("this Blender (%s) has no BVH importer/exporter (io_anim_bvh could not be enabled: %s). "
+                         "NOTHING was changed." % (bpy.app.version_string, why))
     return "io_anim_bvh"
 
 
@@ -653,6 +682,9 @@ def op_export_scene(params):
                                      and frames are read back.
       .dae (2026-11-29)              Collada, Blender's own wm.collada_export: on 3.6-4.4, refused by name on 5.0+
                                      (Blender removed Collada in 5.0); import_scene reads it the same way
+      .x3d (2026-12-02)              X3D through the io_scene_x3d add-on's export_scene.x3d, turned on for the
+                                     session when present and off (bundled to 4.1, an extension from 4.2);
+                                     refused by name on a build without it. addonEnabledForSession says so
       profile (str)                  godot: a .glb/.gltf for Godot, the answer's godot block naming every name
                                      suffix Godot's importer reads (-col, -colonly, -noimp... after -, _ or $)
 
@@ -704,6 +736,7 @@ def op_export_scene(params):
     if not ext:
         raise MifOpError("'%s' has no file extension, and the format is taken from it. Give one of: "
                          "%s. NOTHING was written." % (raw, ", ".join(sorted(_EXPORTERS))))
+    addon_enabled = _x3d_enable() if ext == ".x3d" else None
     dotted, sel_kwarg, kwargs, label = resolve_exporter(ext)
     if ext in _GP_VECTOR and _GP_EXPORT_CRASHES[0] <= tuple(bpy.app.version) < _GP_EXPORT_CRASHES[1]:
         raise MifOpError("%s export is refused on Blender %s: this generation's Grease Pencil exporter crashed Blender "
@@ -993,6 +1026,7 @@ def op_export_scene(params):
                              % (label, path, size, bpy.context.scene.frame_current))
     return dict({
         **({"godot": _godot_hints(in_scope)} if profile == "godot" else {}),
+        **({"addonEnabledForSession": addon_enabled} if addon_enabled else {}),
         "ok": True,
         "profile": profile,
         "file": path,

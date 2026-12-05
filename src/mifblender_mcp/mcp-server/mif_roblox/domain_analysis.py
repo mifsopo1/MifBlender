@@ -9,6 +9,8 @@ folder); rbx_script_diff reads a script from Studio and a file from disk; rbx_tr
 """
 import functools
 import os
+import re
+import time
 from typing import Any
 
 from mif_roblox import analysis as AN
@@ -381,29 +383,54 @@ def rbx_module_api(target: Any, file: str = None, folder: str = None) -> dict:
 
 # ---------------------------------------------------------------- rbx_script_diff
 @_tool
-def rbx_script_diff(target: Any, file: str, context: int = 3) -> dict:
-    "Roblox Studio: a script in the connected Studio against a .lua or .luau file on disk, as a line diff - did the file in the repo and the script in the place drift apart. target is the Script, LocalScript or ModuleScript (read with script_read: the editor's source, with its sha256 as rbx_script_write takes it); file is the file's path. Line endings are set aside (CRLF, CR and LF are one line break) and a missing last newline is not a line; lineEndings and finalNewline say what each side has. Answers same, added and removed (lines), hunks (each changed run: op replace, delete or insert, studioLines and fileLines as [first, last]), unified (a unified diff, studio as the old side and the file as the new, with context lines around each hunk, 0-20, default 3; cut at 2,000 lines, unifiedTruncated), lines per side, and studioSha256 and fileSha256 (the file's of its bytes as UTF-8 text). ok true when they match; a difference answers ok false with the counts. Refused when target is not a script, or file is not an existing .lua/.luau file. Read only: nothing is written to either side."
+def rbx_script_diff(target: Any, file: str = None, context: int = 3, sha256: str = None) -> dict:
+    "Roblox Studio: a script in the connected Studio against a .lua or .luau file on disk, as a line diff - did the file in the repo and the script in the place drift apart. target is the Script, LocalScript or ModuleScript (read with script_read: the editor's source, with its sha256 as rbx_script_write takes it); file is the file's path. Line endings are set aside (CRLF, CR and LF are one line break) and a missing last newline is not a line; lineEndings and finalNewline say what each side has. Answers same, added and removed (lines), hunks (each changed run: op replace, delete or insert, studioLines and fileLines as [first, last]), unified (a unified diff, studio as the old side and the file as the new, with context lines around each hunk, 0-20, default 3; cut at 2,000 lines, unifiedTruncated), lines per side, and studioSha256 and fileSha256 (the file's of its bytes as UTF-8 text). ok true when they match; a difference answers ok false with the counts. Instead of file, sha256 names a source this MCP server read earlier with rbx_script_read (it keeps the last 64, 8 MB at most): the script now is diffed against that text, the earlier read as the old side and the script now as the new, so added and removed are what changed since (against: read, readPath, readAgoSeconds) - did my edit, or someone else's, change it since I read it. Refused when target is not a script, when neither or both of file and sha256 are given, when file is not an existing .lua/.luau file, or when no source read in this session has that sha256 (refusedRule unknown-sha256, naming how many are kept). Read only: nothing is written to either side."
     if not isinstance(context, int) or isinstance(context, bool) or not 0 <= context <= 20:
         return _no("context is 0-20 lines")
-    if not isinstance(file, str) or not os.path.isfile(file):
-        return _no("file is an existing .lua or .luau file: %r" % (file,))
-    if os.path.splitext(file)[1].lower() not in (".lua", ".luau"):
-        return _no("file is a .lua or .luau file (got %s)" % (os.path.splitext(file)[1] or "no extension"))
+    if (file is None) == (sha256 is None):
+        return _no("give file (a .lua/.luau file) or sha256 (a source rbx_script_read answered earlier), not %s"
+                   % ("both" if file is not None else "neither"))
     T = _T()
+    kept = None
+    if sha256 is not None:
+        if not isinstance(sha256, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", sha256):
+            return _no("sha256 is the 64 hex digits rbx_script_read answered")
+        kept = T.READ_SOURCES.get(sha256.lower())
+        if kept is None:
+            return _no("no source read with rbx_script_read in this session has sha256 %s (%d kept, the newest last): "
+                       "read the script before the edit to diff against it later" % (sha256, len(T.READ_SOURCES)),
+                       refusedRule="unknown-sha256")
+    else:
+        if not isinstance(file, str) or not os.path.isfile(file):
+            return _no("file is an existing .lua or .luau file: %r" % (file,))
+        if os.path.splitext(file)[1].lower() not in (".lua", ".luau"):
+            return _no("file is a .lua or .luau file (got %s)" % (os.path.splitext(file)[1] or "no extension"))
+    keep_before = T.READ_SOURCES.get(sha256.lower()) if sha256 else None
     r = T.rbx_script_read(target)
+    if keep_before is not None and sha256.lower() not in T.READ_SOURCES:
+        T._remember_source(sha256.lower(), keep_before["source"], keep_before["path"])   # this read pushed it out
     if not r.get("ok"):
         return r
     if not isinstance(r.get("source"), str):
         return _no("script_read answered no source for %r" % (target,), ran=True)
+    import hashlib
+    path = V.join_path(V.split_path(target)) if isinstance(target, str) else str(target)
+    if kept is not None:
+        d = AN.line_diff(kept["source"], r["source"], "read:" + sha256.lower()[:12], "studio:" + path, context=context)
+        out = dict({"ok": d["same"], "ran": True, "target": path, "against": "read", "readSha256": sha256.lower(),
+                    "readPath": V.join_path(kept["path"]) if isinstance(kept["path"], list) else kept["path"],
+                    "readAgoSeconds": round(time.time() - kept["at"], 1), "studioSha256": r.get("sha256")}, **d)
+        if not d["same"]:
+            out["error"] = "the script changed since that read: %d line(s) added, %d removed in %d hunk(s)" % (
+                d["added"], d["removed"], d["hunks"])
+        return out
     with open(file, "rb") as fh:
         raw = fh.read()
     try:
         text = raw.decode("utf-8-sig")
     except UnicodeDecodeError as exc:
         return _no("%s is not UTF-8 text: %s" % (os.path.basename(file), exc), ran=True)
-    path = V.join_path(V.split_path(target)) if isinstance(target, str) else str(target)
     d = AN.line_diff(r["source"], text, "studio:" + path, "file:" + os.path.basename(file), context=context)
-    import hashlib
     out = dict({"ok": d["same"], "ran": True, "target": path, "file": file, "studioSha256": r.get("sha256"),
                 "fileSha256": hashlib.sha256(text.encode("utf-8")).hexdigest()}, **d)
     if not d["same"]:

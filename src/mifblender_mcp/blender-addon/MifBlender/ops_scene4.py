@@ -55,7 +55,7 @@ SET_TOOL_SETTINGS_PARAMS = ("snap", "snapElements", "snapTarget", "snapAlignRota
                             "keyType", "orientation")
 APPLY_VISUAL_TRANSFORM_PARAMS = ("objects", "object", "bones", "removeConstraints")
 MIRROR_OBJECT_PARAMS = ("objects", "object", "axis", "origin", "about", "copy", "newNames")
-RESCALE_SCENE_PARAMS = ("factor", "pivot", "cameras", "lightPower", "dryRun")
+RESCALE_SCENE_PARAMS = ("factor", "pivot", "cameras", "lightPower", "dryRun", "lightRadius")
 SNAP_OBJECTS_TO_GRID_PARAMS = ("objects", "object", "step", "offset", "by", "axes", "rotationStepDeg", "dryRun")
 ORIENT_TO_SURFACE_PARAMS = ("objects", "object", "target", "axis", "direction", "place", "offset", "maxDistance")
 LINK_COLLECTION_PARAMS = ("collection", "mode", "parent", "scene", "order", "before", "after")
@@ -503,11 +503,15 @@ def op_rescale_scene(params):
       cameras (bool)             scale clip start / end, ortho_scale and the focus distance, default true
       lightPower (bool)          POINT, SPOT and AREA power x factor^2, so the light on a surface at the scaled distance
                                  is what it was (inverse square), default true; a Sun is irradiance and is kept
+      lightRadius (bool)         POINT and SPOT radius (shadow_soft_size) x factor, default true - an object's scale
+                                 does not reach it in Cycles or EEVEE (measured 2026-12-02, 3.6-5.3), so without this
+                                 the scaled scene's shadows change softness; an area light's size follows its scale
       dryRun (bool)              plan and report, write nothing
     A root is an object of this scene with no parent; a parentless object's location, delta location and scale are
     written directly (loc' = pivot + factor x (loc + delta - pivot) - delta x factor), and so are its fcurves' keys and
     handles. Refused: a root's action shared with an object that is not a root, a linked root.
-    notScaled lists, by object: point and spot light radius, simulation modifiers and particle systems (their
+    notScaled lists, by object: point and spot light radius (only with lightRadius false), simulation modifiers and
+    particle systems (their
     settings are in metres and seconds), rigid bodies and the scene's gravity, and constraints holding a distance.
     Reply: factor, pivot, roots, objectsMoved, keysScaled, cameras, lights, notScaled, maxPlacementError (every scene
     object's world matrix against the pivot scale of the one before), boundsBefore / After.
@@ -521,6 +525,7 @@ def op_rescale_scene(params):
     piv = _vec3(params, "pivot", tail, Vector((0.0, 0.0, 0.0)))
     do_cams = take_bool(params, "cameras", default=True)
     do_power = take_bool(params, "lightPower", default=True)
+    do_radius = take_bool(params, "lightRadius", default=True)
     sc = bpy.context.scene
     objs = list(sc.objects)
     if not objs:
@@ -558,9 +563,14 @@ def op_rescale_scene(params):
 
     b_lo, b_hi = bounds()
     not_scaled = []
+    # POINT AND SPOT RADIUS (MEASURED 2026-12-02): an object's scale does not reach shadow_soft_size - a pole's shadow
+    # rendered identical with the light object scaled x3 and moved 0.0 in every pixel, while radius x3 moved it 0.15 to
+    # 0.27, in Cycles and EEVEE on 3.6.23, 4.2.17, 5.0.1, 5.2.1 and 5.3.0 - so the radius is written x factor here, or
+    # the scaled scene's shadows sharpen (factor > 1) or blur (< 1). An area light's size is scaled by its object's
+    # scale (light_exposure_meter reads size x scale), which this op already writes on a root.
     radius = [o.name for o in objs if o.type == "LIGHT" and o.data.type in ("POINT", "SPOT")]
-    if radius:
-        not_scaled.append({"what": "point and spot light radius (shadow_soft_size)", "objects": radius})
+    if radius and not do_radius:
+        not_scaled.append({"what": "point and spot light radius (shadow_soft_size) - lightRadius false", "objects": radius})
     sims = [o.name for o in objs if any(m.type in _SIM_MODIFIERS for m in o.modifiers)
             or len(getattr(o, "particle_systems", ()))]
     if sims:
@@ -573,7 +583,7 @@ def op_rescale_scene(params):
                    for c in o.constraints if c.type in _DISTANCE_CONSTRAINTS})
     if cons:
         not_scaled.append({"what": "constraints holding a distance", "objects": cons})
-    cam_rows, light_rows, keys = [], [], 0
+    cam_rows, light_rows, keys, seen_lights = [], [], 0, {}
     seen_actions = set()
     if not dry:
         for o in roots:
@@ -608,11 +618,25 @@ def op_rescale_scene(params):
             row.update({"clipStart": round(cam.clip_start, 6), "clipEnd": round(cam.clip_end, 6),
                         "orthoScale": round(cam.ortho_scale, 6), "focusDistance": round(cam.dof.focus_distance, 6)})
             cam_rows.append(row)
-        elif o.type == "LIGHT" and do_power and o.data.type in ("POINT", "SPOT", "AREA"):
-            row = {"name": o.name, "type": o.data.type, "energyBefore": round(o.data.energy, 6)}
-            if not dry:
-                o.data.energy = o.data.energy * f * f
-            row["energy"] = round(o.data.energy, 6)
+        elif o.type == "LIGHT" and o.data.type in ("POINT", "SPOT", "AREA") and (do_power or do_radius):
+            # ONE WRITE PER LIGHT DATABLOCK (2026-12-02): two objects sharing a light's data had its power x f^4
+            ld = o.data
+            row = {"name": o.name, "type": ld.type, "light": ld.name}
+            if ld.name in seen_lights:
+                row["sharedWith"] = seen_lights[ld.name]
+                light_rows.append(row)
+                continue
+            seen_lights[ld.name] = o.name
+            if do_power:
+                row["energyBefore"] = round(ld.energy, 6)
+                if not dry:
+                    ld.energy = ld.energy * f * f
+                row["energy"] = round(ld.energy, 6)
+            if do_radius and ld.type in ("POINT", "SPOT"):
+                row["radiusBefore"] = round(ld.shadow_soft_size, 6)
+                if not dry:
+                    ld.shadow_soft_size = ld.shadow_soft_size * f
+                row["radius"] = round(ld.shadow_soft_size, 6)
             light_rows.append(row)
     if not dry:
         sc.frame_set(sc.frame_current)

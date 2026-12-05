@@ -2700,8 +2700,43 @@ def _convex_pieces(tris, xy):
     return list(polys.values())
 
 
-def _junction(geo, keep_h, keep_n, coll, made, collision):
-    """The junction's mesh and hulls, from the rebuilt host's rows and the new road's end row (both shared exactly)."""
+def _host_lod_tree(keep_h, li):
+    """A KD tree of the host's LOD `li` surface vertices (world), or None when it has no such LOD."""
+    from mathutils.kdtree import KDTree  # noqa: PLC0415
+    name = keep_h["cfg"]["name"]
+    coll = keep_h.get("coll")
+    pts = []
+    # the rebuilt host's own collection only: the host set aside under MifOld_ names still carries the same tag
+    for o in (coll.objects if coll is not None else bpy.data.objects):
+        raw = o.get("mif_road_part")
+        if not raw:
+            continue
+        try:
+            t = json.loads(raw)
+        except (TypeError, ValueError):
+            continue
+        if t.get("road") != name or t.get("role") != "surface":
+            continue
+        lo = bpy.data.objects.get("%s_LOD%d" % (o.name, li))
+        if lo is not None and lo.type == "MESH":
+            pts.extend(lo.matrix_world @ v.co for v in lo.data.vertices)
+    if not pts:
+        return None
+    kd = KDTree(len(pts))
+    for k, p in enumerate(pts):
+        kd.insert(p, k)
+    kd.balance()
+    return kd
+
+
+def _junction(geo, keep_h, keep_n, coll, made, collision, lod=0, host_tree=None, arc_div=1):
+    """The junction's mesh and hulls, from the rebuilt host's rows and the new road's end row (both shared exactly).
+
+    lod 1 and 2 (2026-12-02): the same junction for the host's LOD of that number - the host rows inside the mouth
+    only where that LOD of the host has them (host_tree, its surface vertices: thinning is per chunk, so they are read
+    off the mesh, not recomputed), the corners in 1/arc_div of the segments - named <junction>_LOD<n>, no hulls, no tag.
+    The mouth's ends and the corners' host stations are hard rows the host keeps in every LOD, and the new road keeps
+    its end row in every LOD, so each LOD's outline meets its neighbours' LOD vertex for vertex."""
     from mathutils.geometry import delaunay_2d_cdt  # noqa: PLC0415
     road_h, rows_h = keep_h["road"], keep_h["rows"]
     road_n, s_end = keep_n["road"], keep_n["rows"][-1]
@@ -2716,6 +2751,8 @@ def _junction(geo, keep_h, keep_n, coll, made, collision):
 
     x, y, th, _k, z, _b = road_n.frame(s_end)
     cols, _r = road_n.columns(s_end, False)
+    if lod >= 2:                                       # LOD2 of every road part drops the marking columns
+        cols = [c for c in cols if abs(c[0]) not in (2, 6)]
     endrow = [add(_pt(x, y, th, n, z + h), _JOIN_NEW, s_end) for _c, n, h in cols]
     codes = [c[0] for c in cols]
     i_l3, i_r3 = endrow[codes.index(3)], endrow[codes.index(-3)]
@@ -2741,8 +2778,12 @@ def _junction(geo, keep_h, keep_n, coll, made, collision):
     host_idx = {}
     for code in (5, 4):
         loop.append(add(host_pt(s_r, sig * code), _JOIN_HOST, s_r))
+    hard_rows = {s_l, s_r, t_l, t_r}
     for r in run:
-        host_idx[r] = add(host_pt(r, sig * 3), _JOIN_HOST, r)
+        co = host_pt(r, sig * 3)
+        if host_tree is not None and r not in hard_rows and host_tree.find(Vector(co))[2] > 1e-3:
+            continue                                   # not a row of this LOD of the host
+        host_idx[r] = add(co, _JOIN_HOST, r)
         loop.append(host_idx[r])
     for code in (4, 5):
         loop.append(add(host_pt(s_l, sig * code), _JOIN_HOST, s_l))
@@ -2756,7 +2797,7 @@ def _junction(geo, keep_h, keep_n, coll, made, collision):
         a0 = math.atan2(tn[1] - cy, tn[0] - cx)
         a1 = math.atan2(th_[1] - cy, th_[0] - cx)
         d = math.atan2(math.sin(a1 - a0), math.cos(a1 - a0))
-        n_seg = max(6, int(math.ceil(abs(d) * c["r"] / 0.4)))
+        n_seg = max(max(2, 6 // arc_div), int(math.ceil(abs(d) * c["r"] / 0.4 / arc_div)))
         chain = [i3]
         for k in range(n_seg):
             ang = a0 + d * k / n_seg
@@ -2807,10 +2848,14 @@ def _junction(geo, keep_h, keep_n, coll, made, collision):
     if not tris:
         raise MifOpError("the junction triangulated to nothing - a defect in build_road's join. The host was restored.")
     jname = "%s_Junction" % cfg_n["name"]
-    me = buf.to_mesh(jname, _slot_roles(buf), mats, "RoadUV", attrs=True)
+    me = buf.to_mesh(jname if not lod else "%s_LOD%d" % (jname, lod), _slot_roles(buf), mats, "RoadUV",
+                     attrs=not lod)
     obj = bpy.data.objects.new(me.name, me)
     coll.objects.link(obj)
     made.append(obj)
+    if lod:
+        return obj, [], {"lod": lod, "tris": _tris(me), "hostRows": len(host_idx), "cornerSegments":
+                         [len(arcs[1]) - 1, len(arcs[-1]) - 1]}
     _tag(obj, cfg_n["name"], 0, "junction", road_h.cfg["name"])
     hulls = []
     if collision:
@@ -2900,6 +2945,22 @@ def _build_joined(params):
             keep_h = {}
             out_h = _build_road(hp, mouths=[mouth], keep=keep_h, design_extra={"mouths": [mouth]})
             jobj, jhulls, jpart = _junction(geo, keep_h, keep_n, keep_n["coll"], [], keep_n["cfg"]["collision"])
+            # 2026-12-02: the junction had no LOD1/LOD2 under a LodGroup, unlike every other road part
+            if keep_n["cfg"]["lods"]:
+                jlods, jrows = [], []
+                for li, div in ((1, 2), (2, 4)):
+                    tree = _host_lod_tree(keep_h, li)
+                    if tree is None:
+                        break
+                    lo, _h, row = _junction(geo, keep_h, keep_n, keep_n["coll"], [], False, lod=li, host_tree=tree,
+                                            arc_div=div)
+                    jlods.append(lo)
+                    jrows.append(row)
+                if jlods:
+                    _quiet_lods(jlods)
+                    _make_lod_group(jobj, jlods, keep_n["coll"])
+                    jpart["lods"] = jpart["lods"] + [r["tris"] for r in jrows]
+                    jpart["lodRows"] = jrows
         except Exception:
             _discard_road(host)
             _restore(aside)
@@ -3900,6 +3961,20 @@ def _dress(road, cfg, name, coll, mats, jumps_out):
             return False
         return not any(a <= st <= b for a, b in jump_zones)
 
+    # 2026-12-02: A MOUTH IS OPEN GROUND. A host rebuilt for a join laid its lights and chevrons as before, so a light
+    # column could stand in the junction; a piece beside the road on a mouth's side between its corners' far ends (a, b)
+    # is dropped, and the reply names each one. The other side, and the road itself, keep theirs.
+    mouth_drops = []
+
+    def in_mouth(st, side, kind):
+        st2 = st % L if al.closed else st
+        for m in road.mouths:
+            if m["side"] == side and m["a"] - 0.5 <= st2 <= m["b"] + 0.5:
+                mouth_drops.append({"kind": kind, "station": round(st2, 2), "side": "left" if side > 0 else "right",
+                                    "mouth": [round(m["a"], 2), round(m["b"], 2)], "by": m.get("by")})
+                return True
+        return False
+
     table = road.sect
 
     def beside(st, side, extra):
@@ -3921,7 +3996,7 @@ def _dress(road, cfg, name, coll, mats, jumps_out):
         for side in sides:
             st = li["spacing"] * (0.25 if side > 0 else 0.75)
             while st <= L - (0.0 if al.closed else 1.0):
-                if clear(st):
+                if clear(st) and not in_mouth(st, side, "Light"):
                     x, y, z, th = beside(st, side, 0.8)
                     # the arm (+y) reaches toward the road: the left side's lamp faces -n, the right side's +n
                     place("Light", lambda: _kit_light(li["height"]), (x, y, z), th + (math.pi if side > 0 else 0.0))
@@ -3942,6 +4017,8 @@ def _dress(road, cfg, name, coll, mats, jumps_out):
             step = (c["sEnd"] - c["sStart"]) / (n - 1)
             for k in range(n):
                 st = c["sStart"] + k * step
+                if in_mouth(st, -inside, "Chevron"):
+                    continue
                 x, y, z, th = beside(st, -inside, 0.4)
                 place("ChevronL" if inside > 0 else "ChevronR",
                       (lambda lf=(inside > 0): _kit_chevron(lf)), (x, y, z), th)
@@ -3955,7 +4032,7 @@ def _dress(road, cfg, name, coll, mats, jumps_out):
             for side in (1, -1):
                 for k in (-1, 0, 1):
                     st = vc["station"] + k * sp
-                    if clear(st):
+                    if clear(st) and not in_mouth(st, side, "Chevron"):
                         x, y, z, th = beside(st, side, 0.4)
                         place("ChevronL" if side < 0 else "ChevronR",
                               (lambda lf=(side < 0): _kit_chevron(lf)), (x, y, z), th)
@@ -4009,6 +4086,10 @@ def _dress(road, cfg, name, coll, mats, jumps_out):
             boxes.append(round(gs2, 2))
         out["start"] = {"station": round(st, 2), "grid": boxes, "lift": round(_DECAL_LIFT, 4),
                         "liftRule": _SOURCES["depth"] + ": 6.0 mm straight down from 100 m, doubled"}
+    if road.mouths:
+        out["droppedInMouth"] = mouth_drops
+        out["mouthRule"] = ("a light or chevron beside a mouth (its side, between its corners' far ends a and b, 0.5 m "
+                            "more each way) is not placed; a gantry or the start stand where they were asked")
     out["kit"] = {k: {"mesh": me.name, "pieces": placed[k]} for k, me in kits.items()}
     out["instancing"] = ("linked duplicates: each kind is one mesh shared by its pieces, written to FBX as one Geometry "
                          "and a Model per piece; each piece's place is its transform (the road's own pieces sit at the "
@@ -4108,6 +4189,7 @@ def _line_at(keys, s, L, closed):
 
 def _decal_plan(road, cfg):
     """Every strip of the layer, whole-road: (kind, s0, s1, centre(s), half width(s))."""
+    mouth_cut = []
     al, hw, L, closed = road.al, road.hw, road.al.length, road.al.closed
     want = cfg["decals"]
     keys = _racing_line(road, cfg["designSpeed"])
@@ -4189,6 +4271,10 @@ def _decal_plan(road, cfg):
             while st <= L + 1e-9:
                 sl, sr = _side_slopes(al.bank(st), cfg["crown"])
                 drains = (sl if side > 0 else sr) < -0.005 and not any(a - 1.0 <= st <= b + 1.0 for a, b in sags)
+                # 2026-12-02: no gutter strip across a join's mouth - the edge is open there, the water runs on
+                if drains and any(m["side"] == side and m["a"] - 1.0 <= st <= m["b"] + 1.0 for m in road.mouths):
+                    drains = False
+                    mouth_cut.append((side, st))
                 if drains and cur is None:
                     cur = [st, st]
                 elif drains:
@@ -4204,7 +4290,7 @@ def _decal_plan(road, cfg):
                     strips.append(("wet", a, b, (lambda s, sd=side: sd * (hw - 0.7)), lambda s: 0.5))
     lifts = {k: _DECAL_LIFT + _DECAL_STEP * (i + 1) for i, k in enumerate(_DECAL_KINDS)}
     return {"strips": strips, "lifts": lifts, "brakes": brakes, "racingLine": keys, "sags": sags,
-            "closed": closed, "length": L}
+            "closed": closed, "length": L, "mouthCut": len(mouth_cut)}
 
 
 def _decal_summary(plan):
@@ -4221,6 +4307,9 @@ def _decal_summary(plan):
             "liftRule": _SOURCES["depth"] + ": 6.0 mm straight down from 100 m, doubled; each kind 3 mm over the last",
             "brakingZones": plan["brakes"], "racingLine": [[round(a, 2), round(n, 2)] for a, n in plan["racingLine"]],
             "sagsWet": [[round(a, 2), round(b, 2)] for a, b in plan["sags"]],
+            "mouthWetCutM": plan.get("mouthCut", 0),
+            "mouthRule": "no gutter wet strip across a join's mouth (its side, a to b, 1 m more each way); every other "
+                         "decal lies inside the paved edge, which the junction meets, so none stands in it",
             "slots": "each kind its own material slot: %s" % ", ".join(_DECAL_KINDS)}
 
 

@@ -37,7 +37,7 @@ from mathutils import Vector
 
 from . import childproc                          # no window; one heavy job at a time under a memory ceiling
 
-from .ops_common import (abs_output_path, MifOpError, get_object, simulation_guard, _is_id_struct, check_output_path, check_writable_dir, finite_float, finite_floats, finite_int,
+from .ops_common import (set_data_colorspace, abs_output_path, MifOpError, get_object, simulation_guard, _is_id_struct, check_output_path, check_writable_dir, finite_float, finite_floats, finite_int,
                          file_before, reject_unknown, replaced_fields, rna_properties, take,
                          take_bool, take_float, take_int, write_rna_property)
 
@@ -45,6 +45,8 @@ _SETTINGS_KEYS = {
     "engine", "resolutionX", "resolutionY", "percentage", "samples",
     "filePath", "output", "fileFormat", "filmTransparent", "colorMode",
     "useDenoising", "exposure", "colorDepth", "eeveeRaytracing", "eevee", "cycles", "render", "ffmpeg",
+    # THE RENDER DEVICE: the scene's Cycles device and the compute backend preference, read back
+    "device", "computeBackend",
     # THE OUTPUT FILE'S OWN SETTINGS (2026-10-04): scene.render.image_settings by identifier - exr_codec, the colour
     # management override and its nested linear_colorspace_settings.name / view_settings.view_transform, use_preview
     "image",
@@ -70,7 +72,7 @@ _SETTINGS_KEYS = {
 _ENGINE_CURATED = {
     "eevee": {"taa_render_samples": "samples", "use_raytracing": "eeveeRaytracing", "use_ssr": "eeveeRaytracing",
               "use_ssr_refraction": "eeveeRaytracing"},
-    "cycles": {"samples": "samples", "use_denoising": "useDenoising"},
+    "cycles": {"samples": "samples", "use_denoising": "useDenoising", "device": "device"},
     "render": {"engine": "engine", "resolution_x": "resolutionX", "resolution_y": "resolutionY",
                "resolution_percentage": "percentage", "filepath": "filePath", "film_transparent": "filmTransparent"},
     "ffmpeg": {},
@@ -183,12 +185,15 @@ _RENDER_ELSEWHERE = {"fps": "set_frame_range", "fps_base": "set_frame_range", "f
 _RENDER_KEYS = {"filePath", "output", "frame", "samples", "resolutionX", "resolutionY",
                 "percentage", "writeStill", "returnImage", "previewMaxPx",
                 "previewMaxBytes", "allowSimulation", "computeBackend", "region", "regionPx", "crop",
+                # 1.5.2: a named camera for this render only; a GPU request with no device renders on the CPU only when
+                # this flag says it may
+                "camera", "allowCpuFallback",
                 # REVIEW RENDERS (1.4): ops_lookdev.REVIEW_KEYS, spelt out for parity_check's static read
                 "mode", "clayColor", "wireColor", "wirePx", "silhouette", "preview", "soloLight", "castCheck"}
 _STILL_BACKENDS = ("NONE", "OPTIX", "CUDA", "HIP", "METAL", "ONEAPI")
 
 
-def _still_backend(sc, params):
+def _still_backend(sc, params, tail="NOTHING was rendered."):
     """render_still computeBackend, THE CHECKS: (prefs, backend, devices, was) or None. Writes nothing - the write is
     _still_backend_apply, after every other refusal render_still can make (audit_mutate_then_deny).
 
@@ -203,15 +208,15 @@ def _still_backend(sc, params):
     # CPU IS NONE (FOUND 2026-11-18 by three builds): Blender's enum spells the CPU NONE, and every caller wrote CPU first
     backend = "NONE" if backend == "CPU" else backend
     if backend not in _STILL_BACKENDS:
-        raise MifOpError("computeBackend must be one of CPU (or NONE, Blender's own word for it), %s, got %r. NOTHING was "
-                         "rendered." % (", ".join(_STILL_BACKENDS[1:]), raw))
+        raise MifOpError("computeBackend must be one of CPU (or NONE, Blender's own word for it), %s, got %r. %s"
+                         % (", ".join(_STILL_BACKENDS[1:]), raw, tail))
     if sc.render.engine != "CYCLES":
+        # audit-ok: set_render_settings - the op that sets the engine, named as the fix for every caller, not a blame
         raise MifOpError("computeBackend chooses Cycles' device and the scene renders with %s. Set engine CYCLES "
-                         "(set_render_settings) first. NOTHING was rendered." % sc.render.engine)
+                         "(set_render_settings) first. %s" % (sc.render.engine, tail))
     addon = bpy.context.preferences.addons.get("cycles")
     if addon is None:
-        raise MifOpError("the Cycles add-on is not enabled, so there is no compute preference to set. NOTHING was "
-                         "rendered.")
+        raise MifOpError("the Cycles add-on is not enabled, so there is no compute preference to set. %s" % tail)
     prefs = addon.preferences
     was = str(prefs.compute_device_type)
 
@@ -226,8 +231,8 @@ def _still_backend(sc, params):
         if not devices:
             others = [b for b in _STILL_BACKENDS[1:] if b != backend and listed(b)]
             raise MifOpError("computeBackend %s lists no device on this machine, so Cycles would render on the CPU and "
-                             "say nothing. Backends that list one here: %s. The preference is as it was (%s). NOTHING "
-                             "was rendered." % (backend, ", ".join(others) or "none - render on the CPU (NONE)", was))
+                             "say nothing. Backends that list one here: %s. The preference is as it was (%s). %s"
+                             % (backend, ", ".join(others) or "none - render on the CPU (NONE)", was, tail))
     return prefs, backend, devices, was
 
 
@@ -247,6 +252,65 @@ def _still_backend_apply(sc, plan):
             "note": ("compute_device_type is a USER PREFERENCE, not a scene setting: it is %s now for every Cycles "
                      "render in this Blender session (and kept if the preferences are saved); the scene's device is "
                      "%s." % (backend, sc.cycles.device))}
+
+
+# THE RENDER DEVICE GUARD. With the Cycles preference compute_device_type at NONE, as on
+# every fresh Blender, scene.cycles.device = "GPU" renders on the CPU with no error: 69.27 s against 1.10 s a frame once
+# a backend and its devices were enabled. computeBackend (render_still) and gpu (render_animation) choose a device when
+# asked; this reads what a render WILL use when nobody asks, without writing a preference.
+
+def _devices_listed(backend):
+    """Device ids Cycles lists for `backend` on this machine, or None when it cannot be asked. _cycles directly, not
+    the preferences' get_devices_for_type: that one adds entries to the preferences (ticked, for a GPU) as it reads."""
+    try:
+        import _cycles                                      # noqa: PLC0415 - Blender's own module, Cycles on
+        return {d[2] for d in _cycles.available_devices(backend) if d[1] == backend}
+    except Exception:                                       # noqa: BLE001 - a backend this build cannot load lists none
+        return None
+
+
+def cycles_device_state(sc):
+    """What a Cycles render of `sc` runs on: the scene's device, the compute_device_type preference, the devices of
+    that backend ticked and present here, and the result (rendersOn GPU or CPU). Writes nothing."""
+    cyc = getattr(sc, "cycles", None)
+    scene_dev = str(cyc.device) if cyc is not None and hasattr(cyc, "device") else None
+    addon = bpy.context.preferences.addons.get("cycles")
+    if addon is None:
+        return {"sceneDevice": scene_dev, "computeDeviceType": None, "enabledDevices": [], "rendersOn": "CPU",
+                "backend": "CPU", "note": "the Cycles add-on is not enabled"}
+    prefs = addon.preferences
+    cdt = str(prefs.compute_device_type or "NONE")
+    enabled = []
+    if cdt != "NONE":
+        present = _devices_listed(cdt)
+        enabled = [d.name for d in prefs.devices
+                   if d.use and d.type == cdt and (present is None or d.id in present)]
+    gpu = scene_dev == "GPU" and bool(enabled)
+    return {"sceneDevice": scene_dev, "computeDeviceType": cdt, "enabledDevices": enabled,
+            "rendersOn": "GPU" if gpu else "CPU", "backend": cdt if gpu else "CPU"}
+
+
+def backends_with_devices():
+    """The GPU backends that list a device on this machine (read-only)."""
+    return [b for b in _STILL_BACKENDS[1:] if _devices_listed(b)]
+
+
+def gpu_request_unmet(sc):
+    """The device state when `sc` renders with Cycles, asks for the GPU and would get the CPU; else None."""
+    if "CYCLES" not in sc.render.engine or getattr(getattr(sc, "cycles", None), "device", None) != "GPU":
+        return None
+    state = cycles_device_state(sc)
+    return state if state["rendersOn"] == "CPU" else None
+
+
+def gpu_unmet_message(state, tail):
+    others = backends_with_devices()
+    return ("the scene asks Cycles for the GPU (cycles.device GPU), and the preference compute_device_type is %s with "
+            "no device of it enabled here, so Cycles would render on the CPU and say nothing (measured: 69.27 s "
+            "against 1.10 s a frame). Pass computeBackend (%s), or allowCpuFallback true to render on the CPU and be "
+            "told; set_render_settings {computeBackend} sets it for the session. %s"
+            % (state["computeDeviceType"], ("a backend with a device here: " + ", ".join(others)) if others
+               else "no backend lists a device on this machine - CPU (NONE) or device CPU", tail))
 
 # The longest edge of a returned preview, when the caller does not say. Not a limit on the RENDER -
 # the file on disk is always full size - only on the copy handed back over the socket.
@@ -317,13 +381,13 @@ def _encode_preview(path, max_px, max_bytes):
             raw = fh.read()
         out["image"] = base64.b64encode(raw).decode("ascii")
         out["imageOmitted"] = False
-    except Exception as exc:                                        # noqa: BLE001
+    except Exception as exc:                                        # noqa: BLE001 - reported in imageError
         out["imageError"] = "%s: %s" % (type(exc).__name__, str(exc)[:160])
     finally:
         if img is not None:
             try:
                 bpy.data.images.remove(img)
-            except Exception as exc:                                # noqa: BLE001
+            except Exception as exc:                                # noqa: BLE001 - reported in imageError
                 # SAID, NOT SWALLOWED. A datablock left behind is a change to the file, and the
                 # caller is entitled to know this op left one.
                 out["previewDatablockLeaked"] = str(exc)[:120]
@@ -346,7 +410,7 @@ _COMPARE_PX_MIN = 16
 _COMPARE_PX_MAX = 512
 
 
-def _load_scaled(path, px):
+def _load_scaled(path, px, sizes=None):
     """(rgba numpy array (h, w, 4) float32, w, h) for an image scaled to fit px on its longest edge, bottom row first
     as Blender stores it.
 
@@ -359,6 +423,8 @@ def _load_scaled(path, px):
         w, h = int(img.size[0]), int(img.size[1])
         if w <= 0 or h <= 0:
             raise MifOpError("'%s' loaded with a zero dimension (%dx%d)" % (path, w, h))
+        if sizes is not None:
+            sizes.append((w, h))
         longest = max(w, h)
         if longest > px:
             f = float(px) / float(longest)
@@ -372,7 +438,7 @@ def _load_scaled(path, px):
     finally:
         try:
             bpy.data.images.remove(img)
-        except Exception:                                           # noqa: BLE001
+        except Exception:  # noqa: BLE001 - a temporary image left behind has no users and is not saved with the file
             pass
 
 
@@ -437,18 +503,24 @@ def _components(mask):
 _KEY_KEYS = ("background", "tolerance", "mode", "close", "minSpeck")
 
 
-def _parse_key(raw, tail):
+def _parse_key(raw, tail, allow_off=False, label="subjectKey"):
     if raw is None:
         return None
+    if raw is False and allow_off:
+        return False
     if not isinstance(raw, dict):
-        raise MifOpError("subjectKey is {background, tolerance, mode, close, minSpeck}, got %r. %s" % (raw, tail))
+        raise MifOpError("%s is {background, tolerance, mode, close, minSpeck}%s, got %r. %s"
+                         % (label, " or false (not keyed)" if allow_off else "", raw, tail))
     bad = sorted(k for k in raw if k not in _KEY_KEYS)
     if bad:
         raise MifOpError("subjectKey takes %s; %s is not one. %s" % (", ".join(_KEY_KEYS), ", ".join(bad), tail))
     bg = raw.get("background", "auto")
-    if bg != "auto":
+    if isinstance(bg, str) and bg.lower() == "row_edges":
+        bg = "row_edges"
+    if bg not in ("auto", "row_edges"):
         if not isinstance(bg, (list, tuple)) or len(bg) not in (3, 4):
-            raise MifOpError("subjectKey.background is 'auto' or [r, g, b] (0-1, as the file stores it), got %r. %s"
+            raise MifOpError("subjectKey.background is 'auto', 'row_edges' (each row's own, from its outer pixels - a "
+                             "gradient backdrop) or [r, g, b] (0-1, as the file stores it), got %r. %s"
                              % (bg, tail))
         bg = finite_floats(list(bg)[:3], "subjectKey.background")
     mode = str(raw.get("mode", "rgb")).lower()
@@ -471,7 +543,15 @@ def _key_mask(rgba, key):
     pixels, specks under `minSpeck` pixels dropped. Returns (mask, report)."""
     import numpy as np                                   # noqa: PLC0415
     rgb = rgba[..., :3].astype(np.float64)
-    if key["background"] == "auto":
+    if key["background"] == "row_edges":
+        # A GRADIENT BACKDROP (2026-12-02): one background colour read every row of a studio gradient as subject, so each
+        # row's background is the median of its own outer two pixels at each end
+        edges = np.concatenate([rgb[:, :2], rgb[:, -2:]], axis=1)
+        bg_rows = np.median(edges, axis=1)
+        bg = bg_rows.mean(axis=0)
+        bg_from = "each row's own: the median of its outer two pixels at each end (the mean shown)"
+        bg_full = bg_rows[:, None, :]
+    elif key["background"] == "auto":
         ring = np.concatenate([rgb[:2].reshape(-1, 3), rgb[-2:].reshape(-1, 3), rgb[:, :2].reshape(-1, 3),
                                rgb[:, -2:].reshape(-1, 3)])
         bg = np.median(ring, axis=0)
@@ -479,13 +559,15 @@ def _key_mask(rgba, key):
     else:
         bg = np.array(key["background"], dtype=np.float64)
         bg_from = "given"
+    if key["background"] != "row_edges":
+        bg_full = bg[None, None, :]
     if key["mode"] == "chroma":
         def chrom(a):
             s = a.sum(axis=-1, keepdims=True)
             return np.where(s > 1e-6, a / np.maximum(s, 1e-6), 1.0 / 3.0)
-        d = np.linalg.norm(chrom(rgb) - chrom(bg[None, None, :])[0, 0], axis=-1)
+        d = np.linalg.norm(chrom(rgb) - chrom(bg_full), axis=-1)
     else:
-        d = np.linalg.norm(rgb - bg, axis=-1)
+        d = np.linalg.norm(rgb - bg_full, axis=-1)
     mask = d > key["tolerance"]
     raw_cover = float(mask.mean())
     if key["close"]:
@@ -515,10 +597,84 @@ def _mask_from_file(path, w, h, tail):
     return _luma(m) > 0.5, "luminance > 0.5 of %s (it has no transparency)" % os.path.basename(path)
 
 
-def _compare_one(img_path, ref_path, px, thresh, ref_mask_path, img_mask_path, key):
-    """One image against one reference: the scores, the masks and the RGB, for the reply and the overlay."""
+def _row_runs(mask_row):
+    """[[start, end], ...] (inclusive pixel columns) of the subject in one mask row."""
     import numpy as np                                   # noqa: PLC0415
-    a, aw, ah = _load_scaled(img_path, px)
+    m = np.concatenate([[False], mask_row.astype(bool), [False]])
+    d = np.diff(m.astype(np.int8))
+    starts, ends = np.nonzero(d == 1)[0], np.nonzero(d == -1)[0] - 1
+    return [[int(a), int(b)] for a, b in zip(starts, ends)]
+
+
+def parse_rows(raw, tail):
+    """rows: [y, ...] - a number 0-1 is a fraction of the height from the top; a whole number above 1 a pixel row of
+    the compared grid (comparedAt)."""
+    if raw is None:
+        return None
+    if not isinstance(raw, list) or not raw or len(raw) > 200:
+        raise MifOpError("rows is a list of 1-200 rows: fractions 0-1 of the height from the top, or pixel rows of the "
+                         "compared grid, got %r. %s" % (raw, tail))
+    out = []
+    for y in raw:
+        if isinstance(y, bool) or not isinstance(y, (int, float)) or y < 0:
+            raise MifOpError("rows takes numbers 0 and up, got %r. %s" % (y, tail))
+        out.append(("px", int(y)) if isinstance(y, int) and y > 1 else ("frac", float(y)))
+    for kind, y in out:
+        if kind == "frac" and y > 1.0:
+            raise MifOpError("a row fraction is 0-1, got %r. %s" % (y, tail))
+    return out
+
+
+def _rows_report(a_mask, b_mask, rows, w, h):
+    """Per asked row: each image's subject runs (start, end, width in px and as a share of the width), and the
+    difference of total subject width image less reference."""
+    out = []
+    for kind, y in rows:
+        py = min(h - 1, int(round(y * (h - 1)))) if kind == "frac" else y
+        if py >= h:
+            out.append({"row": y, "pixelRow": py, "error": "past the compared grid's %d rows" % h})
+            continue
+        ra, rb = _row_runs(a_mask[h - 1 - py]), _row_runs(b_mask[h - 1 - py])
+        wa = sum(e - s + 1 for s, e in ra)
+        wb = sum(e - s + 1 for s, e in rb)
+
+        def rows_of(runs):
+            return [{"start": s, "end": e, "width": e - s + 1, "share": round((e - s + 1) / float(w), 4)} for s, e in runs]
+        out.append({"row": y, "pixelRow": py, "imageRuns": rows_of(ra), "referenceRuns": rows_of(rb),
+                    "imageWidth": wa, "referenceWidth": wb, "widthDiff": wa - wb,
+                    "widthRatio": round(wa / float(wb), 4) if wb else None,
+                    "runCounts": [len(ra), len(rb)]})
+    return out
+
+
+def _region_rects(regions, aw, ah, orig, tail):
+    """Each region's box as array slices at the compare size: (name, box as given, units, [c0, r0, c1, r1] counted from
+    the top left at the compare size, (row slice, column slice) into the bottom-row-first arrays)."""
+    out = []
+    ow, oh = orig
+    for rg in regions or ():
+        x0, y0, x1, y1 = rg["box"]
+        if rg["units"] == "pixels":
+            x0, x1, y0, y1 = x0 / float(ow), x1 / float(ow), y0 / float(oh), y1 / float(oh)
+        c0, c1 = int(math.floor(x0 * aw + 1e-9)), int(math.ceil(x1 * aw - 1e-9))
+        r0, r1 = int(math.floor(y0 * ah + 1e-9)), int(math.ceil(y1 * ah - 1e-9))
+        c0, r0, c1, r1 = max(0, c0), max(0, r0), min(aw, c1), min(ah, r1)
+        if c1 <= c0 or r1 <= r0:
+            raise MifOpError("region '%s' (%s) covers no pixel at the compare size %dx%d. %s"
+                             % (rg["name"], rg["box"], aw, ah, tail))
+        out.append((rg["name"], rg["box"], rg["units"], [c0, r0, c1, r1], (slice(ah - r1, ah - r0), slice(c0, c1))))
+    return out
+
+
+def _compare_one(img_path, ref_path, px, thresh, ref_mask_path, img_mask_path, key, img_key=None, regions=None,
+                 rows=None):
+    """One image against one reference: the scores, the masks and the RGB, for the reply and the overlay.
+
+    key keys the reference's background and img_key the image's (False: that side is not keyed); regions are scored
+    one by one beside the whole frame; rows reports each asked row's subject runs."""
+    import numpy as np                                   # noqa: PLC0415
+    orig = []
+    a, aw, ah = _load_scaled(img_path, px, orig)
     b, bw, bh = _load_scaled(ref_path, px)
     # DIFFERENT ASPECT RATIOS ARE NOT COMPARED PIXEL-FOR-PIXEL. Two images scaled to the same longest edge can still
     # differ in the other dimension, and lining those up by index would compare a pixel against whatever happened to
@@ -545,20 +701,29 @@ def _compare_one(img_path, ref_path, px, thresh, ref_mask_path, img_mask_path, k
     opaque = [label for label, has in (("image", a_has_alpha), ("reference", b_has_alpha)) if not has]
     if ref_mask_path:
         b_mask, b_src = _mask_from_file(ref_mask_path, aw, ah, "")
-    elif key is not None:
+    elif key:
         b_mask, key_report = _key_mask(b, key)
         b_src = "subjectKey (%s distance from the background over %g)" % (key["mode"], key["tolerance"])
     elif b_has_alpha:
         b_mask, b_src = b[..., 3] > 0.5, "alpha"
     else:
         b_mask, b_src = b_luma > thresh, "luminance > %.3f" % thresh
+    # THE IMAGE IS KEYED TOO (2026-12-02): with two opaque images - a render on a grey world against a painted
+    # reference on grey - subjectKey keyed the reference while the render stayed on the luminance threshold, which
+    # covered the whole frame, and silhouetteIoU came back null. An opaque image is keyed by imageSubjectKey, else by
+    # the subjectKey the reference uses; an image with real alpha keeps its alpha, and imageSubjectKey false keeps the
+    # threshold.
+    img_key_report = None
     if img_mask_path:
         a_mask, a_src = _mask_from_file(img_mask_path, aw, ah, "")
     elif a_has_alpha:
         a_mask, a_src = a[..., 3] > 0.5, "alpha"
+    elif img_key:
+        a_mask, img_key_report = _key_mask(a, img_key)
+        a_src = "subjectKey (%s distance from the background over %g)" % (img_key["mode"], img_key["tolerance"])
     else:
         a_mask, a_src = a_luma > thresh, "luminance > %.3f" % thresh
-    if not ref_mask_path and key is None and not img_mask_path:
+    if not ref_mask_path and not key and not img_mask_path and img_key_report is None:
         if use_alpha:
             mask_source = "alpha (both images have transparency, which is a better mask than a threshold)"
         else:
@@ -651,9 +816,29 @@ def _compare_one(img_path, ref_path, px, thresh, ref_mask_path, img_mask_path, k
         row["imageMask"] = img_mask_path
     if key_report is not None:
         row["subjectKey"] = key_report
+    if img_key_report is not None:
+        row["imageSubjectKey"] = img_key_report
     if warnings:
         row["maskWarnings"] = warnings
-    return row, (a, b, a_mask, b_mask)
+    if rows:
+        row["rows"] = _rows_report(a_mask, b_mask, rows, aw, ah)
+    # NAMED REGIONS (2026-12-02): a whole-frame IoU of 0.988 hid joins that were wrong in kind - an arch's tip and the
+    # roof it sits on. Each region is scored on its own: IoU, missing and extra pixels inside its box.
+    rects = _region_rects(regions, aw, ah, orig[0], "No comparison was performed.")
+    if rects:
+        rrows = []
+        for name, box, units, px_box, (rs, cs) in rects:
+            am, bm = a_mask[rs, cs], b_mask[rs, cs]
+            ri, ru = int((am & bm).sum()), int((am | bm).sum())
+            rrows.append({"name": name, "box": box, "units": units, "comparedBox": px_box,
+                          "silhouetteIoU": round(ri / float(ru), 4) if ru else None,
+                          "missingPixels": int((bm & ~am).sum()), "extraPixels": int((am & ~bm).sum()),
+                          "subjectPixels": {"image": int(am.sum()), "reference": int(bm.sum())},
+                          **({} if ru else {"note": "neither mask has a subject pixel inside this box"})})
+        row["regions"] = rrows
+        scored = [r for r in rrows if r["silhouetteIoU"] is not None]
+        row["worstRegion"] = min(scored, key=lambda r: r["silhouetteIoU"])["name"] if scored else None
+    return row, (a, b, a_mask, b_mask, [r[3] for r in rects])
 
 
 def _write_overlay(path, tiles):
@@ -662,7 +847,7 @@ def _write_overlay(path, tiles):
     import numpy as np                                   # noqa: PLC0415
     rows = []
     gap = 4
-    for a, b, am, bm in tiles:
+    for a, b, am, bm, boxes in tiles:
         h, w = am.shape
         def over_dark(x):
             alpha = x[..., 3:4]
@@ -671,6 +856,10 @@ def _write_overlay(path, tiles):
         ov[am & bm] = (0.78, 0.78, 0.78)
         ov[bm & ~am] = (1.0, 0.18, 0.18)
         ov[am & ~bm] = (0.15, 0.85, 1.0)
+        for c0, r0, c1, r1 in boxes:              # each region's box, yellow, top-left counted, bottom row first here
+            top, bot = h - r0 - 1, h - r1
+            ov[bot:top + 1, c0] = ov[bot:top + 1, c1 - 1] = (1.0, 0.9, 0.1)
+            ov[top, c0:c1] = ov[bot, c0:c1] = (1.0, 0.9, 0.1)
         sep = np.full((h, gap, 3), 0.5, dtype=np.float32)
         rows.append(np.concatenate([over_dark(a), sep, over_dark(b), sep, ov], axis=1))
     width = max(r.shape[1] for r in rows)
@@ -703,12 +892,75 @@ def _write_overlay(path, tiles):
     return {"path": path, "width": ww, "height": hh, "bytes": os.path.getsize(path) if os.path.isfile(path) else 0,
             "layout": "one row per view, top to bottom: image | reference | overlay",
             "legend": {"gray": "in both", "red": "missing - in the reference, not the image",
-                       "cyan": "extra - in the image, not the reference"}}
+                       "cyan": "extra - in the image, not the reference", "yellow": "a region's box"}}
 
 
 _COMPARE_KEYS = {"image", "reference", "comparePx", "threshold", "referenceMask", "imageMask", "subjectKey", "views",
-                 "overlay", "overwrite"}
-_VIEW_KEYS = {"name", "image", "reference", "referenceMask", "imageMask", "subjectKey", "threshold"}
+                 "overlay", "overwrite", "imageSubjectKey", "referenceSubjectKey", "regions", "fullResolution",
+                 "differenceImage", "rows"}
+_VIEW_KEYS = {"name", "image", "reference", "referenceMask", "imageMask", "subjectKey", "threshold", "imageSubjectKey",
+              "referenceSubjectKey", "regions", "rows"}
+_REGION_KEYS = {"name", "box", "units"}
+_FULLRES_MAX_PIXELS = 64 * 1024 * 1024     # a design choice: two RGBA float64 copies of this are 4 GB
+
+
+def _parse_regions(raw, tail, where="regions"):
+    if raw is None:
+        return None
+    if not isinstance(raw, list) or not raw or len(raw) > 64:
+        raise MifOpError("%s is a list of 1-64 {name, box: [x0, y0, x1, y1], units}, got %r. %s" % (where, raw, tail))
+    out, seen = [], set()
+    for i, rg in enumerate(raw):
+        if not isinstance(rg, dict) or rg.get("box") is None:
+            raise MifOpError("%s[%d] is {name, box: [x0, y0, x1, y1], units}. %s" % (where, i, tail))
+        bad = sorted(k for k in rg if k not in _REGION_KEYS)
+        if bad:
+            raise MifOpError("%s[%d] takes name, box and units; %s is not one. %s" % (where, i, ", ".join(bad), tail))
+        name = str(rg.get("name") or "region%d" % i)
+        if name in seen:
+            raise MifOpError("%s names '%s' twice. %s" % (where, name, tail))
+        seen.add(name)
+        box = rg["box"]
+        if not isinstance(box, (list, tuple)) or len(box) != 4 or any(isinstance(v, bool) for v in box):
+            raise MifOpError("%s[%d].box is [x0, y0, x1, y1] from the top left, got %r. %s" % (where, i, box, tail))
+        box = finite_floats(list(box), "%s[%d].box" % (where, i))
+        units = rg.get("units")
+        if units is None:
+            units = "fraction" if all(0.0 <= v <= 1.0 for v in box) else "pixels"
+        if units not in ("fraction", "pixels"):
+            raise MifOpError("%s[%d].units is fraction or pixels, got %r. %s" % (where, i, units, tail))
+        if box[2] <= box[0] or box[3] <= box[1] or min(box) < 0 or (units == "fraction" and max(box) > 1.0):
+            raise MifOpError("%s[%d].box %s is not [x0, y0, x1, y1] with x0 < x1 and y0 < y1 inside the frame (%s). %s"
+                             % (where, i, box, units, tail))
+        out.append({"name": name, "box": box, "units": units})
+    return out
+
+
+def _full_resolution(img_path, ref_path, tail):
+    """The two files compared at their own size: PSNR over RGB, the largest texel difference and where, the mean."""
+    import numpy as np                                   # noqa: PLC0415
+    a, aw, ah = _load_scaled(img_path, 1 << 30)
+    b, bw, bh = _load_scaled(ref_path, 1 << 30)
+    if (aw, ah) != (bw, bh):
+        raise MifOpError("fullResolution compares texel for texel, and the image is %dx%d and the reference %dx%d. %s"
+                         % (aw, ah, bw, bh, tail))
+    if aw * ah > _FULLRES_MAX_PIXELS:
+        raise MifOpError("the images are %dx%d - over %d pixels a full-resolution compare would need several GB. %s"
+                         % (aw, ah, _FULLRES_MAX_PIXELS, tail))
+    d = np.abs(a - b)
+    rgb = d[..., :3]
+    mse = float((rgb * rgb).mean())
+    per = rgb.max(axis=2)
+    idx = int(per.argmax())
+    row_b, col = divmod(idx, aw)
+    out = {"size": [aw, ah], "psnr": round(10.0 * math.log10(1.0 / mse), 4) if mse > 0 else None,
+           "identical": mse == 0.0, "mse": round(mse, 10), "meanAbsDiff": round(float(rgb.mean()), 6),
+           "maxAbsDiff": round(float(per.max()), 6), "maxAbsDiffAt": [col, ah - 1 - row_b],
+           "maxAbsDiffPerChannel": [round(float(d[..., c].max()), 6) for c in range(4)],
+           "differingTexels": int((per > 0).sum()),
+           "note": "values as the files store them (0-1); PSNR over R, G and B with a peak of 1, null when identical; "
+                   "maxAbsDiffAt counts from the top left"}
+    return out, d
 
 
 def op_compare_to_reference(params):
@@ -728,8 +980,24 @@ def op_compare_to_reference(params):
                                  dropping specks - for a painted sheet a threshold cannot separate
       views (list)               [{name, image, reference, referenceMask, imageMask, subjectKey, threshold}, ...]: one
                                  row per view and a total, in one call; the top-level keys are each view's defaults
-      overlay (str)              a .png path: image | reference | overlay per view (gray both, red missing, cyan extra)
+      overlay (str)              a .png path: image | reference | overlay per view (gray both, red missing, cyan extra,
+                                 yellow each region's box)
+      rows (list)                (2026-12-02) [y, ...]: fractions 0-1 of the height from the top, or pixel rows of the
+                                 compared grid - each row's subject runs in both images {start, end, width, share},
+                                 imageWidth, referenceWidth, widthDiff and widthRatio ("27% too wide at this height",
+                                 which whole-frame IoU cannot say). subjectKey background 'row_edges' takes each row's
+                                 background from its own outer pixels, for a gradient studio backdrop
       overwrite (bool)           default true for the overlay file
+      imageSubjectKey (dict|false)     (2026-12-02) the image's own key; default: subjectKey keys an OPAQUE image too
+                                 (an image with alpha keeps its alpha); false keeps the luminance threshold
+      referenceSubjectKey (dict|false) the reference's own key, over subjectKey; false: not keyed
+      regions (list)             (2026-12-02) [{name, box: [x0, y0, x1, y1], units}] from the top left, in fractions of
+                                 the frame or the image's own pixels (units default: fraction when every value is
+                                 within 0-1): each scored on its own (IoU, missing, extra) and drawn on the overlay
+      fullResolution (bool)      (2026-12-02) also compare the two files at their own size (they must match): psnr,
+                                 mse, maxAbsDiff and where, per channel, meanAbsDiff, differingTexels
+      differenceImage (str)      a float Non-Color image datablock made with |image - reference| per channel at full
+                                 size (one image and one reference; implies fullResolution)
     """
     reject_unknown(params, _COMPARE_KEYS, "compare_to_reference")
     tail = "NOTHING was compared."
@@ -740,6 +1008,26 @@ def op_compare_to_reference(params):
                          "NOTHING was compared." % (_COMPARE_PX_MIN, _COMPARE_PX_MAX))
     thresh = finite_float(take_float(params, "threshold", default=0.1), "threshold")
     key = _parse_key(params.get("subjectKey"), tail)
+    top_rows = parse_rows(params.get("rows"), tail)
+    img_key = _parse_key(params.get("imageSubjectKey"), tail, True, "imageSubjectKey")
+    ref_key = _parse_key(params.get("referenceSubjectKey"), tail, True, "referenceSubjectKey")
+    regions = _parse_regions(params.get("regions"), tail)
+    diff_name = take(params, "differenceImage", kind=str)
+    if diff_name is not None and (not diff_name.strip() or params.get("views") is not None):
+        raise MifOpError("differenceImage names one new image for one image and one reference%s. %s"
+                         % (" - not with views" if params.get("views") is not None else ", not an empty name", tail))
+    if params.get("fullResolution") is False and diff_name is not None:
+        raise MifOpError("differenceImage is made at full resolution, and fullResolution is false. %s" % tail)
+    full = take_bool(params, "fullResolution", default=False) or diff_name is not None
+
+    def _keys(v):
+        """(reference key, image key) for one view: its own over the call's, each side's own over subjectKey."""
+        k = _parse_key(v["subjectKey"], tail) if v.get("subjectKey") is not None else key
+        rk = (_parse_key(v["referenceSubjectKey"], tail, True, "referenceSubjectKey")
+              if v.get("referenceSubjectKey") is not None else ref_key)
+        ik = (_parse_key(v["imageSubjectKey"], tail, True, "imageSubjectKey")
+              if v.get("imageSubjectKey") is not None else img_key)
+        return (k if rk is None else rk), (k if ik is None else ik)
     views = params.get("views")
     if views is not None:
         if params.get("image") is not None or params.get("reference") is not None:
@@ -755,18 +1043,23 @@ def op_compare_to_reference(params):
             if bad:
                 raise MifOpError("views[%d] takes %s; %s is not one. %s" % (i, ", ".join(sorted(_VIEW_KEYS)),
                                                                            ", ".join(bad), tail))
+            rk, ik = _keys(v)
             specs.append({"name": str(v.get("name") or "view%d" % i), "image": v.get("image"),
                           "reference": v.get("reference"),
                           "referenceMask": v.get("referenceMask", params.get("referenceMask")),
                           "imageMask": v.get("imageMask", params.get("imageMask")),
-                          "subjectKey": _parse_key(v["subjectKey"], tail) if v.get("subjectKey") is not None else key,
+                          "subjectKey": rk, "imageSubjectKey": ik,
+                          "regions": (_parse_regions(v["regions"], tail, "views[%d].regions" % i)
+                                      if v.get("regions") is not None else regions),
                           "threshold": finite_float(v["threshold"], "views[%d].threshold" % i)
-                          if v.get("threshold") is not None else thresh})
+                          if v.get("threshold") is not None else thresh,
+                          "rows": parse_rows(v["rows"], tail) if v.get("rows") is not None else top_rows})
     else:
+        rk, ik = _keys({})
         specs = [{"name": None, "image": take(params, "image", required=True, kind=str),
                   "reference": take(params, "reference", required=True, kind=str),
                   "referenceMask": params.get("referenceMask"), "imageMask": params.get("imageMask"),
-                  "subjectKey": key, "threshold": thresh}]
+                  "subjectKey": rk, "imageSubjectKey": ik, "regions": regions, "threshold": thresh, "rows": top_rows}]
     for s in specs:
         for label in ("image", "reference", "referenceMask", "imageMask"):
             raw = s[label]
@@ -798,9 +1091,26 @@ def op_compare_to_reference(params):
     rows, tiles = [], []
     for s in specs:
         row, tile = _compare_one(s["image"], s["reference"], px, s["threshold"], s["referenceMask"], s["imageMask"],
-                                 s["subjectKey"])
+                                 s["subjectKey"], s["imageSubjectKey"], s["regions"], s["rows"])
         if s["name"] is not None:
             row = dict({"name": s["name"]}, **row)
+        if full:
+            # FULL RESOLUTION (2026-12-02): the scores above are at comparePx; a texture check wants the difference at
+            # the files' own size - PSNR, the largest texel difference - and, asked for, the difference as an image
+            row["fullResolution"], diff = _full_resolution(s["image"], s["reference"], tail)
+            if diff_name is not None:
+                import numpy as np                       # noqa: PLC0415
+                fw, fh = row["fullResolution"]["size"]
+                dimg = bpy.data.images.new(diff_name, fw, fh, alpha=True, float_buffer=True)
+                set_data_colorspace(dimg.colorspace_settings)
+                diff[..., 3] = 1.0
+                dimg.pixels.foreach_set(diff.astype(np.float32).ravel())
+                dimg.update()
+                row["differenceImage"] = {"image": dimg.name, "size": [fw, fh], "requestedName": diff_name,
+                                          "nameWasSuffixed": dimg.name != diff_name,
+                                          "holds": "|image - reference| per R, G, B at full size, float, Non-Color; "
+                                                   "alpha 1. No fake user: save_image keeps it, a purge drops it"}
+            del diff
         rows.append(row)
         tiles.append(tile)
     notes = {
@@ -829,7 +1139,9 @@ def op_compare_to_reference(params):
                      "minIoU": worst["silhouetteIoU"] if worst else None,
                      "worstView": worst["name"] if worst else None,
                      "scored": len(scored), "unscored": [r["name"] for r in rows if r["silhouetteIoU"] is None],
-                     "meanAbsDiff": round(sum(r["meanAbsDiff"] for r in rows) / len(rows), 4)},
+                     "meanAbsDiff": round(sum(r["meanAbsDiff"] for r in rows) / len(rows), 4),
+                     **({"minPsnr": min((r["fullResolution"]["psnr"] for r in rows
+                                         if r["fullResolution"]["psnr"] is not None), default=None)} if full else {})},
            "comparedAt": rows[0]["comparedAt"]}
     out.update(notes)
     if overlay_out is not None:
@@ -1385,7 +1697,7 @@ def _render_snapshot(sc):
              (rs, "film_transparent"), (sc.view_settings, "exposure")]
     cycles = getattr(sc, "cycles", None)
     if cycles is not None:
-        items += [(cycles, "samples"), (cycles, "use_denoising")]
+        items += [(cycles, "samples"), (cycles, "use_denoising"), (cycles, "device")]
     eevee = getattr(sc, "eevee", None)
     if eevee is not None:
         items += [(eevee, a) for a in ("taa_render_samples", "taa_samples", "use_raytracing", "use_ssr",
@@ -1668,6 +1980,17 @@ def op_set_render_settings(params):
     # finite_int: int(depth) raised a raw OverflowError for Infinity (5.0.1, 2026-09-20).
     depth_s = str(finite_int(depth, "colorDepth")) if depth is not None else None
     engine_writes = _engine_settings_wanted(sc, params)
+    # THE DEVICE AND THE BACKEND, checked above every write. The backend's own checks need the
+    # engine this call ends on, so they run after the engine write, inside the snapshot.
+    dev_want = take(params, "device", default=None, kind=str)
+    if dev_want is not None:
+        dev_want = str(dev_want).upper()
+        if dev_want not in ("CPU", "GPU"):
+            raise MifOpError("device is CPU or GPU (Cycles' scene device), got %r. NOTHING was changed."
+                             % params.get("device"))
+        if getattr(sc, "cycles", None) is None:
+            raise MifOpError("this Blender has no scene.cycles - the Cycles add-on is off - so device has nothing to "
+                             "write. NOTHING was changed.")
     snap = _render_snapshot(sc)
     snap += [(holder, key, _detached(getattr(holder, key))) for _group, holder, key, _value, _label, _path
              in engine_writes]
@@ -1698,6 +2021,7 @@ def op_set_render_settings(params):
     # 2026-09-21, not only the engine - the same restore the colour checks below use.
     try:
         applied = _apply_common(sc, params)
+        backend_plan = _still_backend(sc, params, "NOTHING was changed - every setting this call wrote was put back.")
     except MifOpError:
         _render_restore(snap)
         raise
@@ -1837,6 +2161,17 @@ def op_set_render_settings(params):
             applied["ffmpegNote"] = ("written, and the output is %s, which does not read scene.render.ffmpeg - it "
                                      "applies once fileFormat is FFMPEG." % sc.render.image_settings.file_format)
 
+    # THE BACKEND LAST: compute_device_type is a USER PREFERENCE (every later Cycles render in this session), so it
+    # is written only after every refusal this call can make; the reply names it before and after.
+    if backend_plan is not None:
+        applied["computeBackend"] = _still_backend_apply(sc, backend_plan)
+    if dev_want is not None:
+        sc.cycles.device = dev_want
+        applied["device"] = str(sc.cycles.device)
+    dev_state = cycles_device_state(sc) if getattr(sc, "cycles", None) is not None else None
+    unmet = gpu_request_unmet(sc)
+    if unmet is not None:
+        applied["deviceWarning"] = gpu_unmet_message(unmet, "render_still refuses it until then.")
     if tx_plan is not None:
         applied["textureCache"] = _run_texture_cache(sc, tx_plan)
     return {
@@ -1850,7 +2185,8 @@ def op_set_render_settings(params):
                   "mediaType": getattr(sc.render.image_settings, "media_type", None),
                   "video": _video_settings(sc),
                   "filmTransparent": bool(sc.render.film_transparent),
-                  "eeveeRaytracing": _eevee_raytracing(sc)},
+                  "eeveeRaytracing": _eevee_raytracing(sc),
+                  "cyclesDevice": dev_state},
         "applied": applied,
         "hasCamera": bpy.context.scene.camera is not None,
         "cameraNote": (None if bpy.context.scene.camera is not None or sequencer_renders(bpy.context.scene) else
@@ -1941,12 +2277,32 @@ def op_render_still(params):
     region [x0, y0, x1, y1] (0-1, origin bottom left) or regionPx (pixels, origin top left) renders only that box;
     crop (default true) writes the box alone. The scene's own border is put back after; the reply's region names the
     box in pixels.
+
+    camera (str) renders through that camera for this render only: scene.camera is put back after, a failed render
+    included, and timeline markers bound to a camera are unbound for the render (they would switch it back). The reply's
+    camera names the one used, cameraOverride the scene's camera read back.
+
+    THE DEVICE (1.5.2): a Cycles scene asking for the GPU with no compute device enabled is refused unless
+    allowCpuFallback; every Cycles render's reply has `device` - the scene's device, the backend, the devices, rendersOn.
     """
     reject_unknown(params, _RENDER_KEYS, "render_still")
     sc = bpy.context.scene
+    # A NAMED CAMERA (1.5.2, FOUND in a user's error report: `camera` sent 15 times). Resolved before any write.
+    cam_override = None
+    if params.get("camera") is not None:
+        cam_name = take(params, "camera", kind=str)
+        cam_override = bpy.data.objects.get(str(cam_name))
+        if cam_override is None or cam_override.type != "CAMERA":
+            cams = sorted(o.name for o in sc.objects if o.type == "CAMERA")
+            raise MifOpError("camera names %r, which is not a camera%s. Cameras in this scene: %s. NOTHING was rendered."
+                             % (cam_name, "" if cam_override is None else " (it is a %s)" % cam_override.type,
+                                ", ".join(cams[:20]) or "none - create_camera"))
+        if cam_override.name not in sc.objects:
+            raise MifOpError("camera '%s' is not in scene '%s', so it cannot render it. NOTHING was rendered."
+                             % (cam_override.name, sc.name))
     # A SEQUENCER RENDER NEEDS NO CAMERA (2026-11-29): the picture is the strips', so only a scene that renders its 3D
     # view is refused without one.
-    if sc.camera is None and not sequencer_renders(sc):
+    if sc.camera is None and cam_override is None and not sequencer_renders(sc):
         raise MifOpError("there is no scene camera, so there is nothing to render from. Create one "
                          "with create_camera (makeActive defaults true) - or, to render the sequencer, add a strip "
                          "with post-processing's Sequencer on. NOTHING was rendered.")
@@ -2002,8 +2358,17 @@ def op_render_still(params):
                                  tail="NOTHING was rendered, and the frame did not move.")
     backend_plan = _still_backend(sc, params)
     region = _parse_region(params, sc, "NOTHING was rendered.")
-    from .ops_lookdev import cast_check, review_apply, review_plan, review_restore   # noqa: PLC0415
+    from .ops_lookdev import (cast_check, review_apply, review_plan, review_restore,   # noqa: PLC0415
+                              scene_fingerprint, fingerprint_diff, _set as _undo_set)
     review = review_plan(params, sc)
+    # THE GPU REQUEST NOBODY MET: refused before any write, unless the caller lets it fall back.
+    # A silhouette renders with Workbench and computeBackend sets the device itself, so neither is asked.
+    allow_fallback = take_bool(params, "allowCpuFallback", default=False)
+    unmet = gpu_request_unmet(sc) if backend_plan is None and review.get("silhouette") is None else None
+    if unmet is not None and not allow_fallback:
+        raise MifOpError(gpu_unmet_message(unmet, "NOTHING was rendered."))
+    fp_before = scene_fingerprint(sc) if (cam_override is not None or review.get("mode", "final") != "final"
+                                          or review.get("silhouette") is not None) else None
 
     still_before = _still_settings(sc)
     try:
@@ -2052,7 +2417,19 @@ def op_render_still(params):
     # THE REVIEW WRITES, for this render only (ops_lookdev): a clay / wire override, a silhouette, Bevel and AO out of
     # the shading, one light alone; the cast check renders its grey sphere first and puts the scene back itself.
     cast_reply, review_reply, review_undo = None, None, []
+    cam_reply = None
     try:
+        # THE CAMERA FIRST, in the same undo list as the review's writes: put back in the finally below whatever the
+        # render does, and before the review's wire copies size their wires from sc.camera.
+        if cam_override is not None:
+            scene_cam = sc.camera.name if sc.camera is not None else None
+            unbound = 0
+            for mk in sc.timeline_markers:
+                if getattr(mk, "camera", None) is not None:
+                    _undo_set(review_undo, mk, "camera", None)
+                    unbound += 1
+            _undo_set(review_undo, sc, "camera", cam_override)
+            cam_reply = {"camera": cam_override.name, "sceneCamera": scene_cam, "markersUnbound": unbound}
         if review["castThreshold"] is not None:
             cast_reply = cast_check(sc, review["castThreshold"])
         review_reply = review_apply(sc, review, review_undo)
@@ -2061,6 +2438,9 @@ def op_render_still(params):
         _restore_still_settings(sc, still_before)
         raise
     region_saved = _apply_region(sc, region) if region is not None else None
+    used_camera = sc.camera.name if sc.camera is not None else None
+    render_engine = sc.render.engine
+    device_state = cycles_device_state(sc) if "CYCLES" in render_engine else None
     t0 = time.time()
     try:
         bpy.ops.render.render(write_still=write_still)
@@ -2122,7 +2502,7 @@ def op_render_still(params):
         "samplesOn": used_samples_on,
         "resolution": [int(sc.render.resolution_x * sc.render.resolution_percentage / 100.0),
                        int(sc.render.resolution_y * sc.render.resolution_percentage / 100.0)],
-        "camera": sc.camera.name if sc.camera is not None else None,
+        "camera": used_camera,
         "sequencer": sequencer_renders(sc),
         "elapsedSeconds": round(elapsed, 3),
         "filePath": wrote or target,
@@ -2150,6 +2530,18 @@ def op_render_still(params):
                              sceneBorderRestored=True)
     if backend_reply is not None:
         out["computeBackend"] = backend_reply
+    # EVERY CYCLES RENDER NAMES ITS DEVICE (1.5.2): read before the render, from what Cycles reads
+    if device_state is not None:
+        out["device"] = device_state
+        if unmet is not None:
+            out["cpuFallback"] = True
+            out["deviceNote"] = ("the scene asks for the GPU and compute_device_type %s enables no device here, so this "
+                                 "rendered on the CPU because allowCpuFallback was true. computeBackend chooses a "
+                                 "device." % unmet["computeDeviceType"])
+    if cam_reply is not None:
+        now = sc.camera.name if sc.camera is not None else None
+        out["cameraOverride"] = dict(cam_reply, sceneCameraNow=now,
+                                     sceneCameraRestored=now == cam_reply["sceneCamera"])
     if review_reply is not None:
         out["review"] = dict(review_reply, sceneRestored=review_failed == 0)
     if cast_reply is not None:
@@ -2171,6 +2563,11 @@ def op_render_still(params):
     # here stayed on the scene for every later render and the saved file. The reply's resolution and samples above are
     # this render's; settingsRestored names each with the value it was put back to.
     out["settingsRestored"] = _restore_still_settings(sc, still_before) or None
+    # THE SCENE READ BACK after an override (camera, a review or debug mode): what the render changed for itself must be
+    # gone - engine, camera, colour management, view-layer overrides, every slot's material, object colours, datablocks.
+    if fp_before is not None:
+        changed = fingerprint_diff(fp_before, scene_fingerprint(sc))
+        out["sceneReadBack"] = {"unchanged": not changed, "changed": changed[:20] or None}
     return out
 
 
@@ -2313,6 +2710,12 @@ def op_render_info(params):
                         % (out["effectiveResolution"], r.resolution_percentage))
     out["blockers"] = blockers
     out["wouldRenderSomething"] = not blockers
+    # THE DEVICE: compute_device_type, the devices it enables here, and what a Cycles render of
+    # this scene runs on. Not a blocker - a CPU render is a render - but a GPU request that would get the CPU is named.
+    out["cyclesDevice"] = cycles_device_state(sc) if hasattr(sc, "cycles") else None
+    unmet = gpu_request_unmet(sc)
+    out["deviceWarning"] = (gpu_unmet_message(unmet, "render_still refuses this scene until then.")
+                            if unmet is not None else None)
     # WHAT render_animation WOULD NOT ANIMATE, from the scene's own start frame - see _out_of_process_sim_rows. Not a
     # blocker: render_still renders in this session, where these simulations do step.
     sims = _out_of_process_sim_rows(sc, sc.frame_start)
@@ -2433,7 +2836,7 @@ def _log_tail(path, lines):
                 fh.seek(0)                       # log shorter than the window
             text = fh.read().decode("utf-8", "replace")
         return text.splitlines()[-lines:]
-    except Exception:                            # noqa: BLE001
+    except Exception:                            # noqa: BLE001 - a read: a log that will not read has no tail
         return []
 
 
@@ -2696,6 +3099,21 @@ def op_render_animation(params):
     # not the same failure as a render that cannot run, and refusing on "no world" would block the
     # legitimate case of a scene lit entirely by emissive materials.
     warnings = [b for b in op_render_info({})["blockers"] if "no scene camera" not in b]
+    # THE DEVICE (1.5.2, SD28): the second Blender reads the SAVED preferences, where a GPU request with no device
+    # enabled renders on the CPU in silence. gpu true picks a device there; without it, this session's preference is the
+    # best reading of what it will get, and a GPU request it would not meet is warned.
+    anim_device = None
+    if "CYCLES" in r.engine:
+        st = cycles_device_state(sc)
+        anim_device = {"sceneDevice": st["sceneDevice"], "gpuRequested": gpu, "gpuBackend": gpu_backend,
+                       "sessionPreference": st["computeDeviceType"], "sessionEnabledDevices": st["enabledDevices"],
+                       "note": ("gpu true: the second Blender picks a backend that lists a device and the log names it "
+                                "(or says it rendered on the CPU)") if gpu else
+                       ("the second Blender reads the saved preferences; this session's say %s" % st["rendersOn"])}
+        if not gpu and st["sceneDevice"] == "GPU" and st["rendersOn"] == "CPU":
+            warnings.append("the scene asks Cycles for the GPU and no compute device is enabled (compute_device_type "
+                            "%s), so the render will most likely run on the CPU in silence - pass gpu true."
+                            % st["computeDeviceType"])
     # AND THE SIMULATIONS THIS RENDER WILL NOT ANIMATE - see _out_of_process_sim_rows. A warning, not a refusal, for the
     # reason the blockers above are: a caller may render a sim that is meant to hold still.
     sims = _out_of_process_sim_rows(sc, start)
@@ -2710,6 +3128,7 @@ def op_render_animation(params):
         "pid": popen.pid,
         "memoryLimitBytes": watch.limit or None,
         "gpuBackendRequested": gpu_backend,
+        "device": anim_device,
         "blendFile": blend,
         "scene": sc.name,
         "sceneWasNamed": bool(scene_name),
@@ -2861,7 +3280,7 @@ def _close_log(job):
     if fh is not None:
         try:
             fh.close()
-        except Exception:                        # noqa: BLE001
+        except Exception:                        # noqa: BLE001 - closing a handle the finished child no longer needs
             pass
 
 
@@ -2916,7 +3335,7 @@ def enum_is_trustworthy(holder, prop, ids):
         return False
     try:
         current = getattr(holder, prop, None)
-    except Exception:                                              # noqa: BLE001
+    except Exception:  # noqa: BLE001 - probe: a property that will not read is not trusted
         return False
     return current is None or current in ids
 
@@ -3349,7 +3768,7 @@ def _load_frame(np, path):
     finally:
         try:
             bpy.data.images.remove(img)
-        except Exception:                                           # noqa: BLE001
+        except Exception:  # noqa: BLE001 - a temporary image left behind has no users and is not saved with the file
             pass
 
 
@@ -3369,7 +3788,7 @@ def _write_sheet(np, rgba_top_first, path, is_data):
     finally:
         try:
             bpy.data.images.remove(img)
-        except Exception:                                           # noqa: BLE001
+        except Exception:  # noqa: BLE001 - a temporary image left behind has no users and is not saved with the file
             pass
     size = os.path.getsize(path) if os.path.isfile(path) else -1
     fresh = size > 0 and (before is None or os.path.getmtime(path) > before)
@@ -3866,7 +4285,7 @@ def op_preview_garment(params):
             made["images"].append(img)
             if key != "baseColor":
                 try:
-                    img.colorspace_settings.name = "Non-Color"
+                    set_data_colorspace(img.colorspace_settings)
                 except TypeError:
                     pass
             imgs[key] = img
@@ -4083,6 +4502,154 @@ def op_set_stereo(params):
     return out
 
 
+# --------------------------------------------------------------------------------------------- map_review_marks
+
+_MRM_KEYS = ("image", "camera", "render", "color", "tolerance", "stride", "crop", "margin", "limit")
+
+
+def op_map_review_marks(params):
+    """Say which objects, materials and vertex groups a reviewer's marks on a render cover.
+
+    THE GAP (2026-12-02; FOUND in an eye-region review where twice a change went to the wrong part - the eye white was
+    widened when the mark sat beside it, on the skin inside the socket rim): image is the marked-up render (a .png the
+    camera made, the marks in one colour), camera the camera that rendered it. Every marked pixel (color, default
+    [1, 0, 0] pure red, 0-1, each channel within tolerance, default 0.15; every stride-th pixel, default 1) is cast
+    into the scene through the camera - perspective or orthographic, the frame as the scene's render settings make it
+    - and the first surface it meets counted: per object, per material (the face's slot) and per vertex group holding
+    a vertex of that face (only when the evaluated mesh keeps the base faces). crop (a .png path) writes the region
+    under the marks (their box plus margin px, default 8) cut from render, the unmarked render of the same size, or
+    else from the marked image. Reply: markedPixels, sampled, hits, misses (sky), objects, materials and vertexGroups
+    [{..., pixels, share}] most first (limit rows, default 20), box [x0, y0, x1, y1] (top-left origin), crop. Refused:
+    no pixel of the mark colour, an image whose aspect is not the camera frame's (the marks would land elsewhere), a
+    render of another size, a camera that is not a camera.
+    """
+    import numpy as np   # noqa: PLC0415
+    reject_unknown(params, _MRM_KEYS, "map_review_marks")
+    tail = "NOTHING was written."
+    path = take(params, "image", required=True, kind=str)
+    cam = get_object(take(params, "camera", required=True, kind=str))
+    if cam.type != "CAMERA":
+        raise MifOpError("'%s' is a %s, not a CAMERA. %s" % (cam.name, cam.type, tail))
+    col = finite_floats(list(params.get("color", [1.0, 0.0, 0.0])), "color")
+    tol = take_float(params, "tolerance", default=0.15)
+    stride = take_int(params, "stride", default=1)
+    margin = take_int(params, "margin", default=8)
+    limit = take_int(params, "limit", default=20)
+    if len(col) != 3 or not (0 < tol < 1) or not 1 <= stride <= 64 or not 0 <= margin <= 4096 or limit < 1:
+        raise MifOpError("color is [r, g, b] 0-1, tolerance above 0 under 1, stride 1-64, margin 0-4096, limit 1 or "
+                         "more. %s" % tail)
+    if not os.path.isfile(path):
+        raise MifOpError("image %r is not a file. %s" % (path, tail))
+    # the crop path is checked before any image is loaded: _load_scaled makes and removes a datablock, and a refusal
+    # after it should not be the first word on a path the caller could have been told about up front
+    crop = take(params, "crop", kind=str)
+    out_path, src = None, None
+    if crop is not None:
+        if not crop.lower().endswith(".png"):
+            raise MifOpError("crop is a .png path. %s" % tail)
+        out_path = abs_output_path(crop)
+        check_output_path(crop, out_path, "cropped")
+    rgba, w, h = _load_scaled(path, 1 << 20)
+    rgb = rgba[..., :3]
+    mask = np.all(np.abs(rgb - np.array(col)) <= tol, axis=2)
+    ys, xs = np.nonzero(mask)
+    if not len(xs):
+        raise MifOpError("no pixel of %s within %g lies in the image - check color and the mark. %s"
+                         % (col, tol, tail))
+    sc = bpy.context.scene
+    frame = cam.data.view_frame(scene=sc)
+    tr, br, bl, tl = (Vector(c) for c in frame)
+    fw, fh = (br - bl).length, (tl - bl).length
+    if fh <= 0 or abs((fw / fh) / (w / h) - 1.0) > 0.02:
+        raise MifOpError("the image is %dx%d (aspect %.4f) and the camera's frame %.4f - render resolution and the "
+                         "image do not match, so the marks would land elsewhere. %s" % (w, h, w / h, fw / fh, tail))
+    if crop is not None:
+        rp = take(params, "render", kind=str)
+        if rp is not None:
+            if not os.path.isfile(rp):
+                raise MifOpError("render %r is not a file. %s" % (rp, tail))
+            src, rw, rh = _load_scaled(rp, 1 << 20)
+            if (rw, rh) != (w, h):
+                raise MifOpError("render is %dx%d and the marked image %dx%d - they are not the same shot. %s"
+                                 % (rw, rh, w, h, tail))
+        else:
+            src = rgba
+    mw = cam.matrix_world
+    rot = mw.to_3x3()
+    ortho = cam.data.type == "ORTHO"
+    origin0 = mw.translation.copy()
+    dg = bpy.context.evaluated_depsgraph_get()
+    pick = [(x, y) for x, y in zip(xs.tolist(), ys.tolist()) if x % stride == 0 and y % stride == 0]
+    objs, mats, groups = {}, {}, {}
+    misses = 0
+    cache = {}
+    for x, y in pick:
+        u, v = (x + 0.5) / w, (y + 0.5) / h          # y counts from the bottom row, as Blender stores pixels
+        loc = bl + (br - bl) * u + (tl - bl) * v
+        if ortho:
+            o = mw @ Vector((loc.x, loc.y, 0.0))
+            d = rot @ Vector((0.0, 0.0, -1.0))
+        else:
+            o = origin0
+            d = rot @ loc
+        hit, _p, _n, idx, ob, _m = sc.ray_cast(dg, o, d.normalized())
+        if not hit or ob is None:
+            misses += 1
+            continue
+        objs[ob.name] = objs.get(ob.name, 0) + 1
+        if ob.type != "MESH":
+            continue
+        if ob.name not in cache:
+            ev = ob.evaluated_get(dg)
+            same = len(ev.data.polygons) == len(ob.data.polygons)
+            gnames = {g.index: g.name for g in ob.vertex_groups}
+            cache[ob.name] = (ev.data, same, gnames)
+        evd, same, gnames = cache[ob.name]
+        if 0 <= idx < len(evd.polygons):
+            mi = evd.polygons[idx].material_index
+            slot = ob.material_slots[mi] if mi < len(ob.material_slots) else None
+            mname = slot.material.name if slot is not None and slot.material is not None else "(none)"
+            mats[(ob.name, mname)] = mats.get((ob.name, mname), 0) + 1
+            if same and gnames:
+                seen = set()
+                for vi in ob.data.polygons[idx].vertices:
+                    for ge in ob.data.vertices[vi].groups:
+                        if ge.weight > 0 and ge.group in gnames:
+                            seen.add(gnames[ge.group])
+                for g in seen:
+                    groups[(ob.name, g)] = groups.get((ob.name, g), 0) + 1
+    hits = len(pick) - misses
+
+    def table(d, keys):
+        rows = sorted(d.items(), key=lambda kv: -kv[1])[:limit]
+        return [dict(zip(keys, k if isinstance(k, tuple) else (k,)), pixels=n,
+                     share=round(n / hits, 4) if hits else 0.0) for k, n in rows]
+    x0, x1 = int(xs.min()), int(xs.max())
+    y0, y1 = int(ys.min()), int(ys.max())
+    out = {"image": path, "camera": cam.name, "size": [w, h], "markedPixels": int(len(xs)), "sampled": len(pick),
+           "hits": hits, "misses": misses, "objects": table(objs, ("object",)),
+           "materials": table(mats, ("object", "material")), "vertexGroups": table(groups, ("object", "group")),
+           "box": [x0, h - 1 - y1, x1, h - 1 - y0]}
+    if out_path is not None:
+        cx0, cx1 = max(0, x0 - margin), min(w - 1, x1 + margin)
+        cy0, cy1 = max(0, y0 - margin), min(h - 1, y1 + margin)
+        part = np.ascontiguousarray(src[cy0:cy1 + 1, cx0:cx1 + 1, :], dtype=np.float32)
+        img = bpy.data.images.new("mif_review_crop", cx1 - cx0 + 1, cy1 - cy0 + 1, alpha=True)
+        try:
+            img.pixels.foreach_set(part.ravel())
+            img.filepath_raw = out_path
+            img.file_format = "PNG"
+            parent = os.path.dirname(out_path)
+            if parent and not os.path.isdir(parent):
+                os.makedirs(parent, exist_ok=True)
+            img.save()
+        finally:
+            bpy.data.images.remove(img)
+        out["crop"] = {"path": out_path, "box": [cx0, h - 1 - cy1, cx1, h - 1 - cy0],
+                       "from": "render" if params.get("render") else "image"}
+    return out
+
+
 OPS = {
     "solve_camera_from_reference": op_solve_camera_from_reference,
     "set_stereo": op_set_stereo,
@@ -4090,6 +4657,7 @@ OPS = {
     "set_render_settings": op_set_render_settings,
     "render_still": op_render_still,
     "compare_to_reference": op_compare_to_reference,
+    "map_review_marks": op_map_review_marks,
     "render_info": op_render_info,
     "render_animation": op_render_animation,
     "render_status": op_render_status,

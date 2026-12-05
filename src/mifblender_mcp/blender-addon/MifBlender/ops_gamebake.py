@@ -21,7 +21,7 @@ import bpy
 
 from . import childproc
 from .ops_common import (MifOpError, caller_deadline, caller_gave_up, check_output_path, check_writable_dir, get_object,
-                         reject_unknown, take, take_bool, take_float, take_int)
+                         reject_unknown, require_editable, set_data_colorspace, take, take_bool, take_float, take_int)
 
 
 def _folder(params, tail):
@@ -40,7 +40,7 @@ def _write_image(np, name, rgba, path, fmt):
     h, w = rgba.shape[:2]
     im = bpy.data.images.new(name, w, h, alpha=True, float_buffer=True)
     try:
-        im.colorspace_settings.name = "Non-Color"
+        set_data_colorspace(im.colorspace_settings)
         im.pixels.foreach_set(np.ascontiguousarray(rgba, dtype=np.float32).ravel())
         im.update()
         req = {"image": im.name, "filepath": path, "format": fmt, "colorDepth": 32 if fmt == "OPEN_EXR" else 16}
@@ -496,7 +496,7 @@ def op_hair_to_cards(params):
 _BTS_KEYS = ("object", "types", "folder", "pattern", "width", "height", "samples", "margin", "uvLayer", "source",
              "extrusion", "maxRayDistance", "cage", "packOrm", "outOfProcess", "jobId", "greenChannel", "memoryLimitGB",
              "bakedMaterial", "assignBaked", "singleSlot", "computeBackend", "wait", "aoAgainst", "include",
-             "pieces", "explode", "match", "fixNormals", "checkIslands", "litAgainst")
+             "pieces", "explode", "match", "fixNormals", "checkIslands", "litAgainst", "coverage", "smoothTarget")
 _BTS_SUFFIX = {"AO": "AO", "NORMAL": "N", "DIFFUSE": "BC", "BASE_COLOR": "BC", "ROUGHNESS": "R", "METALLIC": "M",
                "EMIT": "E",
                "CURVATURE": "Curv", "ALPHA": "A", "MATERIAL_ID": "ID", "HEIGHT": "H", "POSITION": "Pos",
@@ -525,7 +525,7 @@ for req in spec["bakes"]:
         rows.append({"type": req["type"], "ok": True, "file": r.get("savedTo"), "signature": r.get("savedSignature"),
                      "seconds": round(__import__("time").time() - _t0, 2), "idlePieces": r.get("idlePieces"),
                      "warnings": r.get("warnings"), "islandCoverage": r.get("islandCoverage"),
-                     "normalCheck": r.get("normalCheck"), "blobFix": r.get("blobFix")})
+                     "normalCheck": r.get("normalCheck"), "blobFix": r.get("blobFix"), "coverage": r.get("coverage")})
     except Exception as exc:
         rows.append({"type": req["type"], "ok": False, "error": str(exc)[:600]})
     json.dump({"rows": rows, "done": False, "computeUsed": used}, open(@@OUT@@, "w", encoding="utf-8"))
@@ -835,6 +835,11 @@ def op_bake_texture_set(params):
                                    the same slot - its bake is one more Blender's memory on the same machine.
     BASE_COLOR is the albedo: a DIFFUSE bake is the diffuse color pass, base color x (1 - metallic), so a worn metal's
     bare edges come out black in it - bake BASE_COLOR for a metal.
+    coverage (2026-12-02): BLENDER (default) or TEXEL_CENTRE, passed to every map's bake_texture - 5.3.0 bakes one ring
+    of texels past each island and grows the margin from it; TEXEL_CENTRE clears the ring and grows the margin from the
+    islands' texel centres, as 3.6-5.2 write them.
+    A NORMAL BAKE ONTO FLAT FACES (2026-12-02) answers targetShading {targetShading FLAT | MIXED, flatFaces, warning};
+    smoothTarget true shades the target smooth first (targetShading {smoothedFaces}).
     HIDDEN OBJECTS ARE REFUSED BEFORE THE SESSION COPY: the object, every source, each piece's low, high and cage, a
     match NAME's pairs and the cage - a selected one hidden from render or in the viewport, any of them outside the view
     layer - each named with the call that shows it (set_object_visibility / set_collection_visibility).
@@ -861,6 +866,27 @@ def op_bake_texture_set(params):
     if "DIFFUSE" in types and "BASE_COLOR" in types:
         raise MifOpError("DIFFUSE and BASE_COLOR both write the BC map - BASE_COLOR is the albedo (a DIFFUSE bake is "
                          "black wherever the surface is metal); pass one. %s" % tail)
+    # A NORMAL BAKE ONTO FLAT FACES (2026-12-02): QuadriFlow output is flat-shaded; the bake encoded the facets, and
+    # shading it smooth afterwards made the surface render faceted. Read before the session copy; smoothTarget fixes it.
+    smooth_target = take_bool(params, "smoothTarget", default=False)
+    if smooth_target and "NORMAL" not in types:
+        raise MifOpError("smoothTarget shades the target smooth before a NORMAL bake, and types has no NORMAL. %s" % tail)
+    target_shading = None
+    if "NORMAL" in types:
+        flat = sum(1 for p in obj.data.polygons if not p.use_smooth)
+        if flat and smooth_target:
+            require_editable(obj, "shade smooth")
+            for p in obj.data.polygons:
+                p.use_smooth = True
+            obj.data.update()
+            target_shading = {"smoothedFaces": flat, "faces": len(obj.data.polygons)}
+        elif flat:
+            target_shading = {"targetShading": "FLAT" if flat == len(obj.data.polygons) else "MIXED", "flatFaces": flat,
+                              "faces": len(obj.data.polygons),
+                              "warning": "%d of %d faces of '%s' are flat-shaded: a NORMAL map baked onto them encodes the "
+                                         "facets, and shading them smooth later renders the facets back. Shade smooth "
+                                         "first and bake again (smoothTarget true does it in this call)."
+                                         % (flat, len(obj.data.polygons), obj.name)}
     # computeBackend: the job's Blender starts with factory preferences, so it bakes on the CPU unless told. The name is
     # checked here against this machine's devices, before the session copy; a device-less backend would bake on the CPU
     # in silence.
@@ -937,8 +963,10 @@ def op_bake_texture_set(params):
         baked["emission"] = _emission_plan(src_names or [obj.name])
     folder = _folder(params, tail)
     pattern = take(params, "pattern", default="T_{object}_{suffix}", kind=str)
+    # coverage (2026-12-02): bake_texture's - TEXEL_CENTRE clears 5.3's ring past each island on every map of the set
     shared = {k: params[k] for k in ("width", "height", "samples", "margin", "uvLayer", "source", "extrusion",
-                                     "maxRayDistance", "cage", "include", "pieces", "explode") if params.get(k) is not None}
+                                     "maxRayDistance", "cage", "include", "pieces", "explode", "coverage")
+              if params.get(k) is not None}
     if match_plan is not None:
         shared.pop("source", None)
     if params.get("aoAgainst") is not None and ("AO" not in types or not (shared.get("source") or pieces_in or match)):
@@ -1036,6 +1064,8 @@ def op_bake_texture_set(params):
                              "signature": r.get("savedSignature"), "seconds": round(time.time() - t0, 2),
                              "warnings": r.get("warnings"), "islandCoverage": r.get("islandCoverage"),
                              "normalCheck": r.get("normalCheck"), "blobFix": r.get("blobFix")})
+                if r.get("coverage"):
+                    rows[-1]["coverage"] = r["coverage"]
                 im = bpy.data.images.get(r["image"])
                 if im is not None:
                     im.name = os.path.basename(b["params"]["filepath"])
@@ -1057,6 +1087,8 @@ def op_bake_texture_set(params):
         if baked is not None:
             out["bakedMaterial"] = _wire_baked_material(baked, {r["type"]: r["file"] for r in rows},
                                                         (orm_r or {}).get("file"))
+        if target_shading is not None:
+            out["targetShading"] = target_shading
         return out
     # OUT OF PROCESS: a copy of THIS session's state (not the file on disk) is what the child bakes.
     # THE SLOT IS TAKEN FIRST (FOUND 2026-11-18): the copy, job.py and spec.json were written before childproc.acquire,
@@ -1078,8 +1110,11 @@ def op_bake_texture_set(params):
         stamp = "%s_%d_%d" % (time.strftime("%Y%m%d_%H%M%S"), os.getpid(), n_)
     work = os.path.join(root, stamp)
     try:
-        return _start_bake_job(work, stamp, sid, obj, types, bakes, orm, backend, baked, mem_bytes, waited, tail,
-                               match_plan)
+        started = _start_bake_job(work, stamp, sid, obj, types, bakes, orm, backend, baked, mem_bytes, waited, tail,
+                                  match_plan)
+        if target_shading is not None:
+            started["targetShading"] = target_shading
+        return started
     except BaseException:
         childproc.release(sid)
         shutil.rmtree(work, ignore_errors=True)
@@ -1517,7 +1552,7 @@ def _emissive_mask(src_path, mask_path, tail):
         out[:, 3] = 1.0
         mk = bpy.data.images.new("MifRbxEmissiveMask", w, h, alpha=False)
         try:
-            mk.colorspace_settings.name = "Non-Color"
+            set_data_colorspace(mk.colorspace_settings)
             mk.pixels.foreach_set(out.ravel())
             mk.filepath_raw = mask_path
             mk.file_format = "JPEG"

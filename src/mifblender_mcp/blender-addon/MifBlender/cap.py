@@ -95,7 +95,7 @@ def record(cap):
 _READ_PREFIXES = ("list_", "describe_")
 _READ_OPS = frozenset((
     "artifact_inventory", "ping", "scene_info", "object_info", "file_info", "mesh_stats", "inspect_node_output", "image_stats", "ray_cast", "closest_point_on_mesh", "face_info",
-    "vertex_info", "objects_overlap", "audit_placement", "points_inside", "compare_to_reference", "evaluate_at_frame", "mesh_quality",
+    "vertex_info", "objects_overlap", "mesh_crossing_report", "audit_placement", "points_inside", "compare_to_reference", "evaluate_at_frame", "mesh_quality",
     "undo_history", "call_log", "render_status", "render_info", "uv_info", "physics_info", "compositor_info",
     "world_info", "select_edges", "select_faces", "project_mode", "gen_status", "save_file", "export_mesh",
     "read_mesh_data", "export_uv_layout", "export_scene", "export_actions", "export_material_textures", "export_camera", "export_groom", "heightmap_from_mesh", "frame_viewport", "set_viewport_shading", "set_viewport_view", "undo", "redo", "open_file"))

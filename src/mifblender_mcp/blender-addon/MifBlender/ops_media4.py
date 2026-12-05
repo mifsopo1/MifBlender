@@ -50,7 +50,7 @@ _MEASURED = "NOTHING was measured."
 
 VSE_EXPORT_SUBTITLES_PARAMS = ("file", "scene", "channels", "includeMuted", "overwrite", "listLimit")
 VSE_IMPORT_SUBTITLES_PARAMS = ("file", "scene", "channel", "frameOffset", "namePrefix", "fontSize", "color", "location",
-                               "alignX", "listLimit")
+                               "alignX", "listLimit", "cueSettings")
 VSE_AUDIO_DUCKING_PARAMS = ("music", "voice", "voiceChannels", "scene", "duckDb", "attack", "release", "replace",
                             "includeMuted")
 MODIFIER_ORDER_AUDIT_PARAMS = ("objects", "collection", "listLimit")
@@ -188,7 +188,8 @@ def _parse_cues(text, fmt, tail):
         if b <= a:
             raise MifOpError("line %d: the cue ends at %s, not after it starts at %s. %s"
                              % (start_line + k + 1, m.group(2), m.group(1), tail))
-        if m.group(3).strip():
+        settings = m.group(3).strip() if fmt == "VTT" else ""
+        if m.group(3).strip() and not settings:
             info["cueSettingsIgnored"] += 1
         body = []
         for raw in block[k + 1:]:
@@ -202,10 +203,55 @@ def _parse_cues(text, fmt, tail):
         if not body:
             info["emptyCues"] += 1
             continue
-        cues.append({"start": a, "end": b, "text": "\n".join(body), "line": start_line + 1})
+        cues.append({"start": a, "end": b, "text": "\n".join(body), "line": start_line + 1, "settings": settings})
         if len(cues) > _CUE_CAP:
             raise MifOpError("the file holds more than %d cues - one call's limit. %s" % (_CUE_CAP, tail))
     return cues, info
+
+
+# WEBVTT CUE SETTINGS ONTO THE STRIP (FOUND 2026-11-29, BUILT 2026-12-02 - they were only counted). W3C WebVTT, "WebVTT
+# cue settings": position:X% (with ,line-left|center|line-right) places the cue box across the frame, line:Y% (with
+# ,start|center|end) down it from the top, align:start|center|end|left|right the text. A text strip's location is a
+# fraction of the frame from its lower left and its alignment anchors the text there, so position -> location x,
+# line -> location y = 1 - Y/100 with the line alignment as the vertical anchor (start TOP, center CENTER, end BOTTOM), and
+# the position alignment - or, without one, align's own (left/start LEFT, center CENTER, right/end RIGHT, reading left to
+# right, this op's choice) - as the box's horizontal anchor, and align as the text's alignment. ONE SETTING OR TWO BY
+# BUILD (measured 2026-12-02 on 3.6.23, 4.4.0 and 5.3.0): 3.6 has align_x and align_y, where the anchor IS the text
+# alignment; from 4.4 the text's alignment_x is apart from the box's anchor_x and anchor_y. A line given as a line NUMBER, size, vertical and region have no strip setting:
+# counted in cueSettingsIgnored, named in cueSettingsIgnoredNames.
+_VTT_ALIGN = {"start": "LEFT", "left": "LEFT", "center": "CENTER", "middle": "CENTER", "end": "RIGHT", "right": "RIGHT"}
+_VTT_POS_ALIGN = {"line-left": "LEFT", "center": "CENTER", "line-right": "RIGHT"}
+_VTT_LINE_ALIGN = {"start": "TOP", "center": "CENTER", "end": "BOTTOM"}
+_VTT_PCT = re.compile(r"^(\d+(?:\.\d+)?)%$")
+
+
+def _vtt_settings(raw):
+    """(strip values {location: [x or None, y or None], textAlign, anchorX, anchorY}, ignored names) from one cue's
+    settings text. anchorX is the position alignment, else align's (WebVTT's auto position alignment follows align)."""
+    out, ignored = {}, []
+    loc = [None, None]
+    pos_align = None
+    for tok in raw.split():
+        name, _, value = tok.partition(":")
+        head, _, tail = value.partition(",")
+        m = _VTT_PCT.match(head)
+        if name == "position" and m and float(m.group(1)) <= 100:
+            loc[0] = float(m.group(1)) / 100.0
+            pos_align = _VTT_POS_ALIGN.get(tail) if tail else None
+            if tail and pos_align is None:
+                ignored.append("position alignment %s" % tail)
+        elif name == "line" and m and float(m.group(1)) <= 100:
+            loc[1] = 1.0 - float(m.group(1)) / 100.0
+            out["anchorY"] = _VTT_LINE_ALIGN.get(tail or "start", "TOP")
+        elif name == "align" and value in _VTT_ALIGN:
+            out["textAlign"] = _VTT_ALIGN[value]
+        else:
+            ignored.append(name or tok)
+    if pos_align is not None or out.get("textAlign"):
+        out["anchorX"] = pos_align or out["textAlign"]
+    if loc != [None, None]:
+        out["location"] = loc
+    return out, ignored
 
 
 def _write_cues(path, fmt, cues):
@@ -331,9 +377,12 @@ def op_vse_import_subtitles(params):
       frameOffset (int)       the frame time 0 lands on (default the scene's first frame)
       namePrefix (str)        strips are <prefix>_0001, _0002... (default "Sub")
       fontSize, color [r, g, b, a], location [x, y], alignX   the text style, add_strip's own TEXT settings
+      cueSettings (bool)      default true: a WebVTT cue's position, line and align settings set that strip's location,
+                              alignX and vertical anchor over the style above (2026-12-02); false ignores them
       listLimit (int)         strip rows in the reply (default 100)
-    Reply: scene, file, format, fps, strips [{strip, channel, frameStart, frameEnd, text}], stripCount, channelsUsed,
-    tagsRemoved, cueSettingsIgnored, blocksSkipped, emptyCues, readBack (every strip's frames and text as made).
+    Reply: scene, file, format, fps, strips [{strip, channel, frameStart, frameEnd, text; with cue settings also
+    cueSettings, location, alignX, anchorX, anchorY}], stripCount, channelsUsed, tagsRemoved, cueSettingsApplied (cues whose
+    settings set their strip), cueSettingsIgnored (cues with a setting no strip setting holds) and its names, blocksSkipped, emptyCues, readBack (every strip's frames and text as made).
     """
     reject_unknown(params, VSE_IMPORT_SUBTITLES_PARAMS, "vse_import_subtitles", notes={
         "offset": "spelled frameOffset, in frames",
@@ -370,6 +419,24 @@ def op_vse_import_subtitles(params):
                          tail)
     take_float(params, "fontSize")          # read (and range-checked) by _text_values; taken here for the op's own reads
     limit = _limit(params, tail)
+    use_settings = take_bool(params, "cueSettings", default=True)
+    rna = (getattr(bpy.types, "TextStrip", None) or getattr(bpy.types, "TextSequence")).bl_rna.properties
+    split = "anchor_x" in rna                        # 4.4+: the text's alignment apart from the box's anchor
+    ax = "alignment_x" if "alignment_x" in rna else "align_x"
+    anx = "anchor_x" if split else "align_x"
+    any_ = "anchor_y" if "anchor_y" in rna else "align_y"
+    per_cue, ignored_names, applied = [], set(), 0
+    for c in cues:
+        vals, ign = _vtt_settings(c.get("settings") or "") if use_settings else ({}, [])
+        if not use_settings and c.get("settings"):
+            info["cueSettingsIgnored"] += 1
+            ignored_names.add("all (cueSettings false)")
+        if ign:
+            info["cueSettingsIgnored"] += 1
+            ignored_names.update(ign)
+        if vals:
+            applied += 1
+        per_cue.append(vals)
     spans = []
     for c in cues:
         a = offset + int(round(c["start"] * fps))
@@ -408,6 +475,15 @@ def op_vse_import_subtitles(params):
             st.text = c["text"]
             for attr, value in style.items():
                 setattr(st, attr, value)
+            cue = per_cue[n - 1]
+            if cue.get("location"):
+                st.location = [st.location[k] if v is None else v for k, v in enumerate(cue["location"])]
+            if cue.get("anchorX"):
+                setattr(st, anx, cue["anchorX"])
+            if split and cue.get("textAlign"):
+                setattr(st, ax, cue["textAlign"])
+            if cue.get("anchorY"):
+                setattr(st, any_, cue["anchorY"])
     except (RuntimeError, TypeError, ValueError) as exc:
         for st in made:
             coll.remove(st)
@@ -416,11 +492,19 @@ def op_vse_import_subtitles(params):
     rows = []
     for st, (c, a, b, ch) in zip(made, placed):
         fa, fb = _span(st)
-        rows.append({"strip": st.name, "channel": int(st.channel), "frameStart": fa, "frameEnd": fb,
-                     "text": st.text, "asCued": (fa, fb, int(st.channel), st.text) == (a, b, ch, c["text"])})
+        row = {"strip": st.name, "channel": int(st.channel), "frameStart": fa, "frameEnd": fb,
+               "text": st.text, "asCued": (fa, fb, int(st.channel), st.text) == (a, b, ch, c["text"])}
+        if c.get("settings"):
+            row["cueSettings"] = c["settings"]
+            row["location"] = [round(float(v), 6) for v in st.location]
+            row["alignX"] = getattr(st, ax)
+            row["anchorX"] = getattr(st, anx)
+            row["anchorY"] = getattr(st, any_)
+        rows.append(row)
     return {"scene": sc.name, "file": path, "format": fmt, "fps": round(fps, 6), "frameOffset": offset,
             "strips": rows[:limit], "stripCount": len(rows), "stripsTruncated": len(rows) > limit,
             "channelsUsed": sorted({r["channel"] for r in rows}), "baseChannel": base, **info,
+            "cueSettingsApplied": applied, "cueSettingsIgnoredNames": sorted(ignored_names) or None,
             "readBack": {"strips": len(rows), "matches": all(r["asCued"] for r in rows)},
             "requestedName": prefix}
 

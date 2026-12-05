@@ -1841,6 +1841,7 @@ def op_build_tree(params):
                              "textures stay in %s. NOTHING was created." % (str(exc).rstrip("."), tex_folder)) from None
 
     out = _created(obj, coll, "MESH", "build_tree", name)
+    out["readBack"] = _tree_read_back(obj, verts, n_bark_faces, len(leaf_t), (bark_m, leaf_m))
     radial = np.hypot(verts[:, 0], verts[:, 1])
     counts = {"level%d" % lv: sum(1 for s in stems if s.level == lv) for lv in range(twig_level + 1)}
     tris_per_leaf = len(_leaf_template(leaf_shape)[1])
@@ -1897,6 +1898,33 @@ def op_build_tree(params):
         }
         out["elapsedSeconds"] = round(time.perf_counter() - started, 2)
     return out
+
+
+def _tree_read_back(obj, verts, n_bark, n_leaf, mats):
+    """The settled read-back: the mesh as Blender holds it against the arrays it was built from - every vertex
+    position, the bark/leaf split of material_index, the two slots' materials, and the UV and colour layers by name.
+    heightM and the rest of the reply are measured on the arrays, so this is what ties them to the object."""
+    mesh = obj.data
+    co = np.empty(len(mesh.vertices) * 3, np.float32)
+    mesh.vertices.foreach_get("co", co)
+    co = co.reshape(-1, 3)
+    mi = np.empty(len(mesh.polygons), np.int32)
+    mesh.polygons.foreach_get("material_index", mi)
+    same_shape = co.shape == verts.shape
+    err = float(np.abs(co - verts).max()) if same_shape and len(co) else (0.0 if same_shape else None)
+    size = max(1.0, float(np.abs(verts).max())) if len(verts) else 1.0
+    back = {"vertices": len(co), "maxError": round(err, 9) if err is not None else None,
+            "faces": {"bark": int((mi == 0).sum()), "leaves": int((mi == 1).sum())},
+            "materialSlots": [s.material.name if s.material else None for s in obj.material_slots],
+            "uvMap": "UVMap" in mesh.uv_layers, "colorAttribute": mesh.color_attributes.get("Col") is not None}
+    back["matches"] = bool(err is not None and err <= 1e-5 * size and back["faces"] == {"bark": n_bark, "leaves": n_leaf}
+                           and back["materialSlots"] == [m.name for m in mats] and back["uvMap"]
+                           and back["colorAttribute"])
+    if not back["matches"]:
+        raise MifOpError("build_tree made '%s' and the mesh read back differs from what was built: %s (built %d "
+                         "vertices, %d bark and %d leaf faces, slots %s). The tree WAS created."
+                         % (obj.name, back, len(verts), n_bark, n_leaf, [m.name for m in mats]))
+    return back
 
 
 OPS = {
