@@ -10,7 +10,7 @@ MifBlender's MCP server talks to the MifBlender add-on inside a running Blender,
 ## First run
 
 1. The add-on must be installed in Blender. If `bl_status` fails, tell the user to close Blender and run
-   `uvx mifblender-mcp==1.5.2 setup --no-clients` (it installs the add-on of the same version and keeps the token the server reads).
+   `uvx mifblender-mcp==1.5.3 setup --no-clients` (it installs the add-on of the same version and keeps the token the server reads).
    The plugin already connects Claude Code, so the client step is not needed.
 2. After setup, the user must restart the AI app fully: quit it, not just close the window.
    MCP servers load only when the app starts.
