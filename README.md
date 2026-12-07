@@ -33,6 +33,14 @@
 </p>
 
 <p align="center">
+  <img src="assets/readme/station_tunnel.jpg" alt="A subway station rendered in Blender: a train with MIFBLENDER on its destination sign arriving at the platform, the wall reading MifBlender Station" width="100%">
+</p>
+<p align="center">
+  <img src="assets/readme/station_interior.jpg" alt="Inside the subway car: rows of moulded single seats, grab handles and the station visible through the windows" width="100%">
+</p>
+<p align="center"><sub>A subway station and train built through MifBlender, rendered in Blender's EEVEE.</sub></p>
+
+<p align="center">
   <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.2/assets/kyouki_vs_ai3d.gif" alt="Kyouki built with MifBlender on the left, an AI image-to-3D model from the same reference on the right, both turning" width="100%">
 </p>
 <p align="center">
