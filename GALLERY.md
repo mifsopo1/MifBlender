@@ -10,61 +10,99 @@ agents as the build team. Every monster, vehicle, building and prop in it was bu
 scene with `create_mesh`; MifBlender then remeshed, unwrapped, shaded, baked, rigged, keyed, rendered and exported them.
 The monsters were modelled against concept sheets made with an AI image generator, used as reference only.
 
-Each strip below shows the final render, the wireframe and the clay view.
+All six monsters are shown as game-ready models: one hero-budget mesh of 34-36k triangles that passes MifBlender's game-ready check,
+with LODs and 4K maps, rigged to the same 35-bone skeleton and its 31 animations. Each is remade from the jam build, whose
+surface detail is baked into the new maps. Under each one, a same-camera wireframe pair shows the jam mesh beside the
+game-ready one.
 
-| Pangoliath | Rust Bucket | Frost Titan |
-|:---:|:---:|:---:|
-| <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.2/assets/jam/jam_pangoliath_roar.gif" alt="Pangoliath going from idle to a roar, rendered in Cycles"> | <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.2/assets/jam/jam_rustbucket_roar.gif" alt="The Rust Bucket mech going from idle to a roar, rendered in Cycles"> | <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.2/assets/jam/jam_frosttitan_roar.gif" alt="The Frost Titan going from idle to a roar, rendered in Cycles"> |
-
-The roars are one shared clip on one shared 35-bone skeleton, keyed pose by pose with `set_bone_pose` and `key_pose`,
-blended in from the idle on the NLA and rendered in Cycles with `render_animation`.
+### Pangoliath
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.2/assets/jam/jam_pangoliath_strip.jpg" alt="Pangoliath in final, wireframe and clay views" width="100%">
+  <img src="assets/gallery/pangoliath_game_ready.jpg" alt="Pangoliath, a scaled anteater-like monster with long claws, shaded in Cycles" width="60%">
 </p>
 
-**Pangoliath:** 248,728 triangles, 35 bones, 7 materials on one 4K baked texture set. The body is a distance-field shape,
-remeshed to quads with `remesh_mesh`. The plates, claws and their skin weights were placed in Python and built with
-`create_mesh`. The surfaces are node graphs baked to albedo, normal, ORM and emissive maps with `bake_texture_set`.
-
-A game-ready version is 34,000 triangles in one closed shell, with 6% of its faces hidden where the jam mesh hid 59%:
-voxel `remesh_mesh`, `decimate_mesh`, new UVs, weights copied over with `transfer_weights`, and the 248k detail baked
-into its normal and AO maps with `bake_texture_set`. Its LODs run 17k, 8.5k and 4k.
+**Pangoliath:** 34,000 triangles in one closed shell, game-ready check passed, LODs at 17k, 8.5k and 4k, and 4K albedo,
+normal, ORM and emissive maps. Made from the 248,728-triangle jam model of 1,660 parts with voxel `remesh_mesh` and
+`decimate_mesh`, new UVs, weights copied over with `transfer_weights`, and the plates and scales baked into the maps
+with `bake_texture_set`. 6% of its faces are hidden inside the body, where the jam mesh hid 59%.
 
 <p align="center">
-  <img src="assets/gallery/pangoliath_wire_before_after.jpg" alt="Pangoliath in wireframe from the same camera: before, 248,728 triangles in 1,660 parts; after, 34,000 triangles in one shell with baked maps" width="100%">
+  <img src="assets/gallery/pangoliath_wire_before_after.jpg" alt="Pangoliath in wireframe from the same camera: before, the jam mesh of 248,728 triangles in 1,660 parts; after, 34,000 triangles in one shell with baked maps" width="100%">
 </p>
 
+### Rust Bucket
+
 <p align="center">
-  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.2/assets/jam/jam_rustbucket_strip.jpg" alt="The Rust Bucket mech in final, wireframe and clay views" width="100%">
+  <img src="assets/gallery/rustbucket_game_ready.jpg" alt="The Rust Bucket, a scrap mech of rusted plates, drums and rams, shaded in Cycles" width="60%">
 </p>
 
-**Rust Bucket:** 268,356 triangles, 35 bones, 13 materials on one 4K baked texture set. A scrap mech of rigid plates,
-drums and rams, each part skinned whole to its bone. The chipped paint, rust and grime are node graphs baked to texture.
-
-A game-ready version is 35,138 triangles on the same UVs and maps: per bone, faces sealed inside other parts are cut
-with `delete_mesh_elements`, flat detail dissolved and the rest decimated. Its LODs run 17k, 8.4k and 4k.
+**Rust Bucket:** 35,138 triangles, game-ready check passed, LODs at 17k, 8.4k and 4k, on the jam model's own UVs and 4K
+maps. The 268,356-triangle jam mech is rigid plates skinned whole to their bones, so it was remade per bone: faces sealed
+inside other parts cut with `delete_mesh_elements`, flat detail dissolved and the rest decimated.
 
 <p align="center">
-  <img src="assets/gallery/rustbucket_wire_before_after.jpg" alt="The Rust Bucket mech in wireframe from the same camera: before, 268,356 triangles in 2,090 parts; after, 35,138 triangles that pass the game-ready check" width="100%">
+  <img src="assets/gallery/rustbucket_wire_before_after.jpg" alt="The Rust Bucket mech in wireframe from the same camera: before, the jam mesh of 268,356 triangles in 2,090 parts; after, 35,138 triangles that pass the game-ready check" width="100%">
 </p>
 
+### Frost Titan
+
 <p align="center">
-  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.2/assets/jam/jam_frosttitan_strip.jpg" alt="The Frost Titan in final, wireframe and clay views" width="100%">
+  <img src="assets/gallery/frosttitan_game_ready.jpg" alt="The Frost Titan, a shaggy grey ice beast with blue crystal armour, shaded in Cycles" width="60%">
 </p>
 
-**Frost Titan:** 244,497 triangles, 35 bones, 7 materials on one 4K baked texture set. Built the same way as Pangoliath:
-frozen fur clumps, icicles, ice armour and crystal horns placed on the body surface and built with `create_mesh`.
-
-A game-ready version is 34,000 triangles in one closed shell (the released 243,611-triangle mesh had 16,177
-separate fur cards and hid 32% of its faces; this one hides 2.6%), made the same way as Pangoliath's, with the fur and ice carried by the baked maps.
-Its LODs run 17k, 8.5k and 4k.
+**Frost Titan:** 34,000 triangles in one closed shell, game-ready check passed, LODs at 17k, 8.5k and 4k, 4K maps.
+The jam model (243,611 triangles) is 16,177 separate fur cards, icicles and crystals and hid 32% of its faces; the
+remake hides 2.6% and carries the fur and ice in its baked maps.
 
 <p align="center">
-  <img src="assets/gallery/frosttitan_wire_before_after.jpg" alt="The Frost Titan in wireframe from the same camera: before, 243,611 triangles in 16,177 parts of fur cards and crystals; after, 34,000 triangles in one shell with baked maps" width="100%">
+  <img src="assets/gallery/frosttitan_wire_before_after.jpg" alt="The Frost Titan in wireframe from the same camera: before, the jam mesh of 243,611 triangles in 16,177 parts of fur cards and crystals; after, 34,000 triangles in one shell with baked maps" width="100%">
+</p>
+
+### Sonic Surge
+
+<p align="center">
+  <img src="assets/gallery/sonicsurge_game_ready.jpg" alt="Sonic Surge, a blue and white armoured storm robot with violet coils, shaded in Cycles" width="60%">
+</p>
+
+**Sonic Surge:** 35,909 triangles, game-ready check passed, LODs at 17.7k, 8.8k and 4.3k, on the jam model's own UVs
+and 4K maps. Remade from the 225,368-triangle jam robot of 1,146 parts the same way as the Rust Bucket: 35,047 sealed
+faces cut, flat detail dissolved, the rest decimated.
+
+<p align="center">
+  <img src="assets/gallery/sonicsurge_wire_before_after.jpg" alt="Sonic Surge in wireframe from the same camera: before, the jam mesh of 225,368 triangles in 1,146 parts; after, 35,909 triangles that pass the game-ready check" width="100%">
+</p>
+
+### Voltor
+
+<p align="center">
+  <img src="assets/gallery/voltor_game_ready.jpg" alt="Voltor, a lean blue electric monster with ringed horns, glowing lines and a long tail, shaded in Cycles" width="60%">
+</p>
+
+**Voltor:** 34,000 triangles in one closed shell, game-ready check passed, LODs at 17k, 8.5k and 4k, 4K maps. Remade from
+the 228,626-triangle jam model of 109 parts; the horns, fingers and tail tip keep their shape, and the glowing lines are
+baked into the emissive map.
+
+<p align="center">
+  <img src="assets/gallery/voltor_wire_before_after.jpg" alt="Voltor in wireframe from the same camera: before, the jam mesh of 228,626 triangles in 109 parts; after, 34,000 triangles in one shell with baked maps" width="100%">
+</p>
+
+### Magmahemoth
+
+<p align="center">
+  <img src="assets/gallery/magmahemoth_game_ready.jpg" alt="Magmahemoth, a hulking lava monster of dark rock plates over glowing orange cracks, shaded in Cycles" width="60%">
+</p>
+
+**Magmahemoth:** 34,000 triangles in one closed shell, game-ready check passed, LODs at 17k, 8.5k and 4k, 4K maps.
+Remade from the 203,214-triangle jam model of 216 parts (five of them inside out); the vents, claws and plate relief
+stay, and the lava cracks are baked into the emissive map.
+
+<p align="center">
+  <img src="assets/gallery/magmahemoth_wire_before_after.jpg" alt="Magmahemoth in wireframe from the same camera: before, the jam mesh of 203,214 triangles in 216 parts; after, 34,000 triangles in one shell with baked maps" width="100%">
 </p>
 
 ### Vehicles, buildings and a tree
+
+Each strip below shows the final render, the wireframe and the clay view.
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.2/assets/jam/jam_tank_strip.jpg" alt="A fictional battle tank in final, wireframe and clay views" width="100%">
