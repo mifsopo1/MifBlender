@@ -27,6 +27,14 @@ blended in from the idle on the NLA and rendered in Cycles with `render_animatio
 remeshed to quads with `remesh_mesh`. The plates, claws and their skin weights were placed in Python and built with
 `create_mesh`. The surfaces are node graphs baked to albedo, normal, ORM and emissive maps with `bake_texture_set`.
 
+A game-ready version is 34,000 triangles in one closed shell, with 6% of its faces hidden where the jam mesh hid 59%:
+voxel `remesh_mesh`, `decimate_mesh`, new UVs, weights copied over with `transfer_weights`, and the 248k detail baked
+into its normal and AO maps with `bake_texture_set`. Its LODs run 17k, 8.5k and 4k.
+
+<p align="center">
+  <img src="assets/gallery/pangoliath_wire_before_after.jpg" alt="Pangoliath in wireframe from the same camera: before, 248,728 triangles in 1,660 parts; after, 34,000 triangles in one shell with baked maps" width="100%">
+</p>
+
 <p align="center">
   <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.2/assets/jam/jam_rustbucket_strip.jpg" alt="The Rust Bucket mech in final, wireframe and clay views" width="100%">
 </p>
@@ -34,12 +42,27 @@ remeshed to quads with `remesh_mesh`. The plates, claws and their skin weights w
 **Rust Bucket:** 268,356 triangles, 35 bones, 13 materials on one 4K baked texture set. A scrap mech of rigid plates,
 drums and rams, each part skinned whole to its bone. The chipped paint, rust and grime are node graphs baked to texture.
 
+A game-ready version is 35,138 triangles on the same UVs and maps: per bone, faces sealed inside other parts are cut
+with `delete_mesh_elements`, flat detail dissolved and the rest decimated. Its LODs run 17k, 8.4k and 4k.
+
+<p align="center">
+  <img src="assets/gallery/rustbucket_wire_before_after.jpg" alt="The Rust Bucket mech in wireframe from the same camera: before, 268,356 triangles in 2,090 parts; after, 35,138 triangles that pass the game-ready check" width="100%">
+</p>
+
 <p align="center">
   <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.2/assets/jam/jam_frosttitan_strip.jpg" alt="The Frost Titan in final, wireframe and clay views" width="100%">
 </p>
 
 **Frost Titan:** 244,497 triangles, 35 bones, 7 materials on one 4K baked texture set. Built the same way as Pangoliath:
 frozen fur clumps, icicles, ice armour and crystal horns placed on the body surface and built with `create_mesh`.
+
+A game-ready version is 34,000 triangles in one closed shell (the released 243,611-triangle mesh had 16,177
+separate fur cards and hid 32% of its faces; this one hides 2.6%), made the same way as Pangoliath's, with the fur and ice carried by the baked maps.
+Its LODs run 17k, 8.5k and 4k.
+
+<p align="center">
+  <img src="assets/gallery/frosttitan_wire_before_after.jpg" alt="The Frost Titan in wireframe from the same camera: before, 243,611 triangles in 16,177 parts of fur cards and crystals; after, 34,000 triangles in one shell with baked maps" width="100%">
+</p>
 
 ### Vehicles, buildings and a tree
 

@@ -40,9 +40,10 @@
 </p>
 <p align="center"><sub>A subway station and train built through MifBlender, rendered in Blender's EEVEE. <a href="https://github.com/mifsopo1/MifBlender/blob/main/GALLERY.md">More in the gallery.</a></sub></p>
 
-<!-- BEFORE/AFTER SLOT (Pangoliath): the jam-remake session will supply one before/after image of the remade monster.
-     Save it as assets/readme/pangoliath_before_after.jpg and add a centred img line here with alt text saying what it
-     shows and a one-line caption. Keep it to ONE image; everything else goes in GALLERY.md. -->
+<p align="center">
+  <img src="assets/readme/pangoliath_before_after.jpg" alt="Pangoliath, a jam monster, before and after a game-ready remake from the same camera: on the left the 248,728-triangle jam mesh of 1,660 separate shells in wireframe and shaded, on the right a 34,000-triangle single shell with its detail baked into maps, shaded and in wireframe" width="100%">
+</p>
+<p align="center"><sub>A game jam monster made game-ready through MifBlender: 248,728 triangles in 1,660 shells down to 34,000 in one, with the detail baked into its maps.</sub></p>
 
 **MifBlender lets your AI assistant work inside a running Blender**, through 735 typed, checked tools. Free for any use,
 including commercial work. No account. Everything runs on your computer.
