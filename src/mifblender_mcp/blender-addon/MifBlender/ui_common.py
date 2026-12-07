@@ -440,11 +440,15 @@ def health_checks(refresh_slow=False):
     if comp or p9876:
         what = (", ".join(comp) if comp else "") + ((" · " if comp else "") + ":%d answers" % OTHER_MCP_PORT
                                                     if p9876 else "")
-        rows.append({"id": "other_mcp", "status": "warn", "text": "Another Blender MCP is running",
+        # SHORT ON PURPOSE (2026-12-05): the sidebar cuts the middle out of a long row, and "Another Blender MCP is
+        # running" showed as "Another Ble... is running" - two users read it as a second Blender open. Under ~20
+        # characters the row survives the sidebar's width; the detail names the add-on or the port.
+        rows.append({"id": "other_mcp", "status": "warn",
+                     "text": "Other MCP add-on on" if comp else "Port %d is taken" % OTHER_MCP_PORT,
                      "detail": "%s - an AI can end up working through it instead of MifBlender." % what,
                      "fix": "addons"})
     else:
-        rows.append({"id": "other_mcp", "status": "ok", "text": "No other Blender MCP found",
+        rows.append({"id": "other_mcp", "status": "ok", "text": "No other MCP add-on",
                      "detail": "No known MCP add-on enabled, nothing on :%d." % OTHER_MCP_PORT, "fix": None})
     # WILL THIS LAST PAST A RESTART (FOUND 2026-11-09): with Auto-Save Preferences off, the add-on's enabled state and
     # its settings live only until Blender quits unless they are saved (MifBlender.persist_preferences).

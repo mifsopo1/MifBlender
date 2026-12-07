@@ -86,7 +86,6 @@ def _windows_of(pid):
     from ctypes import wintypes
     u = ctypes.windll.user32
     found = []
-    proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
     def cb(hwnd, _l):
         p = wintypes.DWORD()
@@ -94,7 +93,8 @@ def _windows_of(pid):
         if p.value == pid and u.IsWindowVisible(hwnd) and u.GetWindowTextLengthW(hwnd) > 0 and not u.GetWindow(hwnd, 4):
             found.append(hwnd)
         return True
-    u.EnumWindows(proc(cb), 0)
+    from mif_roblox import launch as _L
+    _L._each_top(cb)
     return found
 
 

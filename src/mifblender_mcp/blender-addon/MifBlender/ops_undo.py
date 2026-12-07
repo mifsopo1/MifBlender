@@ -45,7 +45,7 @@ READ_ONLY_OPS = frozenset({
     "list_vertex_groups",
     "list_view_layers", "list_worlds", "camera_frustum_check", "light_exposure_meter", "material_pbr_check",
     "material_texture_audit", "material_complexity_report", "material_uv_usage", "node_group_input_usage", "mesh_quality", "mesh_stats", "object_info", "objects_overlap", "physics_info",
-    "list_view_layers", "list_worlds", "camera_frustum_check", "camera_occlusion_report", "light_exposure_meter", "light_linking_report",
+    "list_view_layers", "list_worlds", "camera_frustum_check", "camera_occlusion_report", "camera_project_points", "light_exposure_meter", "light_linking_report",
     "light_power_budget", "world_ambient_probe", "material_pbr_check",
     "material_texture_audit", "mesh_quality", "mesh_stats", "object_info", "objects_overlap", "physics_info",
     "ping", "print_overhangs", "print_wall_thickness", "ray_cast", "render_info", "render_status", "scene_info", "uv_info", "vertex_info", "world_info",

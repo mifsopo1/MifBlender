@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="350" viewBox="0 0 800 350" font-family="Arial, Helvetica, sans-serif" font-size="15" fill="#1a1a1a">
+  <title>A boolean cutter must pass all the way through</title>
+  <desc>Three cross-sections of a hollow shell and a cutter box. First: the cutter stops inside the shell, which carves a recess and leaves the cutter's back wall as new surface. Second: the cutter passes through both walls, which makes a real opening. Third: after a cut, any vertex outside the box the target had before the cut came from the cutter.</desc>
+  <rect width="800" height="350" fill="#ffffff"/>
+
+  <g font-weight="bold" font-size="16">
+    <text x="30" y="30">Stops inside</text>
+    <text x="295" y="30">Passes through</text>
+    <text x="560" y="30">The check afterward</text>
+  </g>
+
+  <!-- shell 1 -->
+  <rect x="50" y="70" width="170" height="130" fill="#efefef" stroke="#1a1a1a" stroke-width="1.5"/>
+  <rect x="64" y="84" width="142" height="102" fill="#ffffff" stroke="#1a1a1a" stroke-width="1.5"/>
+  <rect x="20" y="110" width="110" height="50" fill="none" stroke="#777777" stroke-width="1.5" stroke-dasharray="6 4"/>
+  <path d="M130 110V160" stroke="#c2410c" stroke-width="4"/>
+  <text x="30" y="226" font-size="13">The cutter ends inside the shell.</text>
+  <text x="30" y="244" font-size="13" font-weight="bold" fill="#c2410c">Its back wall stays, as new</text>
+  <text x="30" y="262" font-size="13" font-weight="bold" fill="#c2410c">surface in the target's material.</text>
+
+  <!-- shell 2 -->
+  <rect x="315" y="70" width="170" height="130" fill="#efefef" stroke="#1a1a1a" stroke-width="1.5"/>
+  <rect x="329" y="84" width="142" height="102" fill="#ffffff" stroke="#1a1a1a" stroke-width="1.5"/>
+  <rect x="285" y="110" width="230" height="50" fill="#ffffff" stroke="#777777" stroke-width="1.5" stroke-dasharray="6 4"/>
+  <text x="295" y="226" font-size="13">The cutter spans past the target</text>
+  <text x="295" y="244" font-size="13">on both sides. Both of its end</text>
+  <text x="295" y="262" font-size="13">faces land outside. A real hole.</text>
+
+  <!-- check -->
+  <rect x="590" y="70" width="150" height="130" fill="none" stroke="#1a1a1a" stroke-width="1.5" stroke-dasharray="3 3"/>
+  <rect x="604" y="84" width="122" height="102" fill="#efefef" stroke="#1a1a1a" stroke-width="1.5"/>
+  <circle cx="574" cy="118" r="5" fill="#c2410c"/>
+  <circle cx="574" cy="152" r="5" fill="#c2410c"/>
+  <text x="560" y="226" font-size="13">Read the target's box before</text>
+  <text x="560" y="244" font-size="13">the cut. A difference can only</text>
+  <text x="560" y="262" font-size="13">remove material, so a vertex</text>
+  <text x="560" y="280" font-size="13" font-weight="bold" fill="#c2410c">outside that box is cutter debris.</text>
+
+  <text x="30" y="322" font-size="13" fill="#555555">Both failures answer ok with a sensible face count. Neither is found by looking at the reply.</text>
+</svg>

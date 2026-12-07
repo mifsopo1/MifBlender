@@ -9,8 +9,8 @@ catalog is one class per line, so the git diff after an update is the list of wh
     python tools/mcp-server/mif_roblox/gen_catalog.py --dump API-Dump.json --counts-only
     python tools/mcp-server/mif_roblox/gen_catalog.py --dump API-Dump.json --write-fixture OUT --fixture-classes Part,Folder
 
---studio-exe runs `RobloxStudioBeta.exe -API <temp file>` with no console window and a timeout. Whether Studio opens a
-window of its own for -API is NOT measured; run it only where a window would not matter.
+--studio-exe runs `RobloxStudioBeta.exe -API <temp file>` on a hidden desktop with a timeout:
+-API shows Studio's splash for about 2 s, and that window never reaches the person's screen.
 
 What counts as reachable and counted is catalog.py's, so the denominator and the tools' refusals are one rule. It refuses
 to write a catalog from a dump with no classes or no members, and prints the counts the internal notes quotes.
@@ -164,14 +164,30 @@ def file_version(path):
 
 
 def run_api(exe, timeout=API_TIMEOUT):
-    """Run `exe -API <temp>` and return the dump. No console window. Measured on 0.748: Studio shows its own
-    600 x 300 splash window for about 1.6 s and exits 0 by itself in about 2 s, nothing to click; the dump it wrote had
-    the committed dump's sha256."""
+    """Run `exe -API <temp>` and return the dump. Measured on 0.748: Studio shows its own 600 x 300 splash
+    window for about 1.6 s and exits 0 by itself in about 2 s, nothing to click; the dump it wrote had the committed
+    dump's sha256. That splash is a window on the person's screen, so on Windows the run goes to a desktop that is never
+    switched to and the splash lands there; it is stopped by its own pid on a timeout."""
     out = os.path.join(tempfile.mkdtemp(prefix="mif_rbx_api_"), "API-Dump.json")
-    proc = subprocess.run([exe, "-API", out], creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=timeout,
-                          capture_output=True)
+    log = out + ".log"
+    if sys.platform == "win32":
+        sys.path.insert(0, os.path.dirname(os.path.dirname(HERE)))
+        import hidden_desktop
+        proc = hidden_desktop.start_hidden([exe, "-API", out], log_path=log)
+        try:
+            code = proc.wait(timeout)
+            if code is None:
+                proc.kill()
+                raise SystemExit("%s -API did not exit in %d s; stopped by its pid %d" % (exe, timeout, proc.pid))
+        finally:
+            proc.close()
+        err = open(log, "rb").read()[-300:] if os.path.isfile(log) else b""
+    else:
+        # window: not Windows (Studio on macOS has no hidden desktop to use); on Windows the branch above runs it hidden
+        run = subprocess.run([exe, "-API", out], timeout=timeout, capture_output=True)
+        code, err = run.returncode, (run.stderr or b"")[:300]
     if not os.path.isfile(out):
-        raise SystemExit("%s -API wrote nothing (exit %s): %s" % (exe, proc.returncode, (proc.stderr or b"")[:300]))
+        raise SystemExit("%s -API wrote nothing (exit %s): %s" % (exe, code, err))
     with open(out, encoding="utf-8") as fh:
         return json.load(fh), out
 

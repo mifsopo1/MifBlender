@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="380" viewBox="0 0 800 380" font-family="Arial, Helvetica, sans-serif" font-size="15" fill="#1a1a1a">
+  <title>What MifBlender gives you free, and what MifBridge adds</title>
+  <desc>Two columns. Left, MifBlender, free: the Blender add-on, a Blender-only tool server, every Blender tool, and file export. Right, MifBridge, paid: the Unreal Engine plugin, one server for both programs, and the hand-off tools that move models between Blender and Unreal. An arrow shows that the Blender tools in MifBridge are the same code as MifBlender.</desc>
+  <rect width="800" height="380" fill="#ffffff"/>
+
+  <rect x="30" y="30" width="350" height="290" rx="6" fill="#ffffff" stroke="#1a1a1a" stroke-width="1.5"/>
+  <rect x="420" y="30" width="350" height="290" rx="6" fill="#efefef" stroke="#1a1a1a" stroke-width="1.5"/>
+
+  <text x="205" y="62" text-anchor="middle" font-weight="bold" font-size="18">MifBlender</text>
+  <text x="205" y="84" text-anchor="middle" font-weight="bold" fill="#c2410c">free</text>
+  <text x="595" y="62" text-anchor="middle" font-weight="bold" font-size="18">MifBridge</text>
+  <text x="595" y="84" text-anchor="middle" font-weight="bold">paid; includes the Blender tools</text>
+
+  <g font-size="14">
+    <text x="50" y="122">The Blender add-on</text>
+    <text x="50" y="142" font-size="13" fill="#555555">listens inside Blender, on your machine only</text>
+    <text x="50" y="174">A Blender-only tool server</text>
+    <text x="50" y="194" font-size="13" fill="#555555">what your agent app starts</text>
+    <text x="50" y="226">Every Blender tool in this book</text>
+    <text x="50" y="246" font-size="13" fill="#555555">Chapters 4 to 12, and file export in Chapter 13</text>
+    <text x="50" y="278">The script tool, for Blender</text>
+    <text x="50" y="298" font-size="13" fill="#555555">on by default; you can switch it off</text>
+
+    <text x="440" y="122">The Unreal Engine plugin</text>
+    <text x="440" y="142" font-size="13" fill="#555555">the same method, in Unreal Editor</text>
+    <text x="440" y="174">One server for both programs</text>
+    <text x="440" y="194" font-size="13" fill="#555555">one agent, two editors</text>
+    <text x="440" y="226">The hand-off tools</text>
+    <text x="440" y="246" font-size="13" fill="#555555">send a model to Unreal and check what arrived;</text>
+    <text x="440" y="264" font-size="13" fill="#555555">bring a level or a mesh back into Blender</text>
+  </g>
+
+  <text x="400" y="350" text-anchor="middle" font-size="13" fill="#555555">The Blender tools are one body of code. The free server is built from the paid one, tool for tool.</text>
+</svg>

@@ -36,6 +36,16 @@ def _w32():
     return W
 
 
+def _each_top(cb):
+    """cb(hwnd, desk) for every top-level window of the caller's desktop (desk 0) and then of every other desktop of the
+    window station (desk 1, 2, ...; MifBridge's hidden desktop, a dev tool's, is one of them, and a machine
+    can hold several): a Studio started hidden, and the play-test windows it opens, live there, and EnumWindows alone
+    never sees them. z-order is only comparable within one desk."""
+    from ctypes import wintypes
+    for hwnd, desk in _w32().top_windows():
+        cb(wintypes.HWND(hwnd), desk)
+
+
 def _processes(prefix):
     return _w32().processes(prefix)
 
@@ -54,8 +64,25 @@ def _terminate(pid):
         k.CloseHandle(ctypes.c_void_p(h))
 
 
+_HIDDEN_KEEP = []                   # hidden launches of this process: each holds its desktop handle open
+
+
+def _spawn_hidden(args):
+    """Start args on MifBridge's hidden desktop, so Studio
+    and every window it opens - its play-test servers and clients start on their parent's desktop - never reach the
+    person's screen. The process is an ordinary child, stopped by its pid like any other."""
+    tools = os.path.dirname(os.path.dirname(HERE))
+    if tools not in sys.path:
+        sys.path.insert(0, tools)
+    import hidden_desktop
+    proc = hidden_desktop.start_hidden(args)
+    _HIDDEN_KEEP.append(proc)
+    return proc
+
+
 PROCESSES = _processes
 SPAWN = subprocess.Popen
+SPAWN_HIDDEN = _spawn_hidden
 TERMINATE = _terminate
 CLOSE_WINDOWS = lambda pid: _w32().close_windows(pid)  # noqa: E731 - a hook a suite replaces
 MINIMIZE_WINDOWS = lambda pid: _w32().minimize_windows(pid)  # noqa: E731
@@ -65,20 +92,22 @@ IS_ALIVE = lambda pid: _w32().is_alive(pid)  # noqa: E731
 def _lower_windows(pid):
     """Put every visible top-level window of pid at the bottom of the z-order without activating it (SetWindowPos
     HWND_BOTTOM, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE), restoring a minimized one without activation first
-    (SW_SHOWNOACTIVATE): it renders, behind the person's windows, and takes no focus. Returns how many. Closes nothing."""
+    (SW_SHOWNOACTIVATE): it renders, behind the person's windows, and takes no focus. Returns how many. Closes nothing.
+    Only the caller's own desktop: a window on another desktop (a Studio started hidden, and its test windows) never
+    reaches the person's screen, and lowering it there deactivates it - a lowered hidden client never showed a
+    ProximityPrompt (measured 2026-12-05, see mifbridge_uefn_win32.minimize_windows), so it is left as Studio opened it."""
     import ctypes
     from ctypes import wintypes
     user32 = ctypes.WinDLL("user32")
     hits = []
-    proto = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
-    def cb(hwnd, _lp):
+    def cb(hwnd, desk):
         owner = wintypes.DWORD()
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
-        if owner.value == pid and user32.IsWindowVisible(hwnd):
+        if desk == 0 and owner.value == pid and user32.IsWindowVisible(hwnd):
             hits.append(hwnd)
         return True
-    user32.EnumWindows(proto(cb), 0)
+    _each_top(cb)
     for h in hits:
         if user32.IsIconic(h):
             user32.ShowWindow(h, 4)                       # SW_SHOWNOACTIVATE
@@ -113,7 +142,6 @@ def _window_state(pid):
     user32 = _user32()
     fg = user32.GetForegroundWindow()
     hits = []
-    proto = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
     def cb(hwnd, _lp):
         owner = wintypes.DWORD()
@@ -121,7 +149,7 @@ def _window_state(pid):
         if owner.value == pid and user32.IsWindowVisible(hwnd):
             hits.append(hwnd)
         return True
-    user32.EnumWindows(proto(cb), 0)
+    _each_top(cb)
     return {"windows": len(hits), "iconic": any(bool(user32.IsIconic(h)) for h in hits),
             "foreground": bool(fg) and any(h == fg for h in hits)}
 
@@ -138,7 +166,6 @@ def _capture_window(pid):
     from ctypes import wintypes
     user32 = ctypes.WinDLL("user32")
     wins = []
-    proto = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
     def cb(hwnd, _lp):
         owner = wintypes.DWORD()
@@ -148,7 +175,7 @@ def _capture_window(pid):
             user32.GetWindowRect(hwnd, ctypes.byref(rc))
             wins.append(((rc.right - rc.left) * (rc.bottom - rc.top), hwnd, rc.right - rc.left, rc.bottom - rc.top))
         return True
-    user32.EnumWindows(proto(cb), 0)
+    _each_top(cb)
     if not wins:
         return None
     _area, hwnd, w, h = max(wins, key=lambda x: x[0])
@@ -216,39 +243,36 @@ def _capture_window_checked(pid):
     import ctypes
     from ctypes import wintypes
     user32 = _user32()
-    user32.EnumWindows.argtypes = [ctypes.c_void_p, wintypes.LPARAM]
     user32.PrintWindow.argtypes = [wintypes.HWND, wintypes.HDC, wintypes.UINT]
     order, mine = [], []
-    proto = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
     def owner_of(hwnd):
         o = wintypes.DWORD()
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(o))
         return o.value
 
-    def cb(hwnd, _lp):
+    def cb(hwnd, desk):
         if user32.IsWindowVisible(hwnd) and not user32.IsIconic(hwnd):
             rc = wintypes.RECT()
             user32.GetWindowRect(hwnd, ctypes.byref(rc))
-            row = (hwnd, owner_of(hwnd), (rc.left, rc.top, rc.right, rc.bottom))
-            order.append(row)                         # EnumWindows walks top-level windows from the top of the z-order
+            row = (hwnd, owner_of(hwnd), (rc.left, rc.top, rc.right, rc.bottom), desk)
+            order.append(row)                         # each desktop's windows come from the top of its z-order
             if row[1] == pid:
                 mine.append(row)
         return True
-    keep = proto(cb)
-    user32.EnumWindows(ctypes.cast(keep, ctypes.c_void_p), 0)
+    _each_top(cb)
     if not mine:
         return None
-    hwnd, _o, rc = max(mine, key=lambda r: (r[2][2] - r[2][0]) * (r[2][3] - r[2][1]))
+    hwnd, _o, rc, desk = max(mine, key=lambda r: (r[2][2] - r[2][0]) * (r[2][3] - r[2][1]))
     w, h = rc[2] - rc[0], rc[3] - rc[1]
     if w <= 0 or h <= 0:
         return None
     studios = {p_ for p_, _s in running()}
     covered = []
-    for hw, ow, r in order:
+    for hw, ow, r, dk in order:
         if hw == hwnd:
             break
-        if ow != pid and r[0] < rc[2] and r[2] > rc[0] and r[1] < rc[3] and r[3] > rc[1]:
+        if dk == desk and ow != pid and r[0] < rc[2] and r[2] > rc[0] and r[1] < rc[3] and r[3] > rc[1]:
             covered.append({"pid": ow, "studio": ow in studios, "rect": list(r)})
     before = owner_of(hwnd)
     printed = {"ok": None}
@@ -312,7 +336,7 @@ def _child_rects(pid):
             user32.GetWindowRect(hwnd, ctypes.byref(rc))
             tops.append(((rc.right - rc.left) * (rc.bottom - rc.top), hwnd, rc.left, rc.top))
         return True
-    user32.EnumWindows(proto(cb), 0)
+    _each_top(cb)
     if not tops:
         return []
     _a, top, ox, oy = max(tops, key=lambda x: x[0])
@@ -793,10 +817,11 @@ RecordLock = _RecordLock    # public: the coverage record (domain_release) holds
 PENDING_SECONDS = 60.0  # a launch's provisional record holds this long, or until its Studio pid is found
 
 
-def launch(exe, place, settle=8.0, port=None):
+def launch(exe, place, settle=8.0, port=None, hidden=False):
     """Start Studio on place and record every Studio process that started after the call (Studio may hand off to a
     second process; the record holds what the table shows). A provisional record is written BEFORE the spawn, so from
-    the first instant every lane's play-probe cleanup knows a Studio is starting here and leaves it alone."""
+    the first instant every lane's play-probe cleanup knows a Studio is starting here and leaves it alone. hidden: on
+    MifBridge's hidden desktop (SPAWN_HIDDEN), for test runs that must keep every Studio window off the screen."""
     before = {pid for pid, _s in running()}
     t0 = time.time()
     port = int(port) if port is not None else D.DEFAULT_PORT
@@ -806,9 +831,12 @@ def launch(exe, place, settle=8.0, port=None):
                                            "lanePid": os.getpid(), "at": time.strftime("%Y-%m-%dT%H:%M:%S")}])
     args = [exe, "-task", "EditFile", "-localPlaceFile", place]
     try:
-        # window: Roblox Studio is a GUI application the person asked to have launched; its window is the point.
-        proc = SPAWN(args, creationflags=getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
-                     close_fds=True)
+        if hidden:
+            proc = SPAWN_HIDDEN(args)
+        else:
+            # window: Roblox Studio is a GUI application the person asked to have launched; its window is the point.
+            proc = SPAWN(args, creationflags=getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+                         close_fds=True)
     except OSError:
         with _RecordLock():
             _write_records([r for r in _read_records() if r.get("pending") != token])
@@ -834,7 +862,8 @@ def launch(exe, place, settle=8.0, port=None):
         time.sleep(0.25)
     unread -= {p for p, _s in found} | set(skipped)
     rows = [{"pid": pid, "start": start, "spawnedPid": getattr(proc, "pid", None), "exe": exe, "args": args[1:],
-             "place": place, "port": port, "at": time.strftime("%Y-%m-%dT%H:%M:%S")} for pid, start in found]
+             "place": place, "port": port, "at": time.strftime("%Y-%m-%dT%H:%M:%S"), "hidden": bool(hidden)}
+            for pid, start in found]
     try:
         with _RecordLock():
             rest = [r for r in _read_records() if r.get("pending") != token]
@@ -845,7 +874,7 @@ def launch(exe, place, settle=8.0, port=None):
         exc.spawnedPid, exc.studioPids = getattr(proc, "pid", None), [r["pid"] for r in rows]
         raise
     out = {"spawnedPid": getattr(proc, "pid", None), "studioPids": [r["pid"] for r in rows], "args": args[1:],
-           "place": place, "t0": t0}
+           "place": place, "t0": t0, "hidden": bool(hidden)}
     if skipped or unread:
         out["notTaken"] = ([{"pid": p, "why": w} for p, w in sorted(skipped.items())]
                            + [{"pid": p, "why": UNREAD + ": not recorded (ownership is read from it)"}
@@ -1317,7 +1346,6 @@ def _visible_titled(pid, title):
     from ctypes import wintypes
     user32 = ctypes.WinDLL("user32")
     hits = []
-    proto = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
     def cb(hwnd, _lp):
         owner = wintypes.DWORD()
@@ -1328,7 +1356,7 @@ def _visible_titled(pid, title):
             if buf.value == title:
                 hits.append(int(hwnd or 0))
         return True
-    user32.EnumWindows(proto(cb), 0)
+    _each_top(cb)
     return hits
 
 

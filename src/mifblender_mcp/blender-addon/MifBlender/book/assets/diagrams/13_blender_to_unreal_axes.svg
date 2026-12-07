@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="320" viewBox="0 0 800 320" font-family="Arial, Helvetica, sans-serif" font-size="15" fill="#1a1a1a">
+  <title>Where a Blender point lands in Unreal</title>
+  <desc>Two sets of axes seen from above. In Blender, X points right and Y points away. After the FBX import in Unreal, X keeps its direction, Y is negated, Z is unchanged, and one meter becomes one hundred units. A point at 2, 3, 1 meters lands at 200, minus 300, 100 units.</desc>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#1a1a1a"/></marker>
+    <marker id="b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#c2410c"/></marker>
+  </defs>
+  <rect width="800" height="320" fill="#ffffff"/>
+
+  <text x="170" y="30" text-anchor="middle" font-weight="bold" font-size="17">Blender, from above</text>
+  <text x="630" y="30" text-anchor="middle" font-weight="bold" font-size="17">Unreal, from above</text>
+
+  <g fill="none" stroke="#1a1a1a" stroke-width="2">
+    <path d="M100 200H250" marker-end="url(#a)"/>
+    <path d="M100 200V60" marker-end="url(#a)"/>
+    <path d="M560 130H710" marker-end="url(#a)"/>
+  </g>
+  <path d="M560 130V250" fill="none" stroke="#c2410c" stroke-width="3" marker-end="url(#b)"/>
+  <g font-weight="bold">
+    <text x="258" y="205">+X</text>
+    <text x="88" y="52">+Y</text>
+    <text x="718" y="135">+X</text>
+    <text x="548" y="272" fill="#c2410c">+Y</text>
+  </g>
+
+  <circle cx="180" cy="110" r="6" fill="#1a1a1a"/>
+  <text x="192" y="106" font-size="13">(2, 3, 1) m</text>
+  <circle cx="640" cy="90" r="6" fill="#1a1a1a"/>
+  <text x="652" y="86" font-size="13">(200, -300, 100) units</text>
+  <path d="M560 130V70" fill="none" stroke="#777777" stroke-width="1.5" stroke-dasharray="5 4"/>
+  <text x="552" y="66" text-anchor="end" font-size="13" fill="#555555">-Y</text>
+
+  <path d="M300 150H470" fill="none" stroke="#1a1a1a" stroke-width="1.5" marker-end="url(#a)"/>
+  <text x="385" y="140" text-anchor="middle" font-size="13">FBX export, then import</text>
+  <text x="385" y="172" text-anchor="middle" font-weight="bold">(x, y, z) m</text>
+  <text x="385" y="192" text-anchor="middle" font-weight="bold" fill="#c2410c">(100x, -100y, 100z)</text>
+
+  <text x="30" y="298" font-size="13" fill="#555555">Z is up in both. A test shape must be lopsided on every axis: a box that is the same on both sides of Y can't show the flip.</text>
+</svg>

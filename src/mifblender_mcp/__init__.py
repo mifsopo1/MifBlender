@@ -1,2 +1,2 @@
 """MifBlender: an AI assistant working inside a running Blender, through MCP."""
-__version__ = "1.5.2"
+__version__ = "1.5.3"

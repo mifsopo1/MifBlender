@@ -1,0 +1,40 @@
+{
+ "shared_words": 6178,
+ "insert_words": 8122,
+ "slots": 90,
+ "citations_applied": 0,
+ "engine": "blender",
+ "release": true,
+ "files": [
+  "00a_title_page.md",
+  "00b_disclaimer.md",
+  "00c_how_to_use_this_book.md",
+  "00d_contents.md",
+  "01_how_an_agent_drives_blender.md",
+  "02_setting_up_and_session_cost.md",
+  "03_the_rules_that_save_you.md",
+  "04_your_first_scene.md",
+  "05_modeling.md",
+  "06_materials_uvs_and_baking.md",
+  "07_rigging.md",
+  "08_animation.md",
+  "09_lights_cameras_and_the_world.md",
+  "10_geometry_nodes.md",
+  "11_physics_and_particles.md",
+  "12_rendering_and_compositing.md",
+  "13_export_and_hand_off.md",
+  "14_assets_for_a_game_you_can_only_mod.md",
+  "15_blender_versions.md",
+  "90_appendix_a_glossary.md",
+  "91_appendix_b_checklists.md",
+  "92_appendix_c_prompts.md"
+ ],
+ "figures": 17,
+ "shared_masters": [
+  "ch01_how_an_agent_drives_an_editor.md",
+  "ch02_setting_up_and_session_cost.md",
+  "ch03_the_rules_that_save_you.md"
+ ],
+ "addon_version": "1.5.3",
+ "readme": "README.md"
+}

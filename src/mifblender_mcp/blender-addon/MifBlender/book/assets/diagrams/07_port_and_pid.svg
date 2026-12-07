@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="360" viewBox="0 0 800 360" font-family="Arial, Helvetica, sans-serif" font-size="15" fill="#1a1a1a">
+  <title>A port belongs to the Blender that is listening on it</title>
+  <desc>Two agent sessions, two ports and two Blenders. Each Blender shows its process id. A third Blender that tries to take a port already in use refuses to start its server. The check before driving a port is to read the process id from the status call and compare it with the one in the add-on's panel.</desc>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#1a1a1a"/></marker>
+  </defs>
+  <rect width="800" height="360" fill="#ffffff"/>
+
+  <g font-weight="bold" text-anchor="middle" fill="#555555" font-size="13">
+    <text x="130" y="24">who calls</text>
+    <text x="400" y="24">the port</text>
+    <text x="670" y="24">who is listening</text>
+  </g>
+
+  <g fill="#ffffff" stroke="#1a1a1a" stroke-width="1.5">
+    <rect x="30" y="40" width="200" height="64" rx="6"/>
+    <rect x="30" y="130" width="200" height="64" rx="6"/>
+    <rect x="330" y="48" width="140" height="48" rx="24" fill="#efefef"/>
+    <rect x="330" y="138" width="140" height="48" rx="24" fill="#efefef"/>
+    <rect x="570" y="40" width="200" height="64" rx="6"/>
+    <rect x="570" y="130" width="200" height="64" rx="6"/>
+  </g>
+  <rect x="570" y="232" width="200" height="64" rx="6" fill="#ffffff" stroke="#c2410c" stroke-width="2.5" stroke-dasharray="7 4"/>
+
+  <g text-anchor="middle">
+    <text x="130" y="68" font-weight="bold">Your session</text>
+    <text x="130" y="88" font-size="13">the scene you care about</text>
+    <text x="130" y="158" font-weight="bold">A test session</text>
+    <text x="130" y="178" font-size="13">a scratch Blender</text>
+    <text x="400" y="77" font-weight="bold">8792</text>
+    <text x="400" y="167" font-weight="bold">its own port</text>
+    <text x="670" y="68" font-weight="bold">Blender, pid 4120</text>
+    <text x="670" y="88" font-size="13">panel: listening, pid 4120</text>
+    <text x="670" y="158" font-weight="bold">Blender, pid 9336</text>
+    <text x="670" y="178" font-size="13">panel: listening, pid 9336</text>
+    <text x="670" y="260" font-weight="bold" fill="#c2410c">A third Blender</text>
+    <text x="670" y="280" font-size="13">same port: refuses to start</text>
+  </g>
+
+  <g fill="none" stroke="#1a1a1a" stroke-width="1.5">
+    <path d="M230 72H328" marker-end="url(#a)"/>
+    <path d="M470 72H568" marker-end="url(#a)"/>
+    <path d="M230 162H328" marker-end="url(#a)"/>
+    <path d="M470 162H568" marker-end="url(#a)"/>
+  </g>
+  <path d="M570 264H400V190" fill="none" stroke="#c2410c" stroke-width="2.5" stroke-dasharray="7 4"/>
+  <text x="392" y="232" text-anchor="end" font-size="13" fill="#c2410c" font-weight="bold">the bind fails</text>
+
+  <text x="30" y="326" font-size="13" fill="#555555">Before you drive a port, read the process id in the status reply and compare it with the panel.</text>
+  <text x="30" y="344" font-size="13" fill="#555555">The process ids here are made up. Close only what you opened, by process id.</text>
+</svg>

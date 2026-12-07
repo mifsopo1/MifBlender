@@ -1,0 +1,78 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="490" viewBox="0 0 800 490" font-family="Arial, Helvetica, sans-serif" font-size="15" fill="#1a1a1a">
+  <title>One typed call, traced from the first search to the save</title>
+  <desc>A sequence diagram with three lifelines: the model, the bridge and the editor. Seven steps: find the tool, ask for its arguments, read the current state, make one change, read the result fields, read the target back, save. The read-back is drawn as a dashed accent arrow.</desc>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#1a1a1a"/></marker>
+    <marker id="g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#777777"/></marker>
+    <marker id="b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10z" fill="#c2410c"/></marker>
+  </defs>
+  <rect width="800" height="490" fill="#ffffff"/>
+
+  <!-- lifelines -->
+  <g stroke="#999999" stroke-width="1" stroke-dasharray="3 4">
+    <path d="M130 56V470"/>
+    <path d="M400 56V470"/>
+    <path d="M670 56V470"/>
+  </g>
+  <g fill="#ffffff" stroke="#1a1a1a" stroke-width="1.5">
+    <rect x="60" y="20" width="140" height="36" rx="6"/>
+    <rect x="330" y="20" width="140" height="36" rx="6" fill="#efefef"/>
+    <rect x="600" y="20" width="140" height="36" rx="6"/>
+  </g>
+  <g text-anchor="middle" font-weight="bold" font-size="16">
+    <text x="130" y="44">The model</text>
+    <text x="400" y="44">The bridge</text>
+    <text x="670" y="44">The editor</text>
+  </g>
+
+  <!-- step labels, above each arrow, in the model-to-bridge span -->
+  <g font-size="14">
+    <text x="142" y="88"><tspan font-weight="bold">1</tspan>  Find the tool: search</text>
+    <text x="142" y="138"><tspan font-weight="bold">2</tspan>  Ask for its arguments</text>
+    <text x="142" y="188"><tspan font-weight="bold">3</tspan>  Read the current state</text>
+    <text x="142" y="262"><tspan font-weight="bold">4</tspan>  Make one change</text>
+    <text x="142" y="312"><tspan font-weight="bold">5</tspan>  Read all the result fields</text>
+    <text x="142" y="362" fill="#c2410c" font-weight="bold">6  Read the target back</text>
+    <text x="142" y="436"><tspan font-weight="bold">7</tspan>  Save</text>
+  </g>
+  <g font-size="13" fill="#555555">
+    <text x="412" y="188">read the property</text>
+    <text x="412" y="228">the value before</text>
+    <text x="412" y="262">a type-checked write</text>
+    <text x="412" y="312">ok, error, outcome, modified</text>
+    <text x="412" y="362">a separate read</text>
+    <text x="412" y="402">the value after</text>
+    <text x="412" y="436">now it is on disk</text>
+  </g>
+
+  <!-- forward calls -->
+  <g fill="none" stroke="#1a1a1a" stroke-width="1.5">
+    <path d="M130 96H398" marker-end="url(#a)"/>
+    <path d="M130 146H398" marker-end="url(#a)"/>
+    <path d="M130 196H668" marker-end="url(#a)"/>
+    <path d="M130 270H668" marker-end="url(#a)"/>
+    <path d="M130 444H668" marker-end="url(#a)"/>
+  </g>
+  <!-- replies -->
+  <g fill="none" stroke="#777777" stroke-width="1.5">
+    <path d="M670 236H132" marker-end="url(#g)"/>
+    <path d="M670 320H132" marker-end="url(#g)"/>
+  </g>
+  <!-- the read-back -->
+  <g fill="none" stroke="#c2410c" stroke-width="2.5" stroke-dasharray="7 4">
+    <path d="M130 370H668" marker-end="url(#b)"/>
+    <path d="M670 410H132" marker-end="url(#b)"/>
+  </g>
+
+  <!-- dots where a call passes through the bridge -->
+  <g fill="#1a1a1a">
+    <circle cx="400" cy="196" r="3.5"/>
+    <circle cx="400" cy="270" r="3.5"/>
+    <circle cx="400" cy="444" r="3.5"/>
+    <circle cx="400" cy="236" r="3.5" fill="#777777"/>
+    <circle cx="400" cy="320" r="3.5" fill="#777777"/>
+    <circle cx="400" cy="370" r="3.5" fill="#c2410c"/>
+    <circle cx="400" cy="410" r="3.5" fill="#c2410c"/>
+  </g>
+</svg>

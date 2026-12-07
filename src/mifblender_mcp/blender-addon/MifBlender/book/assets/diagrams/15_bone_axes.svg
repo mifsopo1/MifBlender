@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="300" viewBox="0 0 800 300" font-family="Arial, Helvetica, sans-serif" font-size="15" fill="#1a1a1a">
+  <title>A bone's own axes</title>
+  <desc>A bone drawn from head to tail along the page. Its local Y axis runs along the bone, from head to tail. Turning about local Y only twists the bone. Turning about local X or Z bends it. A second panel shows that a new pose bone starts in quaternion mode, where Euler keys do nothing.</desc>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#1a1a1a"/></marker>
+    <marker id="b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#c2410c"/></marker>
+  </defs>
+  <rect width="800" height="300" fill="#ffffff"/>
+
+  <path d="M70 150L110 130L330 150L110 170Z" fill="#efefef" stroke="#1a1a1a" stroke-width="1.5"/>
+  <circle cx="70" cy="150" r="7" fill="#ffffff" stroke="#1a1a1a" stroke-width="1.5"/>
+  <circle cx="330" cy="150" r="5" fill="#ffffff" stroke="#1a1a1a" stroke-width="1.5"/>
+  <text x="70" y="192" text-anchor="middle" font-size="13">head</text>
+  <text x="330" y="192" text-anchor="middle" font-size="13">tail</text>
+
+  <path d="M70 150H410" fill="none" stroke="#c2410c" stroke-width="2.5" stroke-dasharray="7 4" marker-end="url(#b)"/>
+  <text x="418" y="155" font-weight="bold" fill="#c2410c">local Y</text>
+  <path d="M70 150V60" fill="none" stroke="#1a1a1a" stroke-width="1.5" marker-end="url(#a)"/>
+  <text x="80" y="62" font-weight="bold">local Z</text>
+  <path d="M70 150L22 198" fill="none" stroke="#1a1a1a" stroke-width="1.5" marker-end="url(#a)"/>
+  <text x="14" y="222" font-weight="bold">local X</text>
+
+  <g font-size="13">
+    <text x="60" y="254">Turn about local Y: the bone twists about its own length.</text>
+    <text x="60" y="274">Turn about local X or Z: the bone bends. Values you send are in this bone space.</text>
+  </g>
+
+  <rect x="520" y="50" width="250" height="150" rx="6" fill="#ffffff" stroke="#1a1a1a" stroke-width="1.5"/>
+  <text x="645" y="78" text-anchor="middle" font-weight="bold">A new pose bone</text>
+  <text x="645" y="104" text-anchor="middle" font-size="13">starts in quaternion mode.</text>
+  <text x="645" y="128" text-anchor="middle" font-size="13">An Euler key there is stored</text>
+  <text x="645" y="146" text-anchor="middle" font-size="13" font-weight="bold" fill="#c2410c">and moves nothing.</text>
+  <text x="645" y="174" text-anchor="middle" font-size="13">Key the quaternion, or set an</text>
+  <text x="645" y="190" text-anchor="middle" font-size="13">Euler mode first.</text>
+</svg>

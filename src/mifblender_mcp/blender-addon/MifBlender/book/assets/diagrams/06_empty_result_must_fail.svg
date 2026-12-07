@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="310" viewBox="0 0 800 310" font-family="Arial, Helvetica, sans-serif" font-size="15" fill="#1a1a1a">
+  <title>An empty result must fail</title>
+  <desc>Two rows. The trap: a scan finds nothing, the check asks whether all items pass, all of nothing passes, and the result is reported clean. The habit: run against known content, assert the count and the values, and fail on an empty result.</desc>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#1a1a1a"/></marker>
+  </defs>
+  <rect width="800" height="310" fill="#ffffff"/>
+
+  <text x="20" y="32" font-weight="bold" font-size="17">The trap</text>
+  <text x="20" y="182" font-weight="bold" font-size="17">The habit</text>
+
+  <g fill="#ffffff" stroke="#1a1a1a" stroke-width="1.5">
+    <rect x="20" y="46" width="220" height="76" rx="6"/>
+    <rect x="290" y="46" width="220" height="76" rx="6"/>
+    <rect x="560" y="46" width="220" height="76" rx="6" fill="#efefef" stroke-dasharray="6 4"/>
+    <rect x="20" y="196" width="220" height="76" rx="6"/>
+    <rect x="290" y="196" width="220" height="76" rx="6"/>
+  </g>
+  <rect x="560" y="196" width="220" height="76" rx="6" fill="#ffffff" stroke="#c2410c" stroke-width="2.5"/>
+
+  <g text-anchor="middle">
+    <text x="130" y="78" font-weight="bold">The scan finds 0 items</text>
+    <text x="130" y="100" font-size="13">it scanned nothing</text>
+
+    <text x="400" y="78" font-weight="bold">"Do all items pass?"</text>
+    <text x="400" y="100" font-size="13">over an empty list: true</text>
+
+    <text x="670" y="78" font-weight="bold">Reported clean</text>
+    <text x="670" y="100" font-size="13">and it proved nothing</text>
+
+    <text x="130" y="228" font-weight="bold">Run it on known content</text>
+    <text x="130" y="250" font-size="13">a known case of the bug</text>
+
+    <text x="400" y="228" font-weight="bold">Assert the value</text>
+    <text x="400" y="250" font-size="13">the count, then each item</text>
+
+    <text x="670" y="228" font-weight="bold" fill="#c2410c">Empty means FAIL</text>
+    <text x="670" y="250" font-size="13">and the output says so</text>
+  </g>
+
+  <g fill="none" stroke="#1a1a1a" stroke-width="1.5">
+    <path d="M240 84H288" marker-end="url(#a)"/>
+    <path d="M510 84H558" marker-end="url(#a)"/>
+    <path d="M240 234H288" marker-end="url(#a)"/>
+    <path d="M510 234H558" marker-end="url(#a)"/>
+  </g>
+
+  <text x="20" y="298" font-size="13" fill="#555555">The same goes for a before-and-after pair where both reads failed: nothing equals nothing.</text>
+</svg>

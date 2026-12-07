@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="330" viewBox="0 0 800 330" font-family="Arial, Helvetica, sans-serif" font-size="15" fill="#1a1a1a">
+  <title>Base mesh, evaluated mesh and instances</title>
+  <desc>Three boxes in a row. The base mesh is what you edit. The evaluated mesh is the base mesh after modifiers, shape keys and the rig, and it is what renders and exports. Instances made by geometry nodes or particles are drawn on top and are in neither mesh. Under each box is the read that sees it.</desc>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#1a1a1a"/></marker>
+  </defs>
+  <rect width="800" height="330" fill="#ffffff"/>
+
+  <g fill="#ffffff" stroke="#1a1a1a" stroke-width="1.5">
+    <rect x="30" y="40" width="210" height="110" rx="6"/>
+    <rect x="295" y="40" width="210" height="110" rx="6" fill="#efefef"/>
+  </g>
+  <rect x="560" y="40" width="210" height="110" rx="6" fill="#ffffff" stroke="#c2410c" stroke-width="2.5" stroke-dasharray="7 4"/>
+
+  <g text-anchor="middle">
+    <text x="135" y="70" font-weight="bold" font-size="17">Base mesh</text>
+    <text x="135" y="94" font-size="13">the vertices you edit</text>
+    <text x="135" y="112" font-size="13">no modifiers, no pose,</text>
+    <text x="135" y="130" font-size="13">no shape keys</text>
+    <text x="400" y="70" font-weight="bold" font-size="17">Evaluated mesh</text>
+    <text x="400" y="94" font-size="13">after modifiers, shape</text>
+    <text x="400" y="112" font-size="13">keys and the rig: what</text>
+    <text x="400" y="130" font-size="13">renders and exports</text>
+    <text x="665" y="70" font-weight="bold" font-size="17" fill="#c2410c">Instances</text>
+    <text x="665" y="94" font-size="13">copies drawn by geometry</text>
+    <text x="665" y="112" font-size="13">nodes or particles:</text>
+    <text x="665" y="130" font-size="13">in neither mesh</text>
+  </g>
+
+  <g fill="none" stroke="#1a1a1a" stroke-width="1.5">
+    <path d="M240 95H293" marker-end="url(#a)"/>
+    <path d="M505 95H558" marker-end="url(#a)"/>
+  </g>
+
+  <g font-size="13">
+    <text x="30" y="184" font-weight="bold">Reads that see it</text>
+    <text x="30" y="206">vertex and face counts;</text>
+    <text x="30" y="224">the local bounds;</text>
+    <text x="30" y="242">the mesh quality check</text>
+    <text x="295" y="184" font-weight="bold">Reads that see it</text>
+    <text x="295" y="206">the "evaluated" block of the</text>
+    <text x="295" y="224">mesh statistics; the size in</text>
+    <text x="295" y="242">the object report; a render</text>
+    <text x="560" y="184" font-weight="bold">Reads that see it</text>
+    <text x="560" y="206">the drawn-instance count in</text>
+    <text x="560" y="224">the object report; a render;</text>
+    <text x="560" y="242">nothing else</text>
+  </g>
+
+  <text x="30" y="292" font-size="13" fill="#555555">Ask which of the three a number came from before you act on it.</text>
+  <text x="30" y="310" font-size="13" fill="#555555">Converting to a mesh keeps the evaluated mesh and destroys geometry-nodes instances and particle systems.</text>
+</svg>

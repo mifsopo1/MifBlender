@@ -34,6 +34,78 @@ def available():
     return os.name == "nt"
 
 
+# a dev tool starts a program on a desktop of this window station that is never switched to, so nothing on
+# it reaches the person's screen ("MifHidden" by default; other lanes name their own). A Roblox Studio launched there for
+# a test run (rbx_launch hidden) and every play-test window it opens live on it, so a helper that looks for a pid's
+# windows walks every desktop of the window station: EnumWindows alone sees only the caller's own.
+# MEASURED 2026-12-05: a window on another desktop answers GetWindowThreadProcessId (and the rest) only while this
+# process holds a handle to that desktop - with the handle closed it read pid 0 for every one of them. So each desktop is
+# opened once and the handle kept for the life of the process (_DESKS); it also keeps that desktop from being torn down
+# under a window this process still means to read.
+DESKTOP_READOBJECTS, DESKTOP_ENUMERATE, DESKTOP_WRITEOBJECTS = 0x0001, 0x0040, 0x0080
+WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+DESKENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.LPWSTR, wintypes.LPARAM)
+_DESKS = {}                          # desktop name -> handle, opened once, never closed
+
+
+def _desk_user32():
+    u = ctypes.WinDLL("user32", use_last_error=True)
+    u.EnumWindows.argtypes = [WNDENUMPROC, wintypes.LPARAM]
+    u.EnumDesktopWindows.argtypes = [wintypes.HANDLE, WNDENUMPROC, wintypes.LPARAM]
+    u.EnumDesktopsW.argtypes = [wintypes.HANDLE, DESKENUMPROC, wintypes.LPARAM]
+    u.GetProcessWindowStation.restype = wintypes.HANDLE
+    u.GetThreadDesktop.restype = wintypes.HANDLE
+    u.GetThreadDesktop.argtypes = [wintypes.DWORD]
+    u.GetUserObjectInformationW.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+                                            ctypes.POINTER(wintypes.DWORD)]
+    u.OpenDesktopW.restype = wintypes.HANDLE
+    u.OpenDesktopW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    return u
+
+
+def other_desktops():
+    """[(name, handle)] for every desktop of this process's window station other than its own, each opened once and
+    kept (see _DESKS); one that cannot be opened is left out."""
+    if not available():
+        return []
+    u = _desk_user32()
+    names = []
+    u.EnumDesktopsW(u.GetProcessWindowStation(), DESKENUMPROC(lambda n, _l: names.append(n) or True), 0)
+    buf = ctypes.create_unicode_buffer(256)
+    u.GetUserObjectInformationW(u.GetThreadDesktop(ctypes.windll.kernel32.GetCurrentThreadId()), 2, buf, 512,
+                                ctypes.byref(wintypes.DWORD()))
+    out = []
+    for n in names:
+        if n == buf.value:
+            continue
+        if n not in _DESKS:
+            h = u.OpenDesktopW(n, 0, False, DESKTOP_READOBJECTS | DESKTOP_ENUMERATE | DESKTOP_WRITEOBJECTS)
+            if not h:
+                continue
+            _DESKS[n] = h
+        out.append((n, _DESKS[n]))
+    return out
+
+
+def top_windows():
+    """[(hwnd, desk)]: every top-level window of the caller's desktop (desk 0, in z-order, top first), then of each
+    other desktop of the window station (desk 1, 2, ... in other_desktops() order). z-order is only comparable within
+    one desk. Every desk's handle stays open, so the windows can be read and posted to afterwards. Reads only."""
+    if not available():
+        return []
+    u = _desk_user32()
+    out = []
+
+    def cb(hwnd, desk):
+        out.append((int(hwnd or 0), int(desk)))
+        return True
+    proc = WNDENUMPROC(cb)
+    u.EnumWindows(proc, 0)
+    for i, (_name, h) in enumerate(other_desktops(), 1):
+        u.EnumDesktopWindows(h, proc, i)
+    return [r for r in out if r[0]]
+
+
 def _k32():
     k = ctypes.WinDLL("kernel32", use_last_error=True)
     k.OpenProcess.restype = wintypes.HANDLE
@@ -274,7 +346,6 @@ def close_windows(pid, image=None):
     guard_close(pid, image)
     user32 = ctypes.WinDLL("user32")
     hits = []
-    proto = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
     def cb(hwnd, _lp):
         owner = wintypes.DWORD()
@@ -282,20 +353,24 @@ def close_windows(pid, image=None):
         if owner.value == pid and user32.IsWindowVisible(hwnd):
             hits.append(hwnd)
         return True
-    user32.EnumWindows(proto(cb), 0)
+    for hwnd, _desk in top_windows():
+        cb(wintypes.HWND(hwnd), 0)
     for h in hits:
         user32.PostMessageW(h, WM_CLOSE, 0, 0)
     return len(hits)
 
 
 def minimize_windows(pid):
-    """Minimize every visible, not yet minimized top-level window of pid without activating it (SW_SHOWMINNOACTIVE), so a
-    test window never takes the person's focus. Returns how many were minimized. Closes nothing."""
+    """Minimize every visible, not yet minimized top-level window of pid on the caller's own desktop without activating
+    it (SW_SHOWMINNOACTIVE), so a test window never takes the person's focus. Returns how many were minimized. Closes
+    nothing. A window on another desktop (a program started hidden) is left as it was opened: it can never reach the
+    person's screen, and minimizing it only takes away its activation - MEASURED 2026-12-05 on Studio 0.749, a play-test
+    client lowered on the hidden desktop never showed a ProximityPrompt its character stood beside (3 runs of 3), and
+    the same suite left alone passed 14 of 14."""
     if not available():
         return 0
     user32 = ctypes.WinDLL("user32")
     hits = []
-    proto = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
     def cb(hwnd, _lp):
         owner = wintypes.DWORD()
@@ -303,7 +378,9 @@ def minimize_windows(pid):
         if owner.value == pid and user32.IsWindowVisible(hwnd) and not user32.IsIconic(hwnd):
             hits.append(hwnd)
         return True
-    user32.EnumWindows(proto(cb), 0)
+    for hwnd, desk in top_windows():
+        if desk == 0:
+            cb(wintypes.HWND(hwnd), 0)
     for h in hits:
         user32.ShowWindow(h, 7)                  # SW_SHOWMINNOACTIVE
     return len(hits)

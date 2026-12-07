@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="280" viewBox="0 0 800 280" font-family="Arial, Helvetica, sans-serif" font-size="15" fill="#1a1a1a">
+  <title>The model, the bridge and Blender</title>
+  <desc>Three boxes in a row. The model proposes, the bridge checks, Blender decides, and a dashed arrow returns from Blender to the model: the model reads the answer back.</desc>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#1a1a1a"/></marker>
+    <marker id="b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10z" fill="#c2410c"/></marker>
+  </defs>
+  <rect width="800" height="280" fill="#ffffff"/>
+
+  <g fill="#ffffff" stroke="#1a1a1a" stroke-width="1.5">
+    <rect x="40" y="50" width="200" height="130" rx="6"/>
+    <rect x="300" y="50" width="200" height="130" rx="6" fill="#efefef"/>
+    <rect x="560" y="50" width="200" height="130" rx="6"/>
+  </g>
+
+  <g text-anchor="middle" font-weight="bold">
+    <text x="140" y="36">1  proposes</text>
+    <text x="400" y="36">2  checks</text>
+    <text x="660" y="36">3  decides</text>
+    <text x="140" y="80" font-size="18">The model</text>
+    <text x="400" y="80" font-size="18">The bridge</text>
+    <text x="660" y="80" font-size="18">Blender</text>
+  </g>
+
+  <g text-anchor="middle" font-size="13">
+    <text x="140" y="106">plans the steps and</text>
+    <text x="140" y="124">picks the next call;</text>
+    <text x="140" y="142">learns your project</text>
+    <text x="140" y="160">only by asking</text>
+    <text x="400" y="106">MifBlender: offers</text>
+    <text x="400" y="124">Blender actions as</text>
+    <text x="400" y="142">typed tools; logs</text>
+    <text x="400" y="160">every call</text>
+    <text x="660" y="106">Blender: the program</text>
+    <text x="660" y="124">with the add-on inside;</text>
+    <text x="660" y="142">owns the truth: objects,</text>
+    <text x="660" y="160">meshes, keys, the file</text>
+  </g>
+
+  <g fill="none" stroke="#1a1a1a" stroke-width="1.5">
+    <path d="M240 115H298" marker-end="url(#a)"/>
+    <path d="M500 115H558" marker-end="url(#a)"/>
+  </g>
+
+  <path d="M660 180V232H140V184" fill="none" stroke="#c2410c" stroke-width="2.5" stroke-dasharray="7 4" marker-end="url(#b)"/>
+  <text x="400" y="222" text-anchor="middle" font-weight="bold" fill="#c2410c">4  reads the answer back</text>
+  <text x="400" y="258" text-anchor="middle" font-size="13" fill="#555555">Most failures come from skipping this last step.</text>
+</svg>

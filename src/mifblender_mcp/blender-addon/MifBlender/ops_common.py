@@ -2223,6 +2223,10 @@ def object_info(obj, with_counts=True, children=None):
         # caller could not check a bake through the bridge at all. Read off matrix_world, at the current
         # frame.
         "worldLocationBU": rnd(list(obj.matrix_world.to_translation())),
+        # THE WHOLE WORLD MATRIX, 4 rows of 4 (2026-12-06). worldLocationBU is its last column; rotation and scale under a
+        # parent were readable nowhere, so a level hand-off skipped every parented object rather than place it from
+        # numbers that ignore the parent chain - a rigged vehicle (root > body > bogie > wheel) sent almost nothing.
+        "matrixWorld": [rnd(list(row)) for row in obj.matrix_world],
         "rotationEulerRad": rnd(obj.rotation_euler),
         # WHICH ROTATION THE OBJECT USES, and - when it is not an Euler order - the one it does use (2026-09-28, the
         # 2026-09-21 pack-rule review). rotationEulerRad is read whatever the mode, and a QUATERNION or AXIS_ANGLE object
@@ -2620,7 +2624,7 @@ def exclude_rows(rows, params, name_of=lambda r: r.get("name", "")):
     WHY THIS SHIPS WITH `limit` AND NOT AFTER IT. Every filter this add-on had was an INCLUDE, and with no cap that
     was only ergonomics: a caller got everything and filtered their own end, and could not miss a row. A cap changes
     that - the rows you did not want fill it and hide the ones you did, which is the saturation the UE side already
-    has and the backlog item says not to recreate here. So an exclusion lands with the first bound, not in a later pass.
+    has and the decision is not to recreate it here. So an exclusion lands with the first bound, not in a later pass.
 
     The add-on's own scratch convention is a Mif name prefix, so nameExcludes:["Mif"] is the common case.
     """

@@ -747,13 +747,24 @@ def _local_space_move(ref, export_set, with_modifiers):
             par = par.parent
         if par is None:
             roots.append(obj)
-    before = {o.name: o.matrix_world.copy() for o in export_set}
+    # A ROOT WITH A PARENT IS MOVED BY ITS TOP ANCESTOR (2026-12-06). inv is rigid, so moving the top of the chain carries
+    # every descendant by exactly inv - while writing the child's own matrix_world asks its basis to hold P^-1 @ inv @ W,
+    # which SHEARS whenever a parent between them has non-uniform scale under a rotation. Found sending a rigged vehicle:
+    # a bogie under a stretched body was refused although its own world matrix is a clean turn and scale.
+    movers = []
+    for obj in roots:
+        top = obj
+        while top.parent is not None:
+            top = top.parent
+        if top not in movers:
+            movers.append(top)
+    before = {o.name: o.matrix_world.copy() for o in list(export_set) + movers}
     depsgraph = bpy.context.evaluated_depsgraph_get()
     shapes = [(o, _mesh_shape(o.evaluated_get(depsgraph).data)) for o in export_set
               if with_modifiers and _shape_follows_placement(o)]
-    saved = [(o, _save_transform(o)) for o in roots]
+    saved = [(o, _save_transform(o)) for o in movers]
     try:
-        for obj in roots:
+        for obj in movers:
             obj.matrix_world = inv @ before[obj.name]
         bpy.context.view_layer.update()
         stuck = [o.name for o in export_set if not _matrix_close(o.matrix_world, inv @ before[o.name])]

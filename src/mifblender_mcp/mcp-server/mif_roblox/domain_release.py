@@ -907,6 +907,13 @@ def decline_rule_holds(cat, member, rule, rule_doc=None, evidence=None):
     return False
 
 
+def _counted(cat, member):
+    from mif_roblox import catalog as C
+    cls, _dot, name = member.partition(".")
+    owner, row = cat.find_member(cls, name)
+    return row is not None and owner == cls and C.is_counted(row)
+
+
 def declined_problems(cat, record_doc=None, path=None):
     """Why the declined list cannot be trusted, as strings: a file for another build, a rule with no reason or citation,
     a row whose rule the catalog no longer shows, and - given a record - a declined member that shows up reached (its
@@ -925,6 +932,11 @@ def declined_problems(cat, record_doc=None, path=None):
     for member, rule in sorted(doc["members"].items()):
         if rule not in rules:
             bad.append("%s: rule %r is not one of the file's rules" % (member, rule))
+        elif not _counted(cat, member):
+            # a new build can drop a member or tag it Deprecated (0.749 deprecated four SocialService members): it left
+            # the denominator, so its decline row goes with it
+            bad.append("%s: no longer a counted member of this catalog (gone, or tagged Deprecated, Hidden or "
+                       "NotScriptable): drop its row" % member)
         elif not decline_rule_holds(cat, member, rule, rules.get(rule), evidence.get(member)):
             measured = isinstance(rules.get(rule), dict) and rules[rule].get("kind") == "measured"
             bad.append("%s: %s" % (member, "a measured rule (%s) with no evidence row for it, or a citation naming no "

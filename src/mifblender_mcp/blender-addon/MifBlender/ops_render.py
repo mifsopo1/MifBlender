@@ -1307,6 +1307,11 @@ def _sc_solve_view(verts, tris, center, radius, ref, az0, el0, lenses, window, w
             if fixed_az is not None and daz:
                 continue
             az, el = best[1] + daz, max(-85.0, min(85.0, best[2] + del_))
+            # THE WINDOW HOLDS THE REFINEMENT TOO (FOUND 2026-12-06): it bounded only the coarse grid, so searchDegrees
+            # [20, 0] - a level side sheet - came back at elevation 13.1 on a near-ellipsoid head, whose silhouette
+            # barely constrains a side view's tilt, and two solved views then disagreed by 10 px at the mouth
+            if abs(az - az0) > aw + 1e-9 or abs(el - el0) > ew + 1e-9:
+                continue
             pos, rot, dist, ortho = _sc_camera(center, radius, az, el, best[3])
             px = _sc_project(verts, pos, rot, best[3], ortho, (0.0, 0.0), w, h)
             score = _sc_fit(px, tris, ref, w, h)[0]
@@ -4650,6 +4655,523 @@ def op_map_review_marks(params):
     return out
 
 
+# --------------------------------------------------------------------------------------------- warp_to_reference
+
+_WR_KEYS = ("object", "points", "views", "radius", "kernel", "symmetry", "mask", "tolerance", "shapeKey", "dryRun")
+_WR_POINT_KEYS = ("name", "vertex", "group", "point", "mark", "target", "pixel", "view", "pixels")
+_WR_VIEW_KEYS = ("name", "camera", "reference", "size")
+_WR_MAX_HANDLES = 512
+
+
+def _wr_frame(cam, sc):
+    """The camera's frame corners (camera space) as the scene's render settings make it: tr, br, bl, tl."""
+    return [Vector(c) for c in cam.data.view_frame(scene=sc)]
+
+
+def _wr_ray(view, px):
+    """World origin and unit direction of the ray through pixel px ([x, y] from the top-left, the pixel's centre)."""
+    cam, (w, h), (_tr, br, bl, tl) = view["cam"], view["size"], view["frame"]
+    u, v = (px[0] + 0.5) / w, 1.0 - (px[1] + 0.5) / h
+    loc = bl + (br - bl) * u + (tl - bl) * v
+    mw = cam.matrix_world
+    rot = mw.to_3x3()
+    if cam.data.type == "ORTHO":
+        return mw @ Vector((loc.x, loc.y, 0.0)), (rot @ Vector((0.0, 0.0, -1.0))).normalized()
+    return mw.translation.copy(), (rot @ loc).normalized()
+
+
+def _wr_project(view, p_world):
+    """Pixel [x, y] (top-left origin, pixel-index units) where a world point lands in the view, or None behind it."""
+    cam, (w, h), (_tr, br, bl, tl) = view["cam"], view["size"], view["frame"]
+    pc = cam.matrix_world.inverted() @ Vector(p_world)
+    if cam.data.type != "ORTHO":
+        if pc.z >= -1e-9:
+            return None
+        pc = pc * (bl.z / pc.z)
+    u = (pc.x - bl.x) / (br.x - bl.x)
+    v = (pc.y - bl.y) / (tl.y - bl.y)
+    return [u * w - 0.5, (1.0 - v) * h - 0.5]
+
+
+def _wr_kernel(kind, r, radius):
+    """phi(r) for the field: Wendland C2 (compact, zero beyond radius) or the 3D thin-plate (biharmonic) r."""
+    import numpy as np   # noqa: PLC0415
+    if kind == "wendland":
+        q = np.clip(r / radius, 0.0, 1.0)
+        return (1.0 - q) ** 4 * (4.0 * q + 1.0)
+    return r
+
+
+def op_warp_to_reference(params):
+    """Move a mesh so marked points land where a drawing (or a 3D target) puts them, with a smooth falloff.
+
+    THE GAP (2026-12-06; found on a realistic animal head sculpt, where a chin and mouth change asked for about ten times
+    with drawn corrections never landed): solve_camera_from_reference lines a camera up with the drawing,
+    compare_to_reference scores the silhouette and map_review_marks says which part a mark covers, but nothing moved
+    the surface to the drawing. An outside thin-plate-spline script did it by hand.
+
+    params:
+      object (str)        the mesh to move
+      points (list)       1-64 pairs. The SOURCE is one of vertex (index), group (a vertex group: every vertex in it
+                          a handle, moved by its weight so the weighted centre lands on the target), point ([x, y, z]
+                          world) or mark ({view, pixel}: the first surface of the object under that pixel). The TARGET
+                          is target ([x, y, z] world), pixel ([x, y] from the top-left) with view, or pixels
+                          ([{view, pixel}, ...] in two or more views, triangulated). A pixel in one view moves the
+                          source within the plane through it facing that camera, keeping its depth.
+      views (list)        [{name, camera, reference | size}]: a solved view (solve_camera_from_reference apply) and
+                          the picture its pixels count in, or its [w, h]
+      radius (float)      the falloff, world units (default a quarter of the object's bounding diagonal): a vertex
+                          farther than this from every handle does not move
+      kernel              "wendland" (default; compact radial basis) or "thinPlate" (3D thin-plate spline r with an
+                          affine part, faded to nothing at radius)
+      symmetry            null, "X", "Y" or "Z" (object axis): every handle off the plane gets a mirrored twin, a
+                          handle on it keeps that axis still, and the mirror pairs are measured after
+      mask (str)          a vertex group: each vertex's move scales by its weight (outside it nothing moves)
+      tolerance (float)   mm a vertex outside the falloff may move before outsideMoved.withinTolerance is false (0.01)
+      shapeKey (str)      write into this shape key (made from the basis if missing) instead of the mesh; required
+                          when the mesh has shape keys
+      dryRun (bool)       report the predicted errors and moves, change nothing
+    """
+    reject_unknown(params, _WR_KEYS, "warp_to_reference")
+    tail = "NOTHING was moved."
+    obj = get_object(take(params, "object", required=True, kind=str))
+    if obj.type != "MESH":
+        raise MifOpError("'%s' is a %s, not a MESH. %s" % (obj.name, obj.type, tail))
+    me = obj.data
+    n = len(me.vertices)
+    if n == 0:
+        raise MifOpError("'%s' has no vertices. %s" % (obj.name, tail))
+    import numpy as np   # noqa: PLC0415
+    from mathutils.kdtree import KDTree   # noqa: PLC0415
+    sc = bpy.context.scene
+    mpu = float(getattr(sc.unit_settings, "scale_length", 1.0) or 1.0)
+    mm = mpu * 1000.0
+    kernel = take(params, "kernel", default="wendland", kind=str)
+    if kernel not in ("wendland", "thinPlate"):
+        raise MifOpError("kernel is 'wendland' or 'thinPlate', got %r. %s" % (kernel, tail))
+    sym = params.get("symmetry")
+    if sym is not None and sym not in ("X", "Y", "Z"):
+        raise MifOpError("symmetry is null, 'X', 'Y' or 'Z' (an object axis), got %r. %s" % (sym, tail))
+    axis = "XYZ".index(sym) if sym else None
+    tol_mm = take_float(params, "tolerance", default=0.01)
+    if not tol_mm >= 0:
+        raise MifOpError("tolerance is mm, 0 or more. %s" % tail)
+    dry = take_bool(params, "dryRun", default=False)
+    key_name = take(params, "shapeKey", kind=str)
+    keys = me.shape_keys.key_blocks if me.shape_keys else None
+    if keys and key_name is None:
+        raise MifOpError("'%s' has shape keys (%s), so the base mesh is not what shows - pass shapeKey to write into "
+                         "one. %s" % (obj.name, ", ".join(k.name for k in keys), tail))
+    key = keys.get(key_name) if (keys and key_name) else None
+    co = np.empty(n * 3, dtype=np.float64)
+    (key.data if key is not None else me.vertices).foreach_get("co", co)
+    co = co.reshape(n, 3)
+    mw = obj.matrix_world
+    M = np.array(mw, dtype=np.float64)
+    Minv = np.array(mw.inverted(), dtype=np.float64)
+
+    def to_world(p):
+        return M[:3, :3] @ p + M[:3, 3]
+
+    def to_local(p):
+        return Minv[:3, :3] @ p + Minv[:3, 3]
+
+    lo, hi = co.min(axis=0), co.max(axis=0)
+    diag_local = float(np.linalg.norm(hi - lo)) or 1.0
+    scale = float(np.cbrt(abs(np.linalg.det(M[:3, :3])))) or 1.0       # world units per local unit (uniform part)
+    radius_w = take_float(params, "radius", default=None)
+    if radius_w is None:
+        radius_w = diag_local * scale / 4.0
+    if not radius_w > 0:
+        raise MifOpError("radius is a world distance above 0. %s" % tail)
+    radius = radius_w / scale
+
+    # ---- views
+    views = {}
+    raw_views = params.get("views") or []
+    if not isinstance(raw_views, list) or len(raw_views) > 12:
+        raise MifOpError("views is a list of up to 12 {name, camera, reference | size}. %s" % tail)
+    for i, v in enumerate(raw_views):
+        if not isinstance(v, dict):
+            raise MifOpError("views[%d] is {name, camera, reference | size}. %s" % (i, tail))
+        extra = sorted(k for k in v if k not in _WR_VIEW_KEYS)
+        if extra:
+            raise MifOpError("views[%d] takes %s; %s is not one. %s" % (i, ", ".join(_WR_VIEW_KEYS), ", ".join(extra),
+                                                                       tail))
+        name = str(v.get("name") or v.get("camera") or "view%d" % i)
+        cam = bpy.data.objects.get(str(v.get("camera") or ""))
+        if cam is None or cam.type != "CAMERA":
+            raise MifOpError("views[%d].camera %r is not a camera in the file - solve one with "
+                             "solve_camera_from_reference apply. %s" % (i, v.get("camera"), tail))
+        if v.get("size") is not None:
+            sz = finite_floats(list(v["size"]), "size")
+            if len(sz) != 2 or min(sz) < 1:
+                raise MifOpError("views[%d].size is [w, h] pixels. %s" % (i, tail))
+            w, h = int(sz[0]), int(sz[1])
+        elif isinstance(v.get("reference"), str):
+            p = bpy.path.abspath(v["reference"])
+            if not os.path.isfile(p):
+                raise MifOpError("views[%d].reference '%s' does not exist. %s" % (i, p, tail))
+            img = bpy.data.images.load(p)
+            try:
+                w, h = int(img.size[0]), int(img.size[1])
+            finally:
+                bpy.data.images.remove(img)
+        else:
+            raise MifOpError("views[%d] needs reference (the picture its pixels count in) or size [w, h]. %s"
+                             % (i, tail))
+        frame = _wr_frame(cam, sc)
+        fw, fh = (frame[1] - frame[2]).length, (frame[3] - frame[2]).length
+        if fh <= 0 or w <= 0 or h <= 0 or abs((fw / fh) / (w / float(h)) - 1.0) > 0.02:
+            raise MifOpError("view %s is %dx%d (aspect %.4f) and camera %s's frame %.4f - set the render resolution "
+                             "to the picture's aspect (solve_camera_from_reference setResolution), or its pixels land "
+                             "elsewhere. %s" % (name, w, h, w / float(h), cam.name, fw / fh if fh else 0, tail))
+        views[name] = {"name": name, "cam": cam, "size": (w, h), "frame": frame}
+
+    def view_of(label, vname):
+        if vname not in views:
+            raise MifOpError("%s names view %r; views holds %s. %s" % (label, vname, sorted(views) or "none", tail))
+        return views[vname]
+
+    def pix(label, val):
+        p = finite_floats(list(val), label) if isinstance(val, (list, tuple)) else []
+        if len(p) != 2:
+            raise MifOpError("%s is [x, y] pixels from the top-left. %s" % (label, tail))
+        return p
+
+    # ---- mask
+    weights = np.ones(n)
+    mask_name = take(params, "mask", kind=str)
+    gmap = {g.name: g.index for g in obj.vertex_groups}
+
+    def group_weights(gname, label):
+        if gname not in gmap:
+            raise MifOpError("%s %r is not a vertex group of %s (%s). %s" % (label, gname, obj.name,
+                                                                           ", ".join(sorted(gmap)) or "none", tail))
+        gi = gmap[gname]
+        wts = np.zeros(n)
+        for vtx in me.vertices:
+            for ge in vtx.groups:
+                if ge.group == gi:
+                    wts[vtx.index] = ge.weight
+        return wts
+    if mask_name is not None:
+        weights = group_weights(mask_name, "mask")
+
+    # ---- points
+    pts = params.get("points")
+    if not isinstance(pts, list) or not 1 <= len(pts) <= 64:
+        raise MifOpError("points is a list of 1-64 {vertex | group | point | mark, target | pixel+view | pixels}. %s"
+                         % tail)
+    dg = bpy.context.evaluated_depsgraph_get()
+    rows = []
+    for i, pt in enumerate(pts):
+        lab = "points[%d]" % i
+        if not isinstance(pt, dict):
+            raise MifOpError("%s is a {source, target} dict. %s" % (lab, tail))
+        extra = sorted(k for k in pt if k not in _WR_POINT_KEYS)
+        if extra:
+            raise MifOpError("%s takes %s; %s is not one. %s" % (lab, ", ".join(_WR_POINT_KEYS), ", ".join(extra),
+                                                                tail))
+        srcs = [k for k in ("vertex", "group", "point", "mark") if pt.get(k) is not None]
+        tgts = [k for k in ("target", "pixel", "pixels") if pt.get(k) is not None]
+        if len(srcs) != 1 or len(tgts) != 1:
+            raise MifOpError("%s needs exactly one source (vertex, group, point or mark) and one target (target, "
+                             "pixel with view, or pixels); it has %s and %s. %s"
+                             % (lab, srcs or "no source", tgts or "no target", tail))
+        row = {"name": str(pt.get("name") or "p%d" % i), "source": srcs[0]}
+        if srcs[0] == "vertex":
+            vi = finite_int(pt["vertex"], "vertex")
+            if not 0 <= vi < n:
+                raise MifOpError("%s vertex %d is not in 0-%d. %s" % (lab, vi, n - 1, tail))
+            row["idx"], row["w"], row["c"] = np.array([vi]), np.array([1.0]), co[vi].copy()
+        elif srcs[0] == "group":
+            gw = group_weights(str(pt["group"]), lab + " group")
+            idx = np.nonzero(gw > 0)[0]
+            if not len(idx):
+                raise MifOpError("%s group %r holds no vertex with weight. %s" % (lab, pt["group"], tail))
+            if len(idx) > _WR_MAX_HANDLES // 2:
+                raise MifOpError("%s group %r holds %d vertices; a group handle takes at most %d - pass a smaller "
+                                 "group, or a vertex or point at its centre. %s"
+                                 % (lab, pt["group"], len(idx), _WR_MAX_HANDLES // 2, tail))
+            wv = gw[idx]
+            row["idx"], row["w"] = idx, wv
+            row["c"] = (co[idx] * wv[:, None]).sum(axis=0) / wv.sum()
+        elif srcs[0] == "point":
+            p = finite_floats(list(pt["point"]), "point")
+            if len(p) != 3:
+                raise MifOpError("%s point is [x, y, z] world. %s" % (lab, tail))
+            row["idx"], row["c"] = None, to_local(np.array(p))
+        else:
+            mk = pt["mark"]
+            if not isinstance(mk, dict) or set(mk) - {"view", "pixel"}:
+                raise MifOpError("%s mark is {view, pixel}. %s" % (lab, tail))
+            vw = view_of(lab + " mark", mk.get("view"))
+            o, d = _wr_ray(vw, pix(lab + " mark.pixel", mk.get("pixel")))
+            ol, dl = mw.inverted() @ o, (mw.inverted().to_3x3() @ d).normalized()
+            hit, loc, _nrm, _fi = obj.ray_cast(ol, dl, depsgraph=dg)
+            if not hit:
+                raise MifOpError("%s mark %s in view %s misses %s. %s" % (lab, mk.get("pixel"), vw["name"],
+                                                                       obj.name, tail))
+            row["idx"], row["c"] = None, np.array(loc[:])
+        c_w = to_world(row["c"])
+        # target, world
+        if tgts[0] == "target":
+            t = finite_floats(list(pt["target"]), "target")
+            if len(t) != 3:
+                raise MifOpError("%s target is [x, y, z] world. %s" % (lab, tail))
+            row["t_w"], row["obs"] = np.array(t), []
+        else:
+            obs = ([{"view": pt.get("view"), "pixel": pt["pixel"]}] if tgts[0] == "pixel" else pt["pixels"])
+            if not isinstance(obs, list) or not obs or (tgts[0] == "pixels" and len(obs) < 2):
+                raise MifOpError("%s pixels is [{view, pixel}, ...] in two or more views (one view is pixel with "
+                                 "view). %s" % (lab, tail))
+            row["obs"] = []
+            A, b = np.zeros((3, 3)), np.zeros(3)
+            for j, ob in enumerate(obs):
+                if not isinstance(ob, dict) or set(ob) - {"view", "pixel"}:
+                    raise MifOpError("%s pixels[%d] is {view, pixel}. %s" % (lab, j, tail))
+                vw = view_of(lab, ob.get("view"))
+                px = pix(lab + " pixel", ob.get("pixel"))
+                o, d = _wr_ray(vw, px)
+                o, d = np.array(o[:]), np.array(d[:])
+                row["obs"].append((vw, px, o, d))
+                P = np.eye(3) - np.outer(d, d)
+                A += P
+                b += P @ o
+            on_sym = axis is not None and abs(row["c"][axis]) <= 1e-5 * diag_local
+            if len(obs) == 1:
+                vw, px, o, d = row["obs"][0]
+                fwd = np.array((vw["cam"].matrix_world.to_3x3() @ Vector((0.0, 0.0, -1.0)))[:])
+                cons = [(fwd, float(fwd @ c_w))]                    # the plane through the source facing the camera
+                if on_sym:
+                    nrm = Minv[axis, :3]
+                    nn = nrm / (np.linalg.norm(nrm) or 1.0)
+                    if abs(float(nn @ fwd)) > 0.999:
+                        cons = []                                   # looking along the axis: the plane sets the depth
+                    cons.append((nrm, -float(Minv[axis, 3])))
+                    row["onSymmetryPlane"] = True
+                K_ = np.zeros((3 + len(cons), 3 + len(cons)))
+                K_[:3, :3] = A
+                rhs_ = np.zeros(3 + len(cons))
+                rhs_[:3] = b
+                for ci, (nv, val) in enumerate(cons):
+                    K_[:3, 3 + ci], K_[3 + ci, :3], rhs_[3 + ci] = nv, nv, val
+                row["t_w"] = np.linalg.solve(K_, rhs_)[:3]
+            else:
+                if np.linalg.cond(A) > 1e8:
+                    raise MifOpError("%s views look along one line, so they cannot place the target in depth - use "
+                                     "views from different sides. %s" % (lab, tail))
+                if on_sym:
+                    # A POINT ON THE SYMMETRY PLANE IS TRIANGULATED ON IT (FOUND 2026-12-06): solved cameras a fraction
+                    # of a degree apart put the free answer ~1 mm off the plane, and dropping that afterwards cost
+                    # the chin a pixel in each view. The least-squares point WITH the plane as a constraint costs the
+                    # fewest pixels symmetry allows.
+                    nrm, off = Minv[axis, :3], Minv[axis, 3]
+                    K_ = np.zeros((4, 4))
+                    K_[:3, :3], K_[:3, 3], K_[3, :3] = A, nrm, nrm
+                    row["t_w"] = np.linalg.solve(K_, np.append(b, -off))[:3]
+                    row["onSymmetryPlane"] = True
+                else:
+                    row["t_w"] = np.linalg.solve(A, b)
+        row["t"] = to_local(row["t_w"])
+        row["u"] = row["t"] - row["c"]
+        rows.append(row)
+
+    # ---- handles (local): position, displacement
+    hc, hu, owner = [], [], []
+    clamped = []
+    for k, row in enumerate(rows):
+        u = row["u"].copy()
+        on_plane = axis is not None and abs(row["c"][axis]) <= 1e-5 * diag_local
+        if on_plane and abs(u[axis]) > 1e-9 * diag_local:
+            clamped.append({"point": row["name"], "axisMoveDroppedMm": round(float(u[axis]) * scale * mm, 4)})
+            u[axis] = 0.0
+            row["u"] = u
+        if row["idx"] is not None:
+            wv = row["w"]
+            gain = wv.sum() / (wv * wv).sum()
+            for vi, wt in zip(row["idx"], wv):
+                hc.append(co[vi])
+                hu.append(u * wt * gain)
+                owner.append(k)
+        else:
+            hc.append(row["c"])
+            hu.append(u)
+            owner.append(k)
+    hc, hu = np.array(hc), np.array(hu)
+    mirrored = 0
+    if axis is not None:
+        flip = np.ones(3)
+        flip[axis] = -1.0
+        mc, mu = [], []
+        for c, u in zip(hc, hu):
+            if abs(c[axis]) <= 1e-5 * diag_local:
+                continue
+            c2 = c * flip
+            if len(hc) and np.min(np.linalg.norm(hc - c2, axis=1)) <= 1e-5 * diag_local:
+                continue                                            # the caller gave this side too
+            mc.append(c2)
+            mu.append(u * flip)
+        if mc:
+            hc, hu = np.vstack([hc, mc]), np.vstack([hu, mu])
+            mirrored = len(mc)
+    if len(hc) > _WR_MAX_HANDLES:
+        raise MifOpError("%d handles (mirrored twins included) is over %d - use smaller groups. %s"
+                         % (len(hc), _WR_MAX_HANDLES, tail))
+
+    # ---- the field
+    m = len(hc)
+    rr = np.linalg.norm(hc[:, None, :] - hc[None, :, :], axis=2)
+    K = _wr_kernel(kernel, rr, radius)
+    if kernel == "thinPlate":
+        Pm = np.hstack([np.ones((m, 1)), hc])
+        A = np.zeros((m + 4, m + 4))
+        A[:m, :m], A[:m, m:], A[m:, :m] = K, Pm, Pm.T
+        rhs = np.vstack([hu, np.zeros((4, 3))])
+    else:
+        A, rhs = K + np.eye(m) * 1e-12, hu
+    try:
+        coef = np.linalg.solve(A, rhs)
+    except np.linalg.LinAlgError:
+        coef = np.linalg.lstsq(A, rhs, rcond=None)[0]
+
+    def field(X):
+        out = np.zeros_like(X)
+        dmin = np.full(len(X), np.inf)
+        for s in range(0, len(X), 8192):
+            Xs = X[s:s + 8192]
+            r = np.linalg.norm(Xs[:, None, :] - hc[None, :, :], axis=2)
+            dmin[s:s + 8192] = r.min(axis=1)
+            if kernel == "thinPlate":
+                d = _wr_kernel(kernel, r, radius) @ coef[:m] + np.hstack([np.ones((len(Xs), 1)), Xs]) @ coef[m:]
+                q = np.clip(r.min(axis=1) / radius, 0.0, 1.0)
+                d *= ((1.0 - q * q) ** 3)[:, None]                  # 1 at a handle, 0 at the radius, smooth
+            else:
+                d = _wr_kernel(kernel, r, radius) @ coef
+            out[s:s + 8192] = d
+        return out, dmin
+
+    disp, dmin = field(co)
+    disp *= weights[:, None]
+    new = co + disp
+
+    # ---- per-point error, before and after
+    vtree = None
+    report = []
+    for row in rows:
+        before_l = row["c"]
+        if row["idx"] is not None:
+            wv = row["w"]
+            after_l = (new[row["idx"]] * wv[:, None]).sum(axis=0) / wv.sum()
+        else:
+            wt = 1.0
+            if mask_name is not None:
+                if vtree is None:
+                    vtree = KDTree(n)
+                    for i_, c in enumerate(co):
+                        vtree.insert(c, i_)
+                    vtree.balance()
+                wt = float(weights[vtree.find(before_l)[1]])        # a point moves as the mask at its nearest vertex
+            after_l = before_l + field(before_l[None, :])[0][0] * wt
+        bw, aw = to_world(before_l), to_world(after_l)
+        e = {"name": row["name"], "source": row["source"], **({"triangulatedOnSymmetryPlane": True}
+                                                               if row.get("onSymmetryPlane") else {}),
+             "sourceWorld": [round(float(x), 6) for x in bw], "targetWorld": [round(float(x), 6) for x in row["t_w"]],
+             "errorMmBefore": round(float(np.linalg.norm(bw - row["t_w"])) * mm, 4),
+             "errorMmAfter": round(float(np.linalg.norm(aw - row["t_w"])) * mm, 4)}
+        if row["obs"]:
+            pv = []
+            for vw, px, _o, _d in row["obs"]:
+                pb, pa, pt_ = _wr_project(vw, bw), _wr_project(vw, aw), _wr_project(vw, row["t_w"])
+                pv.append({"view": vw["name"], "pixel": px,
+                           "targetResidualPx": round(math.hypot(pt_[0] - px[0], pt_[1] - px[1]), 3) if pt_ else None,
+                           "pxBefore": round(math.hypot(pb[0] - px[0], pb[1] - px[1]), 3) if pb else None,
+                           "pxAfter": round(math.hypot(pa[0] - px[0], pa[1] - px[1]), 3) if pa else None,
+                           "landedAt": [round(pa[0], 2), round(pa[1], 2)] if pa else None})
+            e["views"] = pv
+        report.append(e)
+
+    move = np.linalg.norm(disp, axis=1) * scale * mm
+    outside = dmin > radius
+    out_move = move[outside]
+    out_max = float(out_move.max()) if len(out_move) else 0.0
+    inside = move > 1e-9
+    res = {"object": obj.name, "kernel": kernel, "radius": round(radius_w, 6), "symmetry": sym,
+           "handles": int(m), "mirroredHandles": mirrored, "mask": mask_name, "points": report,
+           "maxErrorMmBefore": max(r["errorMmBefore"] for r in report),
+           "maxErrorMmAfter": max(r["errorMmAfter"] for r in report),
+           "moved": {"vertices": int(inside.sum()), "maxMm": round(float(move.max()), 4),
+                     "meanMm": round(float(move[inside].mean()), 4) if inside.any() else 0.0},
+           "outsideFalloff": {"vertices": int(outside.sum()), "maxMovedMm": round(out_max, 6),
+                              "toleranceMm": tol_mm, "withinTolerance": out_max <= tol_mm},
+           "mmPerUnit": mm, "dryRun": dry}
+    pxs = [v["pxAfter"] for r in report for v in r.get("views", []) if v["pxAfter"] is not None]
+    if pxs:
+        res["maxPxAfter"] = round(max(pxs), 3)
+        res["maxPxBefore"] = round(max(v["pxBefore"] for r in report for v in r.get("views", [])
+                                       if v["pxBefore"] is not None), 3)
+    resid = [(r["name"], v["view"], v["targetResidualPx"]) for r in report for v in r.get("views", [])
+             if v.get("targetResidualPx") is not None]
+    if resid:
+        worst = max(resid, key=lambda t: t[2])
+        res["maxTargetResidualPx"] = worst[2]
+        if worst[2] > 2.0:
+            res["viewsDisagree"] = (
+                "the views' rays for %s miss each other: the nearest point to them all still sits %.1f px off its "
+                "pixel in %s, so no move can land it in every view. The solved cameras disagree - re-solve them "
+                "(solve_camera_from_reference views, a level sheet with searchDegrees [a, 0]) or move it by one "
+                "view's pixel" % (worst[0], worst[2], worst[1]))
+    if clamped:
+        res["symmetryClamped"] = clamped
+        res["symmetryNote"] = ("these points sit on the symmetry plane, so their move along %s was dropped to keep the "
+                               "two sides matched" % sym)
+    # mirror pairs measured after
+    if axis is not None or n <= 200000:
+        ax = axis if axis is not None else 0
+        flip = np.ones(3)
+        flip[ax] = -1.0
+        tree = KDTree(n)
+        for i_, c in enumerate(co):
+            tree.insert(c, i_)
+        tree.balance()
+        eps = 1e-4 * diag_local
+        pairs = []
+        for i_, c in enumerate(co):
+            _p, j, dist = tree.find(c * flip)
+            if j is not None and dist <= eps:
+                pairs.append((i_, j))
+        if pairs:
+            pi = np.array(pairs)
+            err = np.linalg.norm(new[pi[:, 0]] * flip - new[pi[:, 1]], axis=1) * scale * mm
+            sym_row = {"axis": "XYZ"[ax], "pairs": len(pairs), "unmatched": n - len(pairs),
+                       "maxMirrorErrorMm": round(float(err.max()), 6)}
+            if axis is not None:
+                res["symmetryCheck"] = sym_row
+            elif len(pairs) >= 0.95 * n and float(err.max()) > 0.01:
+                res["symmetryWarning"] = ("%d of %d vertices mirror on X and this move breaks that by %.3f mm - pass "
+                                          "symmetry 'X' to keep the sides matched" % (len(pairs), n, float(err.max())))
+    if not dry:
+        flat = new.astype(np.float32).ravel()
+        if key_name is not None:
+            if key is None:
+                if not me.shape_keys:
+                    obj.shape_key_add(name="Basis", from_mix=False)
+                key = obj.shape_key_add(name=key_name, from_mix=False)
+                res["shapeKeyCreated"] = True
+            key.data.foreach_set("co", flat)
+            res["shapeKey"] = key.name
+        else:
+            me.vertices.foreach_set("co", flat)
+        me.update()
+        back = np.empty(n * 3, dtype=np.float64)
+        (key.data if key is not None else me.vertices).foreach_get("co", back)
+        res["readBackMaxErrorMm"] = round(float(np.abs(back.reshape(n, 3) - new).max()) * scale * mm, 6)
+        res["readBack"] = {"maxErrorMm": res["readBackMaxErrorMm"], "from": "shape key" if key is not None else "mesh"}
+    res["wrote"] = not dry
+    return res
+
+
 OPS = {
     "solve_camera_from_reference": op_solve_camera_from_reference,
     "set_stereo": op_set_stereo,
@@ -4658,6 +5180,7 @@ OPS = {
     "render_still": op_render_still,
     "compare_to_reference": op_compare_to_reference,
     "map_review_marks": op_map_review_marks,
+    "warp_to_reference": op_warp_to_reference,
     "render_info": op_render_info,
     "render_animation": op_render_animation,
     "render_status": op_render_status,

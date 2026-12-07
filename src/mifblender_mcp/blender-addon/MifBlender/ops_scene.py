@@ -2267,7 +2267,7 @@ def op_list_scenes(params):
 # ---------------------------------------------------------------------------
 # call_operator, list_recent_operators, enable_addon - behind Allow run_python (2026-10-05)
 # ---------------------------------------------------------------------------
-# DECIDED 2026-10-04: a generic operator call and
+# DECIDED 2026-10-04 (running a registered Blender operator by id ...): a generic operator call and
 # an add-on install both run arbitrary code, so they sit behind the run_python preference.
 
 # REFUSED BY ID: what quits or replaces the session (the server dies with it), what writes the user's files or

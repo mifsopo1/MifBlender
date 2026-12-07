@@ -497,14 +497,45 @@ def _choose_blenders(found, wanted, yes):
     if not found:
         print("No Blender was found. Run setup again with --blender <path to its executable>.")
         return [], []
+    versions = [blender_version(e) for e in found]
     print("Blender installs found:")
-    for i, e in enumerate(found, 1):
-        print("  %d. %s (%s)" % (i, e, blender_version(e) or "version unknown"))
-    reply = input("Install into which? Numbers separated by commas, 'all', or Enter for none: ").strip().lower()
+    for i, (e, v) in enumerate(zip(found, versions), 1):
+        print("  %d. %s (%s)" % (i, e, v or "version unknown"))
+    for _ in range(3):
+        try:
+            reply = input("Install into which? List numbers or versions (1,2 or 5.2), 'all', or Enter for none: ")
+        except EOFError:
+            return [], []
+        picks, problem = _parse_blender_reply(reply, found, versions)
+        if problem is None:
+            return picks, []
+        print(problem)
+    raise SystemExit("mifblender setup: no Blender chosen. Run setup again, or pass --blender <path or version>.")
+
+
+def _parse_blender_reply(reply, found, versions):
+    """Read the picker's answer as list numbers and/or version strings. Returns (exes, problem).
+
+    A version is matched on whole parts, so '5.2' picks 5.2.2 but never 5.20. Duplicates collapse. Anything that
+    names no listed Blender is a problem, never silently dropped: '5.2.2' was once read as the numbers 5, 2 and 2,
+    which installed into the second Blender twice."""
+    reply = (reply or "").strip().lower()
+    if not reply:
+        return [], None
     if reply == "all":
-        return list(found), []
-    picks = [int(x) for x in re.findall(r"\d+", reply) if 1 <= int(x) <= len(found)]
-    return [found[i - 1] for i in picks], []
+        return list(found), None
+    picks = []
+    for tok in [t for t in re.split(r"[,\s]+", reply) if t]:
+        if tok.isdigit() and 1 <= int(tok) <= len(found):
+            hits = [found[int(tok) - 1]]
+        else:
+            want = tok.lstrip("v").split(".")
+            hits = [e for e, v in zip(found, versions)
+                    if v and re.fullmatch(r"\d+(\.\d+)*", ".".join(want)) and v.split(".")[:len(want)] == want]
+        if not hits:
+            return [], ("%r is not one of the listed numbers (1-%d) or a version shown above." % (tok, len(found)))
+        picks += [h for h in hits if h not in picks]
+    return picks, None
 
 
 def parse_args(argv):

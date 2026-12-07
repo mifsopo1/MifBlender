@@ -46,3 +46,4 @@ The server reads these from the environment Claude Code starts in: `MIF_BLENDER_
 
 The free book, *Building Games With AI Agents: The MifBridge Field Manual*, covers MifBlender. It is at
 https://github.com/mifsopo1/MifBridge-Field-Manual/releases/latest and https://mifshowcase.store/docs#books.
+A copy of its text ships inside the add-on: `book/README.md` in the installed MifBlender add-on folder.

@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="360" viewBox="0 0 800 360" font-family="Arial, Helvetica, sans-serif" font-size="15" fill="#1a1a1a">
+  <title>What a mesh loses on the way out of a game editor, through Blender, and back</title>
+  <desc>A loop of three boxes: the game's mesh in the engine editor, the mesh in Blender, and the mesh imported again. Beside the loop is a list of what was measured lost on one such trip: materials, the order of material slots, collision hulls and levels of detail. The rule: match slots by name, and carry collision and levels of detail in the file or rebuild them, then count them after the import.</desc>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#1a1a1a"/></marker>
+  </defs>
+  <rect width="800" height="360" fill="#ffffff"/>
+
+  <g fill="#ffffff" stroke="#1a1a1a" stroke-width="1.5">
+    <rect x="30" y="40" width="200" height="70" rx="6"/>
+    <rect x="30" y="150" width="200" height="70" rx="6" fill="#efefef"/>
+    <rect x="30" y="260" width="200" height="70" rx="6"/>
+  </g>
+  <g text-anchor="middle">
+    <text x="130" y="70" font-weight="bold">The game's mesh</text>
+    <text x="130" y="92" font-size="13">in the engine's editor</text>
+    <text x="130" y="180" font-weight="bold">The mesh in Blender</text>
+    <text x="130" y="202" font-size="13">edited, checked</text>
+    <text x="130" y="290" font-weight="bold">The mesh, imported again</text>
+    <text x="130" y="312" font-size="13">a new asset in the editor</text>
+  </g>
+  <g fill="none" stroke="#1a1a1a" stroke-width="1.5">
+    <path d="M130 110V148" marker-end="url(#a)"/>
+    <path d="M130 220V258" marker-end="url(#a)"/>
+  </g>
+  <text x="142" y="134" font-size="13">export to FBX</text>
+  <text x="142" y="244" font-size="13">export, then import</text>
+
+  <text x="290" y="56" font-weight="bold" font-size="17">Measured lost on one such trip</text>
+  <g font-size="14">
+    <text x="290" y="88" font-weight="bold" fill="#c2410c">Materials</text>
+    <text x="440" y="88">the import made gray placeholders</text>
+    <text x="290" y="118" font-weight="bold" fill="#c2410c">Slot order</text>
+    <text x="440" y="118">10 slots came back as 6; 9 as 3; 10 as 5</text>
+    <text x="290" y="148" font-weight="bold" fill="#c2410c">Collision</text>
+    <text x="440" y="148">one generated hull replaced 29, 67 and 101</text>
+    <text x="290" y="178" font-weight="bold" fill="#c2410c">Levels of detail</text>
+    <text x="440" y="178">5 dropped to 1</text>
+  </g>
+
+  <text x="290" y="226" font-weight="bold" font-size="17">So</text>
+  <g font-size="14">
+    <text x="290" y="254">Match material slots by name, never by position.</text>
+    <text x="290" y="278">Carry hulls and levels of detail in the file, or rebuild them.</text>
+    <text x="290" y="302">After the import, count slots, hulls and levels. Compare with the original.</text>
+  </g>
+  <text x="290" y="336" font-size="13" fill="#555555">Nothing in the trip reported an error. Every loss was found by counting afterward.</text>
+</svg>

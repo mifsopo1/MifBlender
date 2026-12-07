@@ -11,6 +11,8 @@ rendering it. These ops answer each with numbers.
                         an orthographic camera's scale; the result is re-measured by camera_frustum_check's own measure
   camera_frustum_check  each object's place in a camera's view: inside, partial (which edges cut it), outside, behind,
                         nearer than clip start or past clip end, with its box on the frame
+  camera_project_points world points (and objects' origins and boxes) to frame position, image pixel and depth, with
+                        a ray from the camera naming the first object in the way (2026-12-05)
   light_exposure_meter  the irradiance every light and a uniform world put on a point, occlusion by ray cast, and the
                         exposure that makes an 18% grey card there read 0.18
 
@@ -256,6 +258,196 @@ def op_camera_frustum_check(params):
            "frame": {"x": [round(x0, 6), round(x1, 6)], "y": [round(y0, 6), round(y1, 6)],
                      "per": "scene unit" if ortho else "unit of depth"}}
     return out
+
+
+# --------------------------------------------------------------------------------------------- camera_project_points
+
+CAMERA_PROJECT_POINTS_PARAMS = ("camera", "points", "objects", "object", "lineOfSight", "ignore", "listLimit")
+_PROJECT_POINT_CAP = 10000      # design choice: points (given, plus each object's origin) one call projects
+
+
+def _pixel(u, v, sc):
+    """Frame position (0..1 from the bottom left) to a pixel of the image Blender writes: origin at the TOP left, as
+    an image viewer counts, at the render size resolution x percentage."""
+    w = sc.render.resolution_x * sc.render.resolution_percentage / 100.0
+    h = sc.render.resolution_y * sc.render.resolution_percentage / 100.0
+    return [round(float(u) * w, 2), round((1.0 - float(v)) * h, 2)]
+
+
+def _sight(sc, dg, cam_obj, p, depth):
+    """(visible, occludedBy, hitDistance) for a world point: a ray from the camera (from the image plane, straight
+    along the view, for an orthographic camera) to the point; the first surface hit nearer than the point blocks it.
+    The caller reports a hit on the point's own object as selfHidden, not as a blocker."""
+    m = cam_obj.matrix_world
+    fwd = (m.to_3x3() @ Vector((0.0, 0.0, -1.0))).normalized()
+    pv = Vector(p)
+    start = pv - fwd * depth if cam_obj.data.type == "ORTHO" else m.to_translation()
+    ray = pv - start
+    dist = ray.length
+    if dist < 1e-9:
+        return True, None, None
+    ray /= dist
+    tol = 1e-4 * max(1.0, dist)
+    hit, loc, _n, _i, hobj, _m = sc.ray_cast(dg, start, ray, distance=dist + tol)
+    if not hit or (loc - start).length >= dist - tol * 10.0:
+        return True, None, None
+    hname = hobj.original.name if getattr(hobj, "original", None) is not None else hobj.name
+    return False, hname, round((loc - start).length, 5)
+
+
+def op_camera_project_points(params):
+    """Where world points land in a camera's image, and whether the camera sees them: frame position, pixel, depth,
+    inFrame, and the first object standing between the camera and each point. Read-only.
+
+    params:
+      camera (str)              default the scene camera
+      points (list)             world positions [[x, y, z], ...], or [{"name": str, "point": [x, y, z]}, ...]
+      objects (list[str])       objects whose ORIGIN is projected as a point, plus each one's box on the image from its
+                                evaluated vertices (or bounding box) - camera_frustum_check's measure
+      lineOfSight (bool)        default true: cast a ray from the camera to each in-frame point
+      ignore (list[str])        objects a ray passes through (glass, a helper); a point's own object is never its
+                                blocker - a hit on it is selfHidden
+      listLimit (int)           rows listed, default 100 (the counts cover all)
+    points or objects, or both. frame is 0..1 from the bottom left (world_to_camera_view's convention); pixel is the
+    written image's, origin at the top left, at resolution x percentage. depth is along the view direction; inFrame
+    needs the point inside the frame and between clip start and clip end.
+    """
+    import numpy as np                                          # noqa: PLC0415
+    reject_unknown(params, CAMERA_PROJECT_POINTS_PARAMS, "camera_project_points")
+    tail = "NOTHING was measured."
+    cam_obj = _camera(take(params, "camera", kind=str), tail)
+    limit = take_int(params, "listLimit", default=_LIST_DEFAULT)
+    if not 1 <= limit <= 10000:
+        raise MifOpError("listLimit is 1 to 10000, not %r. %s" % (limit, tail))
+    los = take_bool(params, "lineOfSight", default=True)
+    ign_raw = take(params, "ignore", default=[])
+    ign_names = [ign_raw] if isinstance(ign_raw, str) else ign_raw
+    if not isinstance(ign_names, list) or not all(isinstance(n, str) for n in ign_names):
+        raise MifOpError("ignore is a list of object names. %s" % tail)
+    for n in ign_names:
+        if bpy.data.objects.get(n) is None:
+            raise MifOpError("ignore names '%s', and no object has that name. %s" % (n, tail))
+    ignore = set(ign_names)
+
+    rows = []                                                   # (label, world point, own object name or None)
+    raw = params.get("points")
+    if raw is not None:
+        if not isinstance(raw, list) or not raw:
+            raise MifOpError("points is a non-empty list of [x, y, z] or {name, point}. %s" % tail)
+        for i, it in enumerate(raw):
+            label = "point %d" % i
+            if isinstance(it, dict):
+                extra = set(it) - {"name", "point"}
+                if extra:
+                    raise MifOpError("points[%d] has %s; a named point is {name, point}. %s"
+                                     % (i, ", ".join(sorted(extra)), tail))
+                label = it.get("name") if isinstance(it.get("name"), str) and it.get("name") else label
+                it = it.get("point")
+            if not isinstance(it, (list, tuple)) or len(it) != 3:
+                raise MifOpError("points[%d] is [x, y, z], not %r. %s" % (i, it, tail))
+            rows.append((label, finite_floats(it, "points[%d]" % i), None))
+    objs = []
+    if params.get("objects") is not None or params.get("object") is not None:
+        objs = [o for o in _objects(params, tail) if o is not cam_obj]
+    if not rows and not objs:
+        raise MifOpError("give points or objects - there is nothing to project (an empty projection is not a "
+                         "pass). %s" % tail)
+    for o in objs:
+        rows.append((o.name, list(o.matrix_world.translation), o.name))
+    if len(rows) > _PROJECT_POINT_CAP:
+        raise MifOpError("%d points is over the %d one call projects - split the call. %s"
+                         % (len(rows), _PROJECT_POINT_CAP, tail))
+
+    bpy.context.view_layer.update()
+    sc = bpy.context.scene
+    dg = bpy.context.evaluated_depsgraph_get()
+    cam = cam_obj.data
+    pts = np.array([r[1] for r in rows], dtype=np.float64)
+    u, v, d = project(cam_obj, pts, sc)
+    out_rows, counts = [], {"inFrame": 0, "visible": 0, "occluded": 0, "selfHidden": 0, "outOfFrame": 0}
+    blockers = {}
+    for i, (label, p, own) in enumerate(rows):
+        depth = float(d[i])
+        in_frame = bool(depth > 0.0 and 0.0 <= u[i] <= 1.0 and 0.0 <= v[i] <= 1.0
+                        and cam.clip_start <= depth <= cam.clip_end)
+        row = {"name": label, "world": _r(p), "depth": round(depth, 5), "inFrame": in_frame}
+        if depth > 0.0:
+            row["frame"] = [round(float(u[i]), 5), round(float(v[i]), 5)]
+            row["pixel"] = _pixel(u[i], v[i], sc)
+        else:
+            row["frame"] = row["pixel"] = None
+            row["behindCamera"] = True
+        if own is not None:
+            row["object"] = own
+        if not in_frame:
+            counts["outOfFrame"] += 1
+        else:
+            counts["inFrame"] += 1
+            if los:
+                seen, by, hd = _sight(sc, dg, cam_obj, p, depth)
+                skipped = []
+                while not seen and by in ignore and len(skipped) < 16:
+                    # a ray passing through an ignored object: march on from just past its hit
+                    skipped.append(by)
+                    seen, by, hd = _sight_past(sc, dg, cam_obj, p, depth, hd)
+                if seen:
+                    row["visible"] = True
+                    counts["visible"] += 1
+                elif by == own:
+                    row.update({"visible": False, "selfHidden": True, "hitDistance": hd})
+                    counts["selfHidden"] += 1
+                else:
+                    row.update({"visible": False, "occludedBy": by, "hitDistance": hd})
+                    counts["occluded"] += 1
+                    blockers[by] = blockers.get(by, 0) + 1
+                if skipped:
+                    row["passedThrough"] = sorted(set(skipped))
+        out_rows.append(row)
+    boxes = []
+    for o in objs:
+        opts, how = object_points(o, dg)
+        fr = frustum_row(cam_obj, o, opts, how, sc)
+        box = {"object": o.name, "status": fr["status"], "measuredOn": how, "frameRect": fr.get("frameRect"),
+               "depthRange": fr["depthRange"]}
+        if fr.get("frameRect"):
+            x0, y0, x1, y1 = fr["frameRect"]
+            a, b = _pixel(x0, y1, sc), _pixel(x1, y0, sc)
+            box["pixelRect"] = [a[0], a[1], b[0], b[1]]     # left, top, right, bottom in image pixels
+        boxes.append(box)
+    out = {"camera": cam_obj.name, "type": cam.type, "pointsProjected": len(out_rows),
+           "lineOfSight": los, "counts": counts if los else {k: counts[k] for k in ("inFrame", "outOfFrame")},
+           "points": out_rows[:limit], "truncated": len(out_rows) > limit,
+           "imageSize": [int(sc.render.resolution_x * sc.render.resolution_percentage / 100),
+                         int(sc.render.resolution_y * sc.render.resolution_percentage / 100)],
+           "clipStart": round(cam.clip_start, 6), "clipEnd": round(cam.clip_end, 6)}
+    if los:
+        out["blockers"] = dict(sorted(blockers.items(), key=lambda kv: (-kv[1], kv[0])))
+        if ignore:
+            out["ignored"] = sorted(ignore)
+    if boxes:
+        out["objects"] = boxes
+    return out
+
+
+def _sight_past(sc, dg, cam_obj, p, depth, hit_dist):
+    """_sight continued from just past an ignored object's hit at hit_dist along the same ray."""
+    m = cam_obj.matrix_world
+    fwd = (m.to_3x3() @ Vector((0.0, 0.0, -1.0))).normalized()
+    pv = Vector(p)
+    start = pv - fwd * depth if cam_obj.data.type == "ORTHO" else m.to_translation()
+    ray = pv - start
+    dist = ray.length
+    ray /= dist
+    tol = 1e-4 * max(1.0, dist)
+    begin = start + ray * (hit_dist + tol * 10.0)
+    rest = dist - hit_dist - tol * 10.0
+    if rest <= tol * 10.0:
+        return True, None, None
+    hit, loc, _n, _i, hobj, _m = sc.ray_cast(dg, begin, ray, distance=rest + tol)
+    if not hit or (loc - begin).length >= rest - tol * 10.0:
+        return True, None, None
+    hname = hobj.original.name if getattr(hobj, "original", None) is not None else hobj.name
+    return False, hname, round((loc - start).length, 5)
 
 
 # --------------------------------------------------------------------------------------------- camera_frame_object
@@ -965,5 +1157,6 @@ def op_light_exposure_meter(params):
 OPS = {
     "camera_frame_object": op_camera_frame_object,
     "camera_frustum_check": op_camera_frustum_check,
+    "camera_project_points": op_camera_project_points,
     "light_exposure_meter": op_light_exposure_meter,
 }

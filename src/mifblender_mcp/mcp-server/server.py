@@ -81,6 +81,13 @@ class _RigSweep(TypedDict, total=False):
     steps: int
 
 
+# bl_camera_project_points' named point (ops_camlight refuses any other key by name).
+@_closed
+class _NamedPoint(TypedDict, total=False):
+    name: str
+    point: Required[list[float]]
+
+
 @_closed
 class _ClothSettle(TypedDict, total=False):     # bl_add_cloth settle (_SETTLE_KEYS, ops_physics.py)
     frames: int
@@ -8395,6 +8402,14 @@ def bl_camera_frustum_check(camera: str = None, objects: list[str] = None, list_
 
 
 @mcp.tool()
+def bl_camera_project_points(camera: str = None, points: list[list[float] | _NamedPoint] = None, objects: list[str] = None,
+                             line_of_sight: bool = None, ignore: list[str] = None, list_limit: int = None) -> dict:
+    "Say where world points land in a Blender camera's image - frame position, pixel, depth, in frame or not - and which object first stands between the camera and each. Read-only."
+    return _blender("camera_project_points", camera=camera, points=points, objects=objects, lineOfSight=line_of_sight,
+                    ignore=ignore, listLimit=list_limit)
+
+
+@mcp.tool()
 def bl_light_exposure_meter(point: list[float], normal: list[float] = None, lights: list[str] = None,
                             occlusion: bool = None, world_samples: int = None, area_samples: int = None,
                             albedo: float = None, world_render_samples: int = None) -> dict:
@@ -12158,6 +12173,16 @@ def bl_map_review_marks(image: str, camera: str, render: str = None, color: list
     "Say which Blender objects, materials and vertex groups a reviewer's coloured marks on a render cover: each marked pixel cast through the camera that made it, counted per part, with a crop of the unmarked render under the marks."
     return _blender("map_review_marks", image=image, camera=camera, render=render, color=color, tolerance=tolerance,
                     stride=stride, crop=crop, margin=margin, limit=limit)
+
+
+@mcp.tool()
+def bl_warp_to_reference(object: str, points: list, views: list = None, radius: float = None, kernel: str = None,
+                         symmetry: str = None, mask: str = None, tolerance: float = None, shape_key: str = None,
+                         dry_run: bool = None) -> dict:
+    "Move a Blender mesh so marked points land where a drawing puts them."
+    return _blender("warp_to_reference", object=object, points=points, views=views, radius=radius, kernel=kernel,
+                    symmetry=symmetry, mask=mask, tolerance=tolerance, shapeKey=shape_key, dryRun=dry_run,
+                    _timeout=600.0)
 
 
 class _MaskLayerSettings(TypedDict, total=False):  # ops_io3.op_edit_mask settings

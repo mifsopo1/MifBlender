@@ -932,7 +932,7 @@ def _preview_asset(rig, asset, compare_with, times, jmap, restore, tol=1e-3):
 
 # ---- Blender action -> keyframes. The samples arrive in Roblox joint space (what Motor6D.Transform holds). A Blender
 # armature's bone basis is not converted here: an imported Roblox rig's bones keep the joint frames only when exported
-# with Roblox's settings, and that is measured live before a tolerance goes in the internal notes.
+# with Roblox's settings, and that is measured live before a tolerance goes in the internal notes (filed as an open item).
 def _zup_to_yup(cf):
     """A CFrame expressed in Blender's Z-up axes -> Roblox's Y-up: x stays, Blender y becomes -z, z becomes y."""
     m = [[1, 0, 0], [0, 0, 1], [0, -1, 0]]   # rows: Roblox axes in Blender coordinates

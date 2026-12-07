@@ -612,6 +612,7 @@
     "bl_camera_frame_object",
     "bl_camera_frustum_check",
     "bl_camera_occlusion_report",
+    "bl_camera_project_points",
     "bl_camera_rig_orbit",
     "bl_camera_shake",
     "bl_camera_subject_framing",
@@ -1131,7 +1132,8 @@
     "bl_smooth_vertices",
     "bl_split_plates",
     "bl_subdivide_multires",
-    "bl_symmetrize_mesh"
+    "bl_symmetrize_mesh",
+    "bl_warp_to_reference"
    ],
    "requires": [
     "blender_core"
@@ -1158,21 +1160,16 @@
      ]
     },
     {
-     "rule": "Pass bl_retopo_edge_flow the whole loop - its edges, or all its vertices: a vertex's two edges across the loop are the ones not in the set, so a lone vertex has four and is skipped. Read verticesSet and skipped (pole, boundary, ringEnds) before calling the loop set.",
+     "rule": "Pass bl_retopo_edge_flow a whole loop - a lone vertex has four cross edges and is skipped; read verticesSet and skipped. Read bl_retopo_ring_report's loop ends first: nonQuad marks a triangle or n-gon in the flow, pole a 3- or 5-valence vertex.",
      "tools": [
-      "bl_retopo_edge_flow"
+      "bl_retopo_edge_flow",
+      "bl_retopo_ring_report"
      ]
     },
     {
      "rule": "bl_set_face_sets GROW takes every face sharing a vertex with the set, not only an edge: one step from a cube's top takes all four sides. FROM_NORMALS joins faces across edges up to angle (default 60), so a cube is 6 sets at 60 and 1 at 100.",
      "tools": [
       "bl_set_face_sets"
-     ]
-    },
-    {
-     "rule": "Read bl_retopo_ring_report's loop ends before a retopo pass: nonQuad ends mark a triangle or n-gon cutting the flow, pole ends the 3- and 5-valence vertices. A grid's border loops stop at its corners (valence 2, a pole); a tube's rims close.",
-     "tools": [
-      "bl_retopo_ring_report"
      ]
     },
     {
@@ -1197,6 +1194,13 @@
      "rule": "bl_retopo_quad_from_strokes takes 2 strokes as rails or 4 as the sides in order, each starting where the last ended (one drawn the other way is turned round). Read strokesReversed and cornerGaps; with object, a shared side's points weld to its vertices - 11 on a 10-quad side.",
      "tools": [
       "bl_retopo_quad_from_strokes"
+     ]
+    },
+    {
+     "rule": "Match a drawing by numbers (book: Shaping a model to a drawing): solve each view, pinned on a model sheet; score a region with bl_compare_to_reference; move points with bl_warp_to_reference; stop when maxPxAfter reaches maxTargetResidualPx. Build mouth loops before shaping.",
+     "tools": [
+      "bl_warp_to_reference",
+      "bl_compare_to_reference"
      ]
     }
    ]
