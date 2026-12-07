@@ -18,6 +18,7 @@
   <a href="https://github.com/mifsopo1/MifBlender/stargazers"><img alt="GitHub stars" src="https://img.shields.io/github/stars/mifsopo1/MifBlender?style=flat-square&labelColor=1a1038&color=7C4DEB"></a>
   <a href="https://glama.ai/mcp/servers/mifsopo1/MifBlender"><img alt="MifBlender MCP server on Glama" src="https://glama.ai/mcp/servers/mifsopo1/MifBlender/badges/score.svg"></a>
   <a href="https://mcpservers.org/servers/mifsopo1/mifblender"><img alt="Listed on mcpservers.org" src="https://mcpservers.org/badge.svg"></a>
+  <a href="https://ko-fi.com/mifsopo"><img alt="Support MifBlender on Ko-fi" src="https://img.shields.io/badge/Ko--fi-support%20the%20project-7C4DEB?style=flat-square&labelColor=1a1038&logo=kofi&logoColor=white"></a>
   <a href="https://mcprush.com/mifsopo1/mifblender-mcp"><img alt="Listed on mcprush" src="https://img.shields.io/badge/mcprush-listed-7C4DEB?style=flat-square&labelColor=1a1038"></a>
   <a href="https://lobehub.com/mcp/mifsopo1-mifblender"><img alt="LobeHub: A Premium" src="https://img.shields.io/badge/LobeHub-A%20Premium-7C4DEB?style=flat-square&labelColor=1a1038"></a>
   <a href="https://allmcps.com/mcp/mifblender?verify=28ee448f-232f-4cb8-8958-60a1aa1416da"><img alt="AllMCPs Verified" src="https://allmcps.com/api/badge/mifblender"></a>
