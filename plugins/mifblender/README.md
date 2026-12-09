@@ -10,6 +10,13 @@ Windows and macOS. Free to use.
 - The `mifblender` MCP server: `mifblender-mcp` 1.5.3 from the Python Package Index, started with
   `uv run --locked` from this folder's `pyproject.toml` and `uv.lock`. It needs [uv](https://docs.astral.sh/uv/).
 - The `use-mifblender` skill: how to check the connection and work with the tools.
+- Seven skills, one per kind of work, each with that area's tools, the checks that prove a step worked, the traps
+  the server knows for it, and the book chapter to read before the first step: `blender-modeling`,
+  `blender-materials-and-baking`, `blender-rigging`, `blender-animation`, `blender-lighting-and-rendering`,
+  `blender-physics` and `blender-export-and-hand-off`. They are generated from the server, so their tool names are
+  the server's own. Claude opens one when the work calls for it; until then only its name and a line describe it.
+- The Blender book, *AI Agents in Blender With MifBridge: A Field Manual*, as Markdown in `book/` (CC BY-NC-ND 4.0),
+  so the skills can send Claude to the right chapter.
 
 ## Set up
 

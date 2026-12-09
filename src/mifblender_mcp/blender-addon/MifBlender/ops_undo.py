@@ -35,7 +35,7 @@ from .ops_common import MifOpError, reject_unknown, take_int
 # images it loads. Everything NOT listed here pushes a step: a redundant step costs one slot of 32, a missing one
 # loses a write on the next undo.
 READ_ONLY_OPS = frozenset({
-    "audit_placement", "call_log", "retopo_ring_report", "closest_point_on_mesh", "compare_to_reference", "compositor_info", "curve_measure",
+    "audit_placement", "book", "call_log", "pick_pixel", "set_game_ready_on_build", "retopo_ring_report", "closest_point_on_mesh", "compare_to_reference", "compositor_info", "curve_measure",
     "audit_placement", "call_log", "closest_point_on_mesh", "compare_to_reference", "compositor_info", "curve_bend_check", "curve_measure",
     "describe_material", "describe_op", "evaluate_at_frame", "face_info", "file_info", "gen_status", "image_stats",
     "list_actions", "list_animation_data",

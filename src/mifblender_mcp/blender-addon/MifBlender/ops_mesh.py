@@ -1253,6 +1253,18 @@ def op_export_mesh(params):
         if not lod_groups:
             raise MifOpError("lodGroups: no exported mesh is under an Empty whose fbx_type is LodGroup - build_lod_chain "
                              "makes one. Drop lodGroups to write the meshes alone. NOTHING was written.")
+    # A VIEWPORT-HIDDEN MESH IS REFUSED BEFORE ANYTHING IS WRITTEN (1.5.4, found 2026-12-07): the FBX exporter wrote a ~40 KB
+    # file over a good one for an object with hide_viewport true, and the tangent report then raised "Object has no usable
+    # mesh data". The file is the cost, so the check comes first.
+    hidden = [o.name for o in targets if getattr(o, "hide_viewport", False)]
+    if hidden:
+        raise MifOpError("%s %s hidden in the viewport (hide_viewport true), so the exporter has no mesh to write for %s and "
+                         "would replace the file with an empty one. Show %s first - set_object_visibility hideViewport false "
+                         "- or leave %s out of 'objects'. NOTHING was written, and any file already there is untouched."
+                         % (", ".join("'%s'" % n for n in hidden[:6]) + (" and %d more" % (len(hidden) - 6)
+                                                                         if len(hidden) > 6 else ""),
+                            "is" if len(hidden) == 1 else "are", "it" if len(hidden) == 1 else "them",
+                            "it" if len(hidden) == 1 else "them", "it" if len(hidden) == 1 else "them"))
     # HULLS STAY OUT OF A UNITY FILE: its importer has no collision naming, so UCX_ and its kin arrive as visible
     # renderers with no collider (measured on 6000.0.31f1 and 6000.5.0f1, default importer settings).
     hulls_left_out = []
@@ -1501,6 +1513,20 @@ def op_export_mesh(params):
                 if copy is not None:
                     swapped.append((obj, obj.data, copy))
                     obj.data = copy
+        # A RIG WITH A KEYED ACTION AND NO NLA STRIP WROTE NO ANIMATION (found from use, 5.0.1): bake_anim_use_nla_strips
+        # is the exporter default, it bakes strips only, and an armature whose action is simply assigned has none, so the
+        # file carried 0 AnimationCurveNode and the answer was ok. Unset bakeAnimNla now follows the rig: strips when an
+        # exported armature has an unmuted one, the active action otherwise. A caller who sets it keeps what they set.
+        nla_defaulted = False
+        if args.get("bake_anim") and armatures and "bakeAnimNla" not in params:
+            has_strips = False
+            for an_ in armatures:
+                ad_ = getattr(bpy.data.objects.get(an_), "animation_data", None)
+                if ad_ and any(not t.mute and any(not st.mute for st in t.strips) for t in ad_.nla_tracks):
+                    has_strips = True
+            if not has_strips:
+                args["bake_anim_use_nla_strips"] = False
+                nla_defaulted = True
         select_only(export_set)
         if local:
             moved = _local_space_move(targets[0], export_set, bool(args.get("use_mesh_modifiers")))
@@ -1530,6 +1556,20 @@ def op_export_mesh(params):
             "console for the exporter's own error, and that the path is writable."
             % (path, exists, size))
 
+    # BAKED ANIMATION IS READ BACK FROM THE FILE: an FBX whose rig has no curves is valid and silent, so a bakeAnim answer
+    # carries what the file holds and fails when it holds none. The class name is stored as plain text in the binary file.
+    animation = None
+    if args.get("bake_anim") and armatures:
+        with open(path, "rb") as fh_:
+            blob_ = fh_.read()
+        curve_nodes = blob_.count(b"\x00\x01AnimCurveNode")
+        animation = {"curveNodes": curve_nodes, "nlaStripsBaked": bool(args.get("bake_anim_use_nla_strips")),
+                     "nlaDefaultedOff": nla_defaulted}
+        if curve_nodes == 0:
+            raise MifOpError("bakeAnim is on and the file written holds no animation curves (0 AnimationCurveNode): the "
+                             "rig has no keyed action and no unmuted NLA strip to bake. The file at %s has no clips - "
+                             "key an action or add a strip, or pass bakeAnim false. " % path)
+
     bones_written = 0
     for name in armatures:
         arm = bpy.data.objects.get(name)
@@ -1555,6 +1595,8 @@ def op_export_mesh(params):
                     for k, v in args.items()},
         "writtenHeight": written_height,
     }
+    if animation is not None:
+        out["animation"] = animation
     if profile is not None:
         out["profile"] = profile
     if unity:
@@ -3107,7 +3149,7 @@ def _bevel_applied_offset(src, geom_ref, offset, kwargs, result_key):
 _CROSSING_FACE_CAP = 250_000
 
 
-def _crossing_face_pairs(bm):
+def _crossing_face_pairs(bm, want_list=False):
     """How many pairs of faces pass through each other and share no vertex - or None above _CROSSING_FACE_CAP faces.
 
     MEASURED COST on a subdivided cube, 3.6.23 and 5.2.1: 0.02 s at 10k faces, 0.2 s at 119k and 0.5 s at 242k with the
@@ -3136,7 +3178,7 @@ def _crossing_face_pairs(bm):
             vb = corners[b] = {v.index for v in bm.faces[b].verts}
         if not va & vb:
             pairs.add(key)
-    return len(pairs)
+    return sorted(pairs) if want_list else len(pairs)
 
 
 def _mesh_shape(mesh):
@@ -6178,8 +6220,40 @@ def _uv_degenerate_report(mesh, layer_name, max_islands=20):
 _DECIMATE_KEYS = {
     "object", "name",
     "ratio", "targetTris", "targetTriangles",
-    "mode", "angleLimit", "iterations", "keepNgons", "removeLoose",
+    "mode", "angleLimit", "iterations", "keepNgons", "removeLoose", "symmetry", "symmetryAxis",
     "dryRun", "previewId", "previewTtlSeconds"}
+
+
+def _mirror_error(mesh, axis):
+    """How far the mesh is from mirrored across the object's own `axis` plane (1.5.4): for each vertex, the distance from
+    its mirror image to the nearest vertex. {mean, max} in object units, and the vertices counted."""
+    from mathutils import kdtree               # noqa: PLC0415 - Blender's own
+    n = len(mesh.vertices)
+    if n == 0:
+        return {"mean": 0.0, "max": 0.0, "vertices": 0}
+    i = "XYZ".index(axis)
+    tree = kdtree.KDTree(n)
+    for v in mesh.vertices:
+        tree.insert(v.co, v.index)
+    tree.balance()
+    total = worst = 0.0
+    for v in mesh.vertices:
+        m = v.co.copy()
+        m[i] = -m[i]
+        d = tree.find(m)[2]
+        total += d
+        worst = max(worst, d)
+    return {"mean": round(total / n, 6), "max": round(worst, 6), "vertices": n}
+
+
+def _nonmanifold_edge_count(mesh):
+    """Edges shared by more than two faces (1.5.4) - the count mesh_quality calls nonManifoldEdges."""
+    from collections import Counter     # noqa: PLC0415
+    counts = Counter()
+    for poly in mesh.polygons:
+        for key in poly.edge_keys:
+            counts[key] += 1
+    return sum(1 for n in counts.values() if n > 2)
 
 
 def op_decimate_mesh(params):
@@ -6238,11 +6312,24 @@ def op_decimate_mesh(params):
     dry_run = take_bool(params, "dryRun", default=False)
     keep_ngons = take_bool(params, "keepNgons", default=False)
     remove_loose = take_bool(params, "removeLoose", default=True)
+    # SYMMETRY (1.5.4): the Decimate modifier's own use_symmetry/symmetry_axis, so a mirror-built mesh stays mirrored
+    # (a plain collapse left vertices 5-7 cm off their mirror on a winged body). COLLAPSE only: the other two modes have
+    # no such setting.
+    symmetry = take_bool(params, "symmetry", default=False)
+    sym_axis = str(take(params, "symmetryAxis", kind=str) or "X").upper()
+    if sym_axis not in ("X", "Y", "Z"):
+        raise MifOpError("symmetryAxis is X, Y or Z (the object's own axis the mesh is mirrored across), got %r. NOTHING "
+                         "was changed." % (params.get("symmetryAxis"),))
+    if (symmetry or params.get("symmetryAxis") is not None) and mode != "COLLAPSE":
+        raise MifOpError("symmetry belongs to mode COLLAPSE: %s has no symmetry setting. NOTHING was changed." % mode)
+    if params.get("symmetryAxis") is not None and not symmetry:
+        raise MifOpError("symmetryAxis without symmetry true would be ignored; pass symmetry true. NOTHING was changed.")
     if keep_ngons and mode != "DISSOLVE":
         raise MifOpError("keepNgons is for mode DISSOLVE: %s leaves no n-gon of its own. NOTHING was changed." % mode)
 
     before = mesh_counts(obj)
     tris0 = before.get("tris", -1)
+    nm_before = _nonmanifold_edge_count(obj.data)
 
     # A PARAMETER THE MODE DOES NOT READ IS REFUSED, NOT ECHOED. Measured on 5.0.1, 2026-09-21: COLLAPSE {ratio: 0.5,
     # angleLimit: 30}, DISSOLVE {angleLimit: 10, iterations: 3} and UNSUBDIV {iterations: 1, angleLimit: 10} each ran,
@@ -6348,6 +6435,7 @@ def op_decimate_mesh(params):
             "angleLimit": angle_limit,
             "iterations": iterations,
             "unwelded": unwelded,
+            "symmetry": {"axis": sym_axis, "mirrorErrorBefore": _mirror_error(mesh, sym_axis)} if symmetry else None,
             "warnings": warnings,
             "note": "nothing was modified. Drop dryRun to apply.",
         }
@@ -6360,11 +6448,15 @@ def op_decimate_mesh(params):
     # would be a read of released RNA memory. boolean_op did exactly that and raised
     # UnicodeDecodeError from inside a plain `.name` on Blender 5.0.1 while passing on 3.6/4.2/4.4.
     mod_name = str(mod.name)
+    mirror_before = _mirror_error(mesh, sym_axis) if symmetry else None
     try:
         mod.decimate_type = mode
         # READ BACK BEFORE THE APPLY FREES THE MODIFIER: the reply reports what Blender stored, not the request.
         if mode == "COLLAPSE":
             mod.ratio = ratio
+            if symmetry:
+                mod.use_symmetry = True
+                mod.symmetry_axis = sym_axis
         elif mode == "UNSUBDIV":
             mod.iterations = iterations
             iterations = int(mod.iterations)
@@ -6416,6 +6508,11 @@ def op_decimate_mesh(params):
     after = mesh_counts(obj)
     tris1 = after.get("tris", -1)
     achieved = (float(tris1) / float(tris0)) if tris0 > 0 and tris1 >= 0 else None
+    nm_after = _nonmanifold_edge_count(obj.data)
+    if nm_after > nm_before:
+        warnings.append("the decimate made %d non-manifold edge(s) (%d before): edges shared by more than two faces, which an "
+                        "exporter or a re-import can drop faces over. bl_mesh_quality lists them with their faces."
+                        % (nm_after - nm_before, nm_before))
 
     result = {
         "object": obj.name,
@@ -6439,6 +6536,10 @@ def op_decimate_mesh(params):
         "iterations": iterations,
         "countsBefore": before,
         "countsAfter": after,
+        "nonManifoldEdgesBefore": nm_before,
+        "nonManifoldEdgesAfter": nm_after,
+        "symmetry": ({"axis": sym_axis, "mirrorErrorBefore": mirror_before,
+                      "mirrorErrorAfter": _mirror_error(obj.data, sym_axis)} if symmetry else None),
         "warnings": warnings,
     }
 
@@ -7212,6 +7313,43 @@ def _winding_after_recalc(mesh):
         bm.free()
 
 
+def _duplicate_face_groups(bm):
+    """Groups of faces that share one vertex set (1.5.4): a doubled sheet reads closed and manifold, so no boundary or
+    non-manifold count sees it, and an importer that drops one face of each pair leaves the mesh open. Each group is the
+    face indices in mesh order, the first being the one clean_mesh removeDuplicateFaces keeps."""
+    bm.verts.index_update()
+    bm.faces.index_update()
+    bm.faces.ensure_lookup_table()
+    seen = {}
+    for f in bm.faces:
+        seen.setdefault(frozenset(v.index for v in f.verts), []).append(f.index)
+    return [g for g in seen.values() if len(g) > 1]
+
+
+def _face_islands(bm):
+    """Face groups that share no vertex with another group (1.5.4): [(faces, area)], largest first."""
+    parent = {}
+
+    def find(v):
+        while parent[v] != v:
+            parent[v] = parent[parent[v]]
+            v = parent[v]
+        return v
+    for f in bm.faces:
+        ids = [v.index for v in f.verts]
+        for i in ids:
+            parent.setdefault(i, i)
+        root = find(ids[0])
+        for i in ids[1:]:
+            parent[find(i)] = root
+    groups = {}
+    for f in bm.faces:
+        groups.setdefault(find(f.verts[0].index), []).append(f)
+    out = [(fs, sum(f.calc_area() for f in fs)) for fs in groups.values()]
+    out.sort(key=lambda g: (-len(g[0]), -g[1]))
+    return out
+
+
 def op_clean_mesh(params):
     """The cleanup pass an imported or edited mesh needs before it goes back to Unreal.
 
@@ -7235,6 +7373,11 @@ def op_clean_mesh(params):
                       more corners and leaves every quad - what mesh_quality gameReady's
                       n-gon fix names.
       recalcNormals   make normals consistently outward.
+      minIslandFaces, minIslandShare  delete loose face islands (groups sharing no vertex with the rest) of fewer
+                      faces than the count, or under that share (0-1) of the mesh's area; the largest island always stays.
+                      steps.removedIslands lists each (faces, areaShare); a one-island mesh is left unchanged and says so.
+      removeDuplicateFaces  keep the first of every set of faces that share one vertex set and delete the rest (1.5.4);
+                      mesh_quality duplicateFaces lists them. Runs after the weld, so welded twins count.
 
     OPEN COLLAPSED UVS (1.4, 2026-11-01): openCollapsedUvs, a UV layer's name or true for the active one, gives each face
     with a triangle of no UV area a ring of corners _UV_OPEN_RADIUS across, about where they were: Unreal then computes
@@ -7333,7 +7476,7 @@ def op_clean_mesh(params):
                             "minFaceArea", "removeUnusedSlots", "dedupeSlots", "fillHolesUpTo", "despikeDistance",
                             "nearBoundaryRings", "smoothLoopNear", "smoothLoopIterations", "quadrify", "flipNormals",
                             "relaxCrumples", "openCollapsedUvs", "keepCustomNormals", "splitNonManifold",
-                            "boundaryCleanup", "fillAs"),
+                            "boundaryCleanup", "fillAs", "removeDuplicateFaces", "minIslandFaces", "minIslandShare"),
                    "clean_mesh")
     obj = get_object(take(params, "object", "name", required=True), want_mesh=True)
     # A LINKED MESH CANNOT BE CLEANED. Measured on 5.0.1: this ran, changed nothing, and answered
@@ -7342,6 +7485,13 @@ def op_clean_mesh(params):
 
     merge_distance = take_float(params, "mergeDistance", default=0.0)
     do_loose = take_bool(params, "removeLoose", default=False)
+    do_dupes = take_bool(params, "removeDuplicateFaces", default=False)
+    min_isl_faces = take_int(params, "minIslandFaces", default=0)
+    min_isl_share = take_float(params, "minIslandShare", default=0.0)
+    if min_isl_faces < 0 or not 0.0 <= min_isl_share <= 1.0:
+        raise MifOpError("minIslandFaces is a face count (0 or more) and minIslandShare a share of the area from 0 to 1. "
+                         "NOTHING was changed.")
+    do_islands = min_isl_faces > 0 or min_isl_share > 0.0
     do_validate = take_bool(params, "validate", default=False)
     # dissolveDegenerate true dissolves at 1e-6; a number (1.4, 2026-10-30) is the distance in mesh units, for the
     # sliver faces mesh_quality gameReady names: dissolve_degenerate takes a face no wider than the distance.
@@ -7434,7 +7584,7 @@ def op_clean_mesh(params):
             if bad:
                 raise MifOpError("flipNormals %s are not face indices of '%s' (it has %d). NOTHING was changed."
                                  % (bad[:10], obj.name, n_faces))
-            renumber = [k for k, on in (("mergeDistance", merge_distance > 0.0), ("removeLoose", do_loose),
+            renumber = [k for k, on in (("mergeDistance", merge_distance > 0.0), ("removeLoose", do_loose), ("removeDuplicateFaces", do_dupes), ("minIslands", do_islands),
                                         ("dissolveDegenerate", do_degenerate), ("minFaceArea", min_area > 0.0),
                                         ("fillHolesUpTo", fill_upto is not None), ("quadrify", quad is not None),
                                         ("triangulate", do_tri)) if on]
@@ -7456,23 +7606,23 @@ def op_clean_mesh(params):
             raise MifOpError("%s %s are not face indices of '%s' (it has %d). NOTHING was changed."
                              % (key, bad[:10], obj.name, n_faces))
         renumber = [k for k, on in (("validate", do_validate), ("mergeDistance", merge_distance > 0.0),
-                                    ("removeLoose", do_loose), ("dissolveDegenerate", do_degenerate),
-                                    ("minFaceArea", min_area > 0.0), ("fillHolesUpTo", fill_upto is not None)) if on]
+                                    ("removeLoose", do_loose), ("removeDuplicateFaces", do_dupes), ("minIslands", do_islands),
+                                    ("dissolveDegenerate", do_degenerate), ("minFaceArea", min_area > 0.0), ("fillHolesUpTo", fill_upto is not None)) if on]
         if renumber:
             raise MifOpError("%s names faces as they are now, and %s renumber the faces before it runs - send them in "
                              "a call of their own first. NOTHING was changed." % (key, ", ".join(renumber)))
-    if not (merge_distance > 0.0 or do_loose or do_degenerate or do_tri or do_normals or min_area > 0.0 or do_slots
+    if not (merge_distance > 0.0 or do_loose or do_dupes or do_islands or do_degenerate or do_tri or do_normals or min_area > 0.0 or do_slots
             or do_merge_slots or do_validate
             or fill_upto is not None or despike is not None or smooth_near is not None or quad is not None
             or flip is not None or relax is not None or open_uv is not None or do_split_nm or bclean is not None):
         raise MifOpError(
             "clean_mesh was asked to do nothing - every step is off. Set at least one of "
-            "validate, mergeDistance, removeLoose, dissolveDegenerate, minFaceArea, despikeDistance, smoothLoopNear, "
+            "validate, mergeDistance, removeLoose, removeDuplicateFaces, minIslandFaces, minIslandShare, dissolveDegenerate, minFaceArea, despikeDistance, smoothLoopNear, "
             "fillHolesUpTo, quadrify, triangulate, recalcNormals, flipNormals, removeUnusedSlots, dedupeSlots, "
             "relaxCrumples, "
             "openCollapsedUvs, splitNonManifold, boundaryCleanup. NOTHING was changed.")
     # Only the steps that leave every face and its corners' vertices in place: the normals are put back corner by corner.
-    if keep_custom and (not (do_normals or do_split_nm or flip is not None) or merge_distance > 0.0 or do_loose or do_degenerate or do_tri
+    if keep_custom and (not (do_normals or do_split_nm or flip is not None) or merge_distance > 0.0 or do_loose or do_dupes or do_islands or do_degenerate or do_tri
                         or min_area > 0.0 or fill_upto is not None or despike is not None or smooth_near is not None
                         or quad is not None or relax is not None or bclean is not None):
         raise MifOpError("keepCustomNormals goes with recalcNormals, flipNormals or splitNonManifold alone: the other steps add or remove "
@@ -7552,6 +7702,27 @@ def op_clean_mesh(params):
                    ("%.6g" % merged["worldDistance"]) if uniform
                    else "/".join("%.6g" % d for d in merged["worldDistanceByAxis"])))
         steps["merged"] = merged
+
+    if do_dupes:
+        bm.faces.index_update()
+        groups = _duplicate_face_groups(bm)
+        extra = [bm.faces[i] for g in groups for i in g[1:]]
+        if extra:
+            bmesh.ops.delete(bm, geom=extra, context="FACES_ONLY")
+        steps["removedDuplicateFaces"] = {"faces": len(extra), "groups": len(groups)}
+
+    if do_islands:
+        bm.verts.index_update()
+        isl = _face_islands(bm)
+        total = sum(a for _, a in isl) or 1.0
+        gone = [(fs, a) for fs, a in isl[1:] if (min_isl_faces and len(fs) < min_isl_faces)
+                or (min_isl_share and a / total < min_isl_share)]
+        for fs, _a in gone:
+            bmesh.ops.delete(bm, geom=[f for f in fs if f.is_valid], context="FACES")
+        steps["removedIslands"] = {
+            "islandsBefore": len(isl), "removed": len(gone), "faces": sum(len(fs) for fs, _ in gone),
+            "rows": [{"faces": len(fs), "areaShare": round(a / total, 5)} for fs, a in gone][:50],
+            **({"note": "the mesh is one island, so nothing was removed"} if len(isl) == 1 else {})}
 
     if do_loose:
         loose_v = [v for v in bm.verts if not v.link_faces]
@@ -11988,6 +12159,9 @@ def _loop_bone_axis(obj, bone, armature, want_loops):
     return name, head, (tail - head).normalized()
 
 
+_LOOP_INDEX_CAP = 500
+
+
 def _boundary_loop_rows(bm, mw, bone_axis, limit=50):
     """The open boundary loops as data, in world units - see mesh_quality's boundaryLoops. Positions are taken with the
     object's origin as the working origin (_shifted) and the origin added back, so lengths keep their millimetres."""
@@ -12008,6 +12182,14 @@ def _boundary_loop_rows(bm, mw, bone_axis, limit=50):
                "centroid": [round(c[k] + shift[k], 6) for k in range(3)],
                "boxMin": [round(min(p[k] for p in pos.values()) + shift[k], 6) for k in range(3)],
                "boxMax": [round(max(p[k] for p in pos.values()) + shift[k], 6) for k in range(3)]}
+        # THE INDICES (2026-12-07): closing one loop by merge_vertices took a vertex_info read of thousands of vertices and
+        # a box filter per loop. Sorted, capped at _LOOP_INDEX_CAP each; vertices / edges above are the exact counts.
+        vi = sorted(v.index for v in verts)
+        ei = sorted(e.index for e in edges)
+        row["vertexIndices"] = vi[:_LOOP_INDEX_CAP]
+        row["edgeIndices"] = ei[:_LOOP_INDEX_CAP]
+        if len(vi) > _LOOP_INDEX_CAP or len(ei) > _LOOP_INDEX_CAP:
+            row["indicesTruncated"] = True
         if bone_axis is not None:
             name, head, axis = bone_axis
             ts = [(p - (head - shift)).dot(axis) for p in pos.values()]
@@ -12147,11 +12329,11 @@ def thickness_report(obj, method, samples, seed, min_cm):
 MESH_QUALITY_PARAMS = (
     "object", "name", "uvLayer", "texelDensityFor", "conventions", "kind", "module", "boundaryLoops", "bone",
     "armature", "poles", "jointRings", "facingAgainst", "flippedAgainst", "collection", "thickness", "thicknessMinCm",
-    "gameReady", "profile", "printReady", "garment", "triangleDensity", "objects",
+    "gameReady", "profile", "printReady", "garment", "triangleDensity", "objects", "selfIntersections", "duplicateFaces",
 )
 _KIT_ONE_MESH_KEYS = ("object", "name", "boundaryLoops", "bone", "armature", "poles", "jointRings", "facingAgainst",
                       "flippedAgainst", "thickness", "thicknessMinCm", "gameReady", "garment",
-                      "printReady")
+                      "printReady", "selfIntersections")
 _GAME_READY_KEYS = ("triangleBudget", "allowNgons", "uvOneTile", "allowFloating", "allowWaste", "targetEdge", "hem")
 # THE AREA BUDGET (2026-12-02, spec "Extend bl_mesh_quality: an estimated game budget in game_ready"): triangles from the
 # surface area at a target edge length, area / (sqrt(3)/4 x edge^2) - a 1 m2 sheet at 25 mm is 3,695. 20-30 mm edges, the
@@ -12593,7 +12775,7 @@ def _game_ready_verdict(obj, checks, spec, profile=None):
                  "measurement. No fix is named against a number nobody asked for: take one of `choices`)"
                  % spec["targetEdge"]) if budget_from.get("from") == "area at targetEdge" else
                 " (no triangleBudget was given: the top of the usual range for a %s piece, %d cm on its longest side - "
-                "%sgive triangleBudget to judge it by another number. No fix is named "
+                "%sgive gameReady: {triangleBudget: N} (inside gameReady, not at the top level) to judge it by another number. No fix is named "
                 "against a number nobody asked for: take one of `choices`)"
                 % (budget_from["sizeClass"], budget_from["longestSideCm"],
                    "" if profile in ("unity", "godot") else "a Nanite mesh past it is ordinary; ")),
@@ -12868,6 +13050,34 @@ _KIT_DENSITY_RATIO = 1.25
 _DENSITY_FLAG_X = 3.0
 
 
+def _game_ready_per_object(params):
+    """mesh_quality objects + gameReady: `objects` alone selects the triangleDensity report, and gameReady judges one mesh,
+    so this answers one game-ready verdict per named object (1.5.4, found 2026-12-06: the call was refused naming a key
+    that was never sent). Each row is what a single-object call returns under gameReady."""
+    names = params.get("objects")
+    if not isinstance(names, list) or not names or not all(isinstance(n, str) and n for n in names):
+        raise MifOpError("objects must be a non-empty list of object names. NOTHING was measured.")
+    if len(names) > 60:
+        raise MifOpError("objects with gameReady judges one mesh per name and is capped at 60 (got %d); split the list. "
+                         "NOTHING was measured." % len(names))
+    extra = sorted(k for k in params if k not in ("objects", "gameReady", "profile") and params[k] is not None)
+    if extra:
+        raise MifOpError("objects with gameReady takes only gameReady (and profile); %s belong to the one-mesh reports - "
+                         "call once per object. NOTHING was measured." % ", ".join(extra))
+    rows = []
+    for n in names:
+        one = {k: v for k, v in params.items() if k != "objects"}
+        one["object"] = n
+        try:
+            r = op_mesh_quality(one)
+            rows.append({"object": n, "gameReady": r.get("gameReady"), "concerns": r.get("concerns")})
+        except MifOpError as exc:
+            rows.append({"object": n, "error": str(exc)})
+    return {"ok": True, "perObject": rows, "objects": len(rows),
+            "allGameReady": all((r.get("gameReady") or {}).get("ok") is True for r in rows if "error" not in r) and
+            not any("error" in r for r in rows)}
+
+
 def _triangle_density_table(params):
     """mesh_quality triangleDensity: per object, base and rendered triangles, triangles per square metre (rendered, over
     the evaluated surface in world units) and share of the total, sorted by rendered triangles, flagging any object past
@@ -12876,8 +13086,10 @@ def _triangle_density_table(params):
     allowed = {"triangleDensity", "objects", "collection", "flagAbove"}
     extra = sorted(k for k in params if k not in allowed and params[k] is not None)
     if extra:
-        raise MifOpError("triangleDensity is its own report over objects or a collection; %s belong to the one-mesh "
-                         "reports. NOTHING was measured." % ", ".join(extra))
+        raise MifOpError("%s selects the triangleDensity report (over objects or a collection), which takes no other key; "
+                         "%s belong to the one-mesh reports, which judge ONE mesh per call (object=<name>; objects with "
+                         "gameReady answers one verdict per name). NOTHING was measured."
+                         % ("objects" if params.get("objects") is not None else "triangleDensity", ", ".join(extra)))
     td = params.get("triangleDensity")
     if td is not None and td is not True and not isinstance(td, dict):
         raise MifOpError("triangleDensity is true or {flagAbove}, got %r. NOTHING was measured." % (td,))
@@ -13047,8 +13259,11 @@ def op_mesh_quality(params):
                                the piece is held to
       module (float)           the kit's module in CENTIMETERS; the long sides are checked against whole
                                multiples of it
+      selfIntersections (bool) add `selfIntersections`: how many pairs of faces cross each other while sharing no vertex
+                               (pairs, up to 20 samplePairs as polygon indices); not run above 250,000 faces, and says so
       boundaryLoops (bool)     add `boundaryLoops`: each open boundary loop as data - edges, vertices, closed, length,
-                               centroid and box in WORLD units, biggest first (50 listed, loopCount exact). Which loop
+                               centroid, box in WORLD units and vertexIndices / edgeIndices (500 each, indicesTruncated
+                               when more), biggest first (50 listed, loopCount exact). Which loop
                                is a torn cuff took a recorded script (loops_report.py, 2026-10-04).
       bone (str)               with boundaryLoops: each loop's span along this bone's rest axis (from, to, span, in
                                world units from the bone's head) - a cuff ring spans about 0, a cuff torn open along
@@ -13110,12 +13325,19 @@ def op_mesh_quality(params):
       flippedAgainst (str)     add `flippedAgainst`: the faces whose normal turned over against the same face of a
                                reference copy (the mesh before a reshape, same faces vertex for vertex) - a fold
     """
+    misplaced = sorted(k for k in _GAME_READY_KEYS if k in params and k not in MESH_QUALITY_PARAMS)
+    if misplaced:
+        raise MifOpError("%s %s a gameReady setting: send it inside gameReady, e.g. gameReady: {%s: ...}, not at the top "
+                         "level. NOTHING was measured." % (", ".join(misplaced), "is" if len(misplaced) == 1 else "are",
+                                                           misplaced[0]))
     reject_unknown(params, MESH_QUALITY_PARAMS, "mesh_quality")
     profile = export_profile(params, "NOTHING was measured.", MESH_QUALITY_PROFILES)
     if profile is not None and not (params.get("conventions") or params.get("gameReady") or params.get("kind")
                                     or params.get("module") is not None or params.get("collection")):
         raise MifOpError("profile decides which rules conventions and gameReady hold the piece to, and neither was asked "
                          "for. Pass conventions true or gameReady. NOTHING was measured.")
+    if params.get("objects") is not None and params.get("gameReady") and params.get("triangleDensity") is None:
+        return _game_ready_per_object(params)
     if params.get("triangleDensity") is not None or params.get("objects") is not None:
         return _triangle_density_table(params)
     if params.get("collection") is not None:
@@ -13123,6 +13345,8 @@ def op_mesh_quality(params):
     obj = get_object(take(params, "object", "name", required=True, kind=str), want_mesh=True)
     want_loops = take_bool(params, "boundaryLoops", default=False)
     want_poles = take_bool(params, "poles", default=False)
+    want_cross = take_bool(params, "selfIntersections", default=False)
+    want_dupes = take_bool(params, "duplicateFaces", default=False)
     garment_ask = params.get("garment")
     if garment_ask is not None and not isinstance(garment_ask, dict):
         garment_ask = {} if take_bool(params, "garment") else None
@@ -13423,6 +13647,35 @@ def op_mesh_quality(params):
         out["conventions"] = conventions
     if boundary_loops is not None:
         out["boundaryLoops"] = boundary_loops
+    if want_cross:
+        # selfIntersections (2026-12-07): the BVH overlap between faces that share no vertex - bevel_edges' own check,
+        # on any mesh. Above _CROSSING_FACE_CAP faces it is not run, and says so.
+        cbm = bmesh.new()
+        cbm.from_mesh(obj.data)
+        try:
+            nfaces = len(cbm.faces)
+            found = _crossing_face_pairs(cbm, want_list=True)
+        finally:
+            cbm.free()
+        out["selfIntersections"] = (
+            {"checked": True, "pairs": len(found), "samplePairs": [list(p) for p in found[:20]],
+             "faces": nfaces, "note": "pairs of faces that cross and share no vertex, as polygon indices; "
+                                      "%d listed" % min(len(found), 20)}
+            if found is not None else
+            {"checked": False, "pairs": None, "faces": nfaces,
+             "note": "not checked: %d faces is more than the %d this check reads" % (nfaces, _CROSSING_FACE_CAP)})
+    if want_dupes:
+        dbm = bmesh.new()
+        dbm.from_mesh(obj.data)
+        try:
+            dbm.faces.index_update()
+            dgroups = _duplicate_face_groups(dbm)
+        finally:
+            dbm.free()
+        out["duplicateFaces"] = {"groups": len(dgroups), "extraFaces": sum(len(g) - 1 for g in dgroups),
+                                 "sampleGroups": dgroups[:20],
+                                 "note": "faces sharing one vertex set, as polygon indices; clean_mesh "
+                                         "removeDuplicateFaces keeps the first of each group"}
     if want_poles or joint is not None:
         pbm = bmesh.new()
         pbm.from_mesh(obj.data)
@@ -14196,7 +14449,8 @@ def _fill_holes(bm, upto):
     bm.normal_update()
     left = [h["vertexCount"] for h in skipped]
     return {"holes": len(counts), "holeVertexCounts": sorted(counts), "facesAdded": len(bm.faces) - f0, "upTo": upto,
-            "filled": filled[:50], "skipped": skipped[:50], "holesLeft": sorted(left, reverse=True)[:50]}
+            "filled": filled[:50], "skipped": skipped[:50], "holesLeft": sorted(left, reverse=True)[:50],
+            "nonManifoldEdgesAfter": sum(1 for e in bm.edges if len(e.link_faces) > 2)}
 
 
 def _loop_nearest(loops, point, mw):

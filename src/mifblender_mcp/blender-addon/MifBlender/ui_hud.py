@@ -44,6 +44,7 @@ class _Geo:
 
     def __init__(self):
         self.pos, self.col, self.idx = [], [], []
+        self.rects = []                 # every rectangle asked for, (x, y, w, h): what a test reads back
 
     def rrect(self, x, y, w, h, r, c0, c1=None, fringe=1.0, corners=(True, True, True, True)):
         """A rounded rectangle from (x, y), w by h, corner radius r, coloured c0 -> c1 left to right.
@@ -53,6 +54,7 @@ class _Geo:
         """
         if w <= 0 or h <= 0:
             return
+        self.rects.append((x, y, w, h))
         c1 = c1 or c0
         r = max(0.0, min(r, w / 2.0, h / 2.0))
         half = fringe / 2.0
@@ -204,7 +206,6 @@ def _settings_key(s):
 # ---------------------------------------------------------------- the layout
 def _build(context, region, settings, key):
     ui = context.preferences.system.ui_scale
-    area = context.area
     space = context.space_data
     corner, max_cards, opacity, show_summary, run_py = key[3]
     left_in, right_in, top_in = key[5]
@@ -370,7 +371,7 @@ def _build_strip(context, region, key, stats, checks, running, px, margin, pad, 
     full HUD again; nothing is lost, it is only out of the way while nothing is happening."""
     corner, opacity = key[3][0], key[3][2]
     space = context.space_data
-    W, H = px(292), px(30)
+    W, H = px(340), px(30)
     top_clear = top_in + px(12)
     if corner == "TOP_LEFT":
         overlay = getattr(space, "overlay", None)
@@ -408,12 +409,14 @@ def _build_strip(context, region, key, stats, checks, running, px, margin, pad, 
         tone = "refused" if any(r["status"] == "fail" for r in checks) else "warn"
         geo.rrect(pill_x - px(12), y0 + H / 2.0 - px(3), px(6), px(6), px(3), U.rgba(tone))
         room -= px(12)
-    s = _fit(middle, px(9.5), room)
+    hinted = middle + "  ·  click to open"      # the way back in, said on the strip itself, while it fits
+    s = hinted if _width(hinted, px(9.5)) <= room else _fit(middle, px(9.5), room)
     if s:
         texts.append((x0 + pad + title_w, base + px(0.5), s, px(9.5), U.rgba("purpleSoft"), False))
     shader = _shader()
     return {"key": key, "batch": geo.batch(shader) if shader else None, "texts": texts, "cards": [],
-            "newest": None, "ui": context.preferences.system.ui_scale}
+            "newest": None, "ui": context.preferences.system.ui_scale,
+            "strip_rect": (x0, y0, W, H), "rects": list(geo.rects)}
 
 
 # ---------------------------------------------------------------- the draw callback
@@ -492,6 +495,19 @@ def _draw():
 
 
 # ---------------------------------------------------------------- the toggle, and its line in the Overlays popover
+def strip_hit(entry, x, y):
+    """True when region point (x, y) is on the collapsed strip drawn for this cache entry."""
+    r = entry.get("strip_rect") if entry else None
+    return bool(r) and r[0] <= x <= r[0] + r[2] and r[1] <= y <= r[1] + r[3]
+
+
+def expand():
+    """Open the HUD for another idle period. It collapses again by itself, as it always did."""
+    U.touch_activity()
+    _CACHE.clear()
+    U.tag_redraw_views()
+
+
 class MIFBLENDER_OT_toggle_hud(Operator):
     bl_idname = "mifblender.toggle_hud"
     bl_label = "MifBlender HUD"
@@ -534,7 +550,37 @@ def on_setting_changed(_self=None, _context=None):
         pass
 
 
-CLASSES = (MIFBLENDER_OT_toggle_hud,)
+class MIFBLENDER_OT_expand_hud(Operator):
+    bl_idname = "mifblender.expand_hud"
+    bl_label = "Expand HUD"
+    bl_description = "Open the collapsed viewport HUD strip; it collapses again after the idle time"
+
+    def execute(self, context):
+        expand()
+        return {"FINISHED"}
+
+
+class MIFBLENDER_OT_hud_click(Operator):
+    """A left click in a 3D view: on the collapsed strip it opens the HUD, anywhere else it is passed through."""
+    bl_idname = "mifblender.hud_click"
+    bl_label = "MifBlender HUD strip click"
+    bl_options = {"INTERNAL"}
+
+    @classmethod
+    def poll(cls, context):
+        settings = U._prefs()
+        return bool(context.region is not None and settings is not None and getattr(settings, "hud_enabled", False)
+                    and U.hud_idle(settings))
+
+    def invoke(self, context, event):
+        if strip_hit(_CACHE.get(context.region.as_pointer()), event.mouse_region_x, event.mouse_region_y):
+            expand()
+            return {"FINISHED"}
+        return {"PASS_THROUGH", "CANCELLED"}
+
+
+CLASSES = (MIFBLENDER_OT_toggle_hud, MIFBLENDER_OT_expand_hud, MIFBLENDER_OT_hud_click)
+_KEYMAPS = []
 
 
 def register():
@@ -546,9 +592,22 @@ def register():
     if panel is not None and not _HANDLE["overlay"]:
         panel.append(_overlay_line)
         _HANDLE["overlay"] = True
+    try:                             # no key configuration in a background Blender: nothing to click there
+        kc = bpy.context.window_manager.keyconfigs.addon
+        if kc is not None and not _KEYMAPS:
+            km = kc.keymaps.new(name="3D View", space_type="VIEW_3D")
+            _KEYMAPS.append((km, km.keymap_items.new("mifblender.hud_click", "LEFTMOUSE", "PRESS")))
+    except Exception:   # noqa: BLE001
+        pass
 
 
 def unregister():
+    for km, kmi in _KEYMAPS:
+        try:
+            km.keymap_items.remove(kmi)
+        except Exception:   # noqa: BLE001
+            pass
+    _KEYMAPS.clear()
     if _HANDLE["overlay"]:
         panel = getattr(bpy.types, "VIEW3D_PT_overlay", None)
         try:

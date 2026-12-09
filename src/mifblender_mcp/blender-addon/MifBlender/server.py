@@ -101,6 +101,7 @@ DEFAULT_JOB_TIMEOUT = 150.0
 # answered code busy and closed. Until then one silent client stalled a background Blender (it serves one connection
 # at a time on the main thread) for good, and a window Blender started a thread per connection with no bound. A real
 # client sends its first frame whole and at once: 30 s covers a 64 MiB create_mesh frame on a loaded machine.
+SENTRY_AFTER = 0.5      # a -b op must have run this long before the sentry answers for it (a quick op is the main loop's)
 PREAUTH_SECONDS = 30.0
 MAX_PENDING_AUTH = 4
 MAX_CLIENTS = 32
@@ -280,6 +281,8 @@ def _builtin_op_table():
     table.update(ops_nature.OPS)
     from . import ops_kit
     table.update(ops_kit.OPS)
+    from . import game_ready_build
+    table.update(game_ready_build.OPS)
     from . import ops_road
     table.update(ops_road.OPS)
     from . import ops_undo
@@ -816,7 +819,10 @@ def _execute(request):
     ops_common.CALL_DEADLINE[0] = (float(deadline) if isinstance(deadline, (int, float))
                                    and not isinstance(deadline, bool) and math.isfinite(deadline) else None)
     try:
+        from . import game_ready_build
+        built = game_ready_build.snapshot(endpoint)
         response = _late_refusal(endpoint) or _dispatch(request, started)
+        response = game_ready_build.finish(endpoint, built, response)
     except BaseException as exc:                                  # noqa: BLE001 - recorded, then re-raised untouched
         escaped = exc
         raise
@@ -1053,6 +1059,9 @@ class MifBlenderServer:
         self._clients = 0
         self._pending_auth = 0             # connections whose first good-token frame has not arrived (PREAUTH_SECONDS)
         self._count_lock = threading.Lock()
+        self._running_op = None            # background mode: (endpoint, started monotonic) while the main thread is in an op
+        self._handoff = queue.Queue()      # background mode: (client, addr) the sentry accepted that the main loop must serve
+        self._wake_w = None                # background mode: written by the sentry so the main loop's select returns
 
     # -- logging -----------------------------------------------------------
     def _log(self, *parts):
@@ -1123,6 +1132,7 @@ class MifBlenderServer:
         # was unreachable to a server that only knew 8792. Written before a background accept loop blocks; removed in stop()
         # and, for a Blender that quits without stopping, at exit.
         self._register()
+        self._install_file_handlers()
         if not self.token:
             self._log("WARNING: token is EMPTY -- any loopback process may drive "
                       "this Blender. Set one in the addon preferences.")
@@ -1154,8 +1164,63 @@ class MifBlenderServer:
         except Exception:
             pass   # discovery must never cost the listener
 
+    def _refresh_registration(self, *_args):
+        """Rewrite this listener's registry row with the file Blender holds NOW (1.5.4). The row carried the blendFile of the
+        moment the server started, so after bl_open_file or a save-as, bl_status's listeners list named a file two files
+        back and an agent picking a Blender by its file picked the wrong one. Handler for load_post and save_post."""
+        try:
+            if _REGISTERED[0] is None:
+                return
+            since = next((r.get("since") for r in registry.read()
+                          if r.get("port") == self.port and r.get("pid") == os.getpid()), None)
+            pkg = sys.modules.get(__package__ or "")
+            version = getattr(pkg, "bl_info", {}).get("version") if pkg else None
+            registry.register(self.port, os.getpid(),
+                              blenderVersion=getattr(bpy.app, "version_string", None),
+                              addonVersion=".".join(str(v) for v in version) if version else None,
+                              blendFile=bpy.data.filepath or "",
+                              background=bool(bpy.app.background),
+                              protocol=PROTOCOL_VERSION, since=since)
+        except Exception:
+            pass   # discovery must never cost the listener
+
+    def _install_file_handlers(self):
+        self._remove_file_handlers()
+
+        # PERSISTENT, or Blender drops the handler at the very file load it exists to hear (measured: a plain bound method
+        # is cleared when a file opens).
+        @bpy.app.handlers.persistent
+        def _on_file(*args):
+            self._refresh_registration(*args)
+        self._file_handler = _on_file
+        for lst in (bpy.app.handlers.load_post, bpy.app.handlers.save_post):
+            if self._file_handler not in lst:
+                lst.append(self._file_handler)
+
+        @bpy.app.handlers.persistent
+        def _on_load(*args):
+            from . import ops_common
+            ops_common.FILE_FRESH[0] = True
+        self._load_handler = _on_load
+        bpy.app.handlers.load_post.append(_on_load)
+
+    def _remove_file_handlers(self):
+        ld = getattr(self, "_load_handler", None)
+        if ld is not None:
+            while ld in bpy.app.handlers.load_post:
+                bpy.app.handlers.load_post.remove(ld)
+            self._load_handler = None
+        old = getattr(self, "_file_handler", None)
+        if old is None:
+            return
+        for lst in (bpy.app.handlers.load_post, bpy.app.handlers.save_post):
+            while old in lst:
+                lst.remove(old)
+        self._file_handler = None
+
     def stop(self):
         self.running = False
+        self._remove_file_handlers()
         if _REGISTERED[0] is not None:
             registry.unregister(*_REGISTERED[0])
             _REGISTERED[0] = None
@@ -1267,9 +1332,11 @@ class MifBlenderServer:
         only when its next frame has started to arrive, so a kept-alive idle connection costs nothing and holds no one
         out; requests from several clients are served one at a time, in arrival order, all on this thread."""
         clients = {}                                   # socket -> per-connection state (_new_state)
+        wake_r, self._wake_w = socket.socketpair()
+        threading.Thread(target=self._sentry, name="MifBlenderSentry", daemon=True).start()
         try:
             while self.running:
-                watch = [self.socket] + list(clients)
+                watch = [self.socket, wake_r] + list(clients)
                 try:
                     readable, _, broken = select.select(watch, [], watch, 1.0)
                 except (OSError, ValueError):
@@ -1283,6 +1350,19 @@ class MifBlenderServer:
                     if c in clients:
                         self._drop(c, clients.pop(c), "socket error")
                 for c in readable:
+                    if c is wake_r:
+                        try:
+                            wake_r.recv(4096)
+                        except OSError:
+                            pass
+                        while True:
+                            try:
+                                client, addr = self._handoff.get_nowait()
+                            except queue.Empty:
+                                break
+                            if self._admit(client, addr):
+                                clients[client] = self._new_state()
+                        continue
                     if c is self.socket:
                         try:
                             client, addr = self.socket.accept()
@@ -1311,6 +1391,110 @@ class MifBlenderServer:
         finally:
             for c in list(clients):
                 self._drop(c, clients.pop(c), None)
+
+    def _sentry(self):
+        """BACKGROUND MODE, OWN THREAD: answers callers while the main thread is inside an op (2026-12-07). The main
+        thread is the only one that may touch bpy and it does not return to select() until the op ends, so a status
+        probe sent during a 287 s pass met a listen backlog nobody drained and got WinError 10061. While an op has run for
+        SENTRY_AFTER seconds, this thread accepts, peeks at the next frame, and answers ping (busy:true, naming the op
+        that holds the line) and request_status from the request-id table; every other op is handed to the main loop
+        unread, to wait its turn as before. Zero bpy calls.
+        A connection it accepted when the op was NOT the one it started for (it ended in between) is handed to the main
+        loop untouched, never answered: a quick op must not be refused by a thread that raced it. Idle, it does nothing."""
+        while self.running:
+            held = self._running_op
+            sock = self.socket
+            if held is None or sock is None or time.monotonic() - held[1] < SENTRY_AFTER:
+                time.sleep(0.05)
+                continue
+            try:
+                readable, _, _ = select.select([sock], [], [], 0.2)
+            except (OSError, ValueError):
+                time.sleep(0.05)
+                continue
+            if not readable or self._running_op is not held:
+                continue                                # the op ended: the main loop's select takes it from here
+            try:
+                client, addr = sock.accept()
+            except (OSError, socket.timeout):
+                continue
+            if self._running_op is not held:            # it ended while we accepted: give the connection back, unread
+                self._handoff.put((client, addr))
+                try:
+                    self._wake_w.send(b"x")
+                except OSError:
+                    pass
+                continue
+            answered = True
+            try:
+                answered = self._sentry_answer(client, addr, held)
+            except Exception as exc:  # noqa: BLE001
+                self._log("sentry error: %s" % exc)
+            finally:
+                if answered:
+                    try:
+                        client.close()
+                    except Exception:
+                        pass
+
+    def _peek_request(self, client):
+        """The request in the next frame WITHOUT consuming it (MSG_PEEK), or None when the whole frame is not there within
+        2 s or is larger than 64 KiB. The sentry decides on it whether to answer or to give the connection back untouched."""
+        client.settimeout(0.2)
+        end = time.monotonic() + 2.0
+        while time.monotonic() < end:
+            try:
+                data = client.recv(65536 + framing.HEADER_SIZE, socket.MSG_PEEK)
+            except (socket.timeout, BlockingIOError):
+                continue
+            except OSError:
+                return None
+            if len(data) >= framing.HEADER_SIZE:
+                n = int.from_bytes(data[:framing.HEADER_SIZE], "big")
+                if n > 65536:
+                    return None
+                if len(data) >= framing.HEADER_SIZE + n:
+                    try:
+                        return json.loads(data[framing.HEADER_SIZE:framing.HEADER_SIZE + n].decode("utf-8"))
+                    except ValueError:
+                        return None
+            elif not data:
+                return None
+            time.sleep(0.01)
+        return None
+
+    def _sentry_answer(self, client, addr, held):
+        """Answer ping and request_status here, and consume nothing else: any other op is given back to the main loop
+        with its frame unread, so it waits its turn exactly as it did before the sentry existed (a second client's call
+        is queued behind the running op, never refused). Returns True when it answered, False when it handed back."""
+        if addr[0] != "127.0.0.1":
+            return True
+        request = self._peek_request(client)
+        endpoint = (request.get("endpoint") or request.get("op") or request.get("type")) if isinstance(request, dict) else None
+        if endpoint not in ("ping", "request_status") or not self._auth_ok(request):
+            self._handoff.put((client, addr))               # untouched: the main loop serves it after the op
+            try:
+                self._wake_w.send(b"x")
+            except OSError:
+                pass
+            return False
+        framing.receive_framed_json(client, deadline=time.monotonic() + 5.0)    # consume the frame we peeked
+        client.settimeout(5.0)
+        if endpoint == "request_status":
+            try:
+                answer = reqids.answer_status(dict(request.get("params") or {}))
+            except MifOpError as exc:
+                answer = {"ok": False, "endpoint": "request_status", "error": str(exc)}
+            except (AttributeError, TypeError, ValueError) as exc:
+                answer = {"ok": False, "endpoint": "request_status", "error": "params: %s" % exc}
+            self._reply(client, answer)
+            return True
+        op, since = held if held else (None, time.monotonic())
+        self._reply(client, {"ok": True, "endpoint": "ping", "busy": True, "pid": os.getpid(), "background": True,
+                             "busyWith": op, "busySeconds": round(time.monotonic() - since, 1),
+                             "note": "answered by the sentry thread while '%s' runs; ping's full reply returns when it ends"
+                                     % op})
+        return True
 
     @staticmethod
     def _new_state():
@@ -1415,12 +1599,15 @@ class MifBlenderServer:
         final = True
         if background:
             # Main thread already -- run it here, timers are dead in -b.
+            self._running_op = (endpoint, time.monotonic())
             try:
                 response = _execute(request)
             except BaseException as exc:      # noqa: BLE001 - recorded as ran (it may have), then re-raised
                 reqids.end_unsent(rid, {"ok": False, "error": "%s escaped the op: %s"
                                                              % (type(exc).__name__, exc)})
                 raise
+            finally:
+                self._running_op = None
         else:
             response, final = self._run_on_main_thread(request)
 

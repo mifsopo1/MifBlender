@@ -677,6 +677,30 @@ def _render_visible_meshes(sc, types=("MESH",)):
             and o.visible_get(view_layer=vl)]
 
 
+def _render_hidden_collections(sc):
+    """Names of the collections that do not render: hide_render on themselves or on an ancestor."""
+    hidden = set()
+
+    def walk(coll, inherited):
+        off = inherited or coll.hide_render
+        if off:
+            hidden.add(coll.name)
+        for child in coll.children:
+            walk(child, off)
+    walk(sc.collection, False)
+    return hidden
+
+
+def _rendered_meshes(sc):
+    """The meshes a final render draws: in the view layer, not hide_render, and in at least one collection that renders. The
+    monitor (hide_viewport) and the eye do not stop a render, so they are not asked."""
+    vl = bpy.context.view_layer
+    in_layer = {o.name for o in vl.objects}
+    off = _render_hidden_collections(sc)
+    return [o for o in sc.objects if o.type == "MESH" and not o.hide_render and o.name in in_layer
+            and any(c.name not in off for c in o.users_collection)]
+
+
 def silhouette_plan(raw, tail):
     """silhouette true | {color, background, collections {name: [r,g,b]}} -> a plan, or None for false / absent."""
     if raw is None or raw is False:
@@ -825,10 +849,16 @@ def _wire_copies(sc, undo, wire_px):
     sc.collection.children.link(coll)
     undo.append(lambda c=coll: bpy.data.collections.remove(c))
     made = []
-    for obj in _render_visible_meshes(sc):
+    # EVERY MESH THE FRAME RENDERS, not only the ones the viewport shows (1.5.4): a mesh with hide_render false and the
+    # monitor or the eye off still renders as clay, and used to get no wire. The copy is made visible, so it draws.
+    for obj in _rendered_meshes(sc):
         cp = obj.copy()
         coll.objects.link(cp)
         undo.append(lambda o=cp: remove_objects([o]))
+        if cp.hide_viewport:
+            cp.hide_viewport = False
+        if cp.hide_get():
+            cp.hide_set(False)
         for m in [m for m in cp.modifiers if m.type == "PARTICLE_SYSTEM"]:
             cp.modifiers.remove(m)
         corners = [obj.matrix_world @ mathutils.Vector(c) for c in obj.bound_box]
@@ -842,6 +872,7 @@ def _wire_copies(sc, undo, wire_px):
         mod.use_boundary = True
         mod.offset = 0.0
         cp[_WIRE_PROP] = 1.0
+        cp["mif_review_src"] = obj.name
         for attr in ("visible_diffuse", "visible_glossy", "visible_transmission", "visible_volume_scatter",
                      "visible_shadow"):
             if hasattr(cp, attr):
@@ -873,9 +904,15 @@ def _clay_wire(sc, plan, undo):
     nt.links.new(shader, out.inputs["Surface"])
     for vl in sc.view_layers:
         _set(undo, vl, "material_override", mat)
+    missed = []
     if "wire" in mode:
         wires = _wire_copies(sc, undo, plan["wirePx"])
+        # SAID, NEVER A QUIET ZERO (1.5.4): a mesh the frame renders that got no wire is named.
+        have = {w.get("mif_review_src") for w in map(bpy.data.objects.get, wires) if w is not None}
+        missed = [o.name for o in _rendered_meshes(sc) if o.name not in have and o.get("mif_review_src") is None]
     return {"mode": mode, "overrideMaterial": mat.name, "wireObjects": len(wires),
+            "wireMissing": missed,
+            "warnings": (["%d rendered mesh(es) got no wire: %s" % (len(missed), ", ".join(missed[:8]))] if missed else []),
             "clayColor": list(plan["clay"]) if mode != "wire" else None,
             "wireColor": list(plan["wire"]) if "wire" in mode else None,
             "wirePx": plan["wirePx"] if "wire" in mode else None}
@@ -2230,11 +2267,134 @@ def _rv_is_blank(path):
         bpy.data.images.remove(img)
 
 
+# ------------------------------------------------------------------------------------------------------- pick_pixel
+# WHAT A CAMERA SEES AT A PIXEL (1.5.4, FOUND 2026-12-07): nothing typed answered "what is at pixel (x, y) of camera C at
+# W x H", so a hand ray cast through view_frame did it - and a hand ray loses the sensor fit and the lens shift. The ray is
+# built from the camera's own projection matrix for the render's resolution (Object.calc_matrix_camera: sensor fit, shift,
+# orthographic scale and pixel aspect are all in it), then cast against the evaluated scene.
+
+_PICK_KEYS = ("camera", "resolutionX", "resolutionY", "pixels")
+_PICK_MAX = 400
+
+
+def _instance_map(dg):
+    """{original object name: [(world matrix, instancer name)]} for everything the depsgraph instances."""
+    out = {}
+    for inst in dg.object_instances:
+        if inst.is_instance:
+            par = inst.parent
+            out.setdefault(inst.object.original.name, []).append(
+                (inst.matrix_world.copy(), par.original.name if par is not None else None))
+    return out
+
+
+def _instancer_of(inst_map, obj, matrix):
+    """The object that instances `obj` at `matrix` (a collection-instance Empty, a particle or geometry-nodes host), or None."""
+    for mat, parent in inst_map.get(obj.original.name, ()):
+        if all(abs(mat[i][j] - matrix[i][j]) < 1e-5 for i in range(4) for j in range(4)):
+            return parent
+    return None
+
+
+def op_pick_pixel(params):
+    """Which object, face and material a camera sees at given pixels of a render.
+
+    params:
+      camera (str)        default the scene camera
+      resolutionX/Y (int) the render size the pixels are in (default the scene's, percentage applied)
+      pixels [[x, y], ...]  top-left origin, x right, y down; a pixel's centre is x+0.5, y+0.5 (fractions are taken as given)
+    Per pixel: hit, object (the instanced object when instanced, with instancer naming what instances it), polygon (index in
+    the EVALUATED mesh - modifiers change it; polygonSpace says so), materialSlot and material, point and normal (world),
+    distance (from the camera, along the ray; an orthographic camera measures from its plane). A miss is a row with hit false.
+    The ray goes from the clip start to the clip end, over what the depsgraph holds for the viewport - a mesh with the
+    monitor icon off is not tested (the note says so when one is in the scene).
+    """
+    reject_unknown(params, _PICK_KEYS, "pick_pixel")
+    tail = "NOTHING was cast."
+    sc = bpy.context.scene
+    cam = sc.camera
+    if params.get("camera") is not None:
+        cam = get_object(take(params, "camera", kind=str))
+    if cam is None:
+        raise MifOpError("there is no scene camera - pass camera. %s" % tail)
+    if cam.type != "CAMERA":
+        raise MifOpError("'%s' is a %s, not a camera. %s" % (cam.name, cam.type, tail))
+    rs = sc.render
+    wx = take_float(params, "resolutionX", default=None)
+    wy = take_float(params, "resolutionY", default=None)
+    W = int(wx) if wx is not None else max(1, int(rs.resolution_x * rs.resolution_percentage / 100.0))
+    H = int(wy) if wy is not None else max(1, int(rs.resolution_y * rs.resolution_percentage / 100.0))
+    if W < 1 or H < 1 or W > 65536 or H > 65536:
+        raise MifOpError("resolutionX and resolutionY are whole pixels from 1 to 65536, got %s x %s. %s" % (W, H, tail))
+    raw = params.get("pixels")
+    if (not isinstance(raw, (list, tuple)) or not raw or len(raw) > _PICK_MAX
+            or any(not isinstance(p, (list, tuple)) or len(p) != 2 for p in raw)):
+        raise MifOpError("pixels is a list of 1 to %d [x, y] pairs (top-left origin), got %r. %s"
+                         % (_PICK_MAX, raw if not isinstance(raw, (list, tuple)) else "%d entries" % len(raw), tail))
+    pts = [finite_floats(list(p), "pixels") for p in raw]
+    for x, y in pts:
+        if not (0.0 <= x <= W and 0.0 <= y <= H):
+            raise MifOpError("pixel [%g, %g] is outside the %d x %d frame. %s" % (x, y, W, H, tail))
+    bpy.context.view_layer.update()
+    dg = bpy.context.evaluated_depsgraph_get()
+    cam_ev = cam.evaluated_get(dg)
+    proj = cam_ev.calc_matrix_camera(dg, x=W, y=H, scale_x=rs.pixel_aspect_x, scale_y=rs.pixel_aspect_y)
+    inv = proj.inverted_safe()
+    mw = cam_ev.matrix_world
+    ortho = cam.data.type == "ORTHO"
+    clip0, clip1 = float(cam.data.clip_start), float(cam.data.clip_end)
+    fwd = (mw.to_3x3() @ mathutils.Vector((0.0, 0.0, -1.0))).normalized()
+    origin_cam = mw.to_translation()
+    inst_map = _instance_map(dg)
+    rows = []
+    for x, y in pts:
+        nx, ny = x / W * 2.0 - 1.0, 1.0 - y / H * 2.0
+        near = inv @ mathutils.Vector((nx, ny, -1.0, 1.0))
+        far = inv @ mathutils.Vector((nx, ny, 1.0, 1.0))
+        near = (near.xyz / near.w) if near.w else near.xyz
+        far = (far.xyz / far.w) if far.w else far.xyz
+        if ortho:
+            direction = fwd
+            start = mw @ mathutils.Vector((near.x, near.y, -clip0))
+        else:
+            direction = (mw.to_3x3() @ (far - near)).normalized()
+            start = origin_cam + direction * clip0
+        ok, loc, nrm, idx, hit, imx = sc.ray_cast(dg, start, direction, distance=max(clip1 - clip0, 1e-6))
+        row = {"pixel": [x, y], "hit": bool(ok)}
+        if ok and hit is not None:
+            orig = hit.original
+            ev_me = None
+            slot = None
+            try:
+                ev_me = hit.data
+                slot = int(ev_me.polygons[idx].material_index) if idx is not None and idx >= 0 else None
+            except (AttributeError, IndexError, RuntimeError):
+                pass
+            mat = None
+            if slot is not None and orig.type in ("MESH", "CURVE", "SURFACE", "META", "FONT"):
+                slots = orig.material_slots
+                if slots:
+                    slot = min(slot, len(slots) - 1)
+                    mat = slots[slot].material.name if slots[slot].material else None
+            instancer = _instancer_of(inst_map, hit, imx)
+            dist = (loc - origin_cam).dot(fwd) if ortho else (loc - origin_cam).length
+            row.update({"object": orig.name, "instancer": instancer, "polygon": int(idx) if idx is not None else None,
+                        "polygonSpace": "evaluated", "materialSlot": slot, "material": mat,
+                        "point": rnd(list(loc)), "normal": rnd(list(nrm)), "distance": round(float(dist), 6)})
+        rows.append(row)
+    return {"camera": cam.name, "resolution": [W, H], "orthographic": ortho, "clip": [clip0, clip1],
+            "sensorFit": cam.data.sensor_fit, "shift": [round(cam.data.shift_x, 6), round(cam.data.shift_y, 6)],
+            "pixels": rows, "hits": sum(1 for r in rows if r["hit"]),
+            "note": "polygon is an index into the EVALUATED mesh (modifiers change it); a mesh with hide_viewport on is not "
+                    "in the depsgraph this casts against"}
+
+
 OPS = {
     "set_freestyle": op_set_freestyle,
     "set_sun_position": op_set_sun_position,
     "render_viewport": op_render_viewport,
     "highlight_point": op_highlight_point,
+    "pick_pixel": op_pick_pixel,
     "look_studio": op_look_studio,
     "silhouette_stats": op_silhouette_stats,
     "render_pixel_probe": op_render_pixel_probe,

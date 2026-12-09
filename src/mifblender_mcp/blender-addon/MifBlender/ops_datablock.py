@@ -271,7 +271,7 @@ def op_remap_datablock(params):
 # --------------------------------------------------------------------------------------------- batch_rename
 
 _RENAME_KEYS = ("kind", "type", "armature", "names", "match", "find", "replace", "regex", "caseSensitive", "prefix",
-                "suffix", "removePrefix", "removeSuffix", "case", "skipIfPrefixed", "dryRun", "limit")
+                "suffix", "removePrefix", "removeSuffix", "case", "skipIfPrefixed", "dryRun", "limit", "fromObject")
 _RENAME_NOTES = {
     "pattern": "find (plain text, or a regular expression with regex:true) and replace",
     "allowCollision": "a rename onto a name in use is refused - Blender would silently suffix one of the two .001",
@@ -322,6 +322,10 @@ def op_batch_rename(params):
       removePrefix, removeSuffix (str)   stripped when present
       case (str)              UPPER | LOWER | TITLE | NONE (default)
       prefix, suffix (str)    added; skipIfPrefixed (default true) leaves a name that already has the prefix
+      fromObject (bool)       kind MESH only (1.5.4): each mesh used by exactly one object is renamed to that object's
+                              name, so the copies of a made-single-user mesh (<mesh>.001 ...) carry their object's name
+                              into an engine asset name. A mesh two objects share is left and listed in sharedSkipped.
+                              The other rename keys are not needed beside it (none is applied)
       dryRun (bool)           report the plan; nothing is renamed
       limit (int)             rows listed in the reply (the rename covers all)
     Steps run in that order: find/replace, strip, case, prefix/suffix. Unchanged names are skipped.
@@ -351,7 +355,12 @@ def op_batch_rename(params):
             raise MifOpError("'%s' must be a string. %s" % (key, tail))
     if params.get("replace") is not None and not params.get("find"):
         raise MifOpError("replace needs find. %s" % tail)
-    if not any(params.get(k) for k in ("find", "prefix", "suffix", "removePrefix", "removeSuffix")) and case == "NONE":
+    from_obj = take_bool(params, "fromObject", default=False)
+    if from_obj and (kind != "MESH" or any(params.get(k) for k in ("find", "prefix", "suffix", "removePrefix", "removeSuffix"))
+                     or case != "NONE"):
+        raise MifOpError("fromObject renames each single-user MESH after its object, and takes no other rename rule "
+                         "(find, prefix, suffix, removePrefix, removeSuffix, case); got kind %s. %s" % (kind, tail))
+    if not from_obj and not any(params.get(k) for k in ("find", "prefix", "suffix", "removePrefix", "removeSuffix")) and case == "NONE":
         raise MifOpError("nothing to do: give find/replace, prefix, suffix, removePrefix, removeSuffix or case. %s" % tail)
     flags = 0 if take_bool(params, "caseSensitive", default=True) else re.IGNORECASE
     rx = None
@@ -381,10 +390,24 @@ def op_batch_rename(params):
     p2 = dict(params)
     p2["skipIfPrefixed"] = take_bool(params, "skipIfPrefixed", default=True)
     plan = []
-    for b in pool:
-        new = _new_name(b.name, p2, rx)
-        if new != b.name:
-            plan.append((b, new))
+    shared_skipped = []
+    if from_obj:
+        owner = {}
+        for ob in bpy.data.objects:
+            if ob.type == "MESH" and ob.data is not None:
+                owner.setdefault(ob.data.name, []).append(ob.name)
+        for b in pool:
+            users = owner.get(b.name) or []
+            if len(users) == 1 and b.users == 1:
+                if users[0] != b.name:
+                    plan.append((b, users[0]))
+            elif len(users) > 1:
+                shared_skipped.append({"name": b.name, "objects": users[:6]})
+    else:
+        for b in pool:
+            new = _new_name(b.name, p2, rx)
+            if new != b.name:
+                plan.append((b, new))
     renaming = {b.name for b, _ in plan}
     taken = {b.name for b in (arm.data.bones if arm is not None else coll)} - renaming
     clashes, seen = [], {}
@@ -423,6 +446,8 @@ def op_batch_rename(params):
     out = {"kind": kind, "armature": arm.name if arm is not None else None, "considered": len(pool),
            "renamed": 0 if dry else len(plan), "planned": len(plan), "dryRun": dry, "renames": listed}
     out.update(extra)
+    if from_obj:
+        out["sharedSkipped"] = shared_skipped
     if dry:
         out["note"] = "dryRun: nothing was renamed"
     return out

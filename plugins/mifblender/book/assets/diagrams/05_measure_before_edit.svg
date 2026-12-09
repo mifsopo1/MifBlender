@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="330" viewBox="0 0 800 330" font-family="Arial, Helvetica, sans-serif" font-size="15" fill="#1a1a1a">
+  <title>Measure before you edit</title>
+  <desc>A loop of four steps: reproduce the failure, name a cause that also explains the run that survived, make one change, read back. If the cause does not explain the survivor, go back to reproducing. If each attempt fails in a new way, stop tuning and ask whether the capability exists.</desc>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#1a1a1a"/></marker>
+    <marker id="b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10z" fill="#c2410c"/></marker>
+  </defs>
+  <rect width="800" height="330" fill="#ffffff"/>
+
+  <g fill="#ffffff" stroke="#1a1a1a" stroke-width="1.5">
+    <rect x="20" y="70" width="164" height="84" rx="6" fill="#efefef"/>
+    <rect x="218" y="70" width="174" height="84" rx="6"/>
+    <rect x="426" y="70" width="150" height="84" rx="6"/>
+    <rect x="610" y="70" width="170" height="84" rx="6"/>
+  </g>
+  <rect x="300" y="236" width="480" height="70" rx="6" fill="#ffffff" stroke="#c2410c" stroke-width="2.5"/>
+
+  <g text-anchor="middle">
+    <text x="102" y="98" font-weight="bold">1  Reproduce</text>
+    <text x="102" y="120" font-size="13">make the failure</text>
+    <text x="102" y="138" font-size="13">happen on purpose</text>
+
+    <text x="305" y="98" font-weight="bold">2  Name the cause</text>
+    <text x="305" y="120" font-size="13">it must also explain</text>
+    <text x="305" y="138" font-size="13">the run that survived</text>
+
+    <text x="501" y="98" font-weight="bold">3  Edit</text>
+    <text x="501" y="120" font-size="13">one change</text>
+    <text x="501" y="138" font-size="13">at a time</text>
+
+    <text x="695" y="98" font-weight="bold">4  Read back</text>
+    <text x="695" y="120" font-size="13">is the failure gone,</text>
+    <text x="695" y="138" font-size="13">measured after the fix?</text>
+
+    <text x="540" y="264" font-weight="bold" fill="#c2410c">Each attempt fails in a new way?</text>
+    <text x="540" y="288" font-size="14">Stop tuning. Ask whether the capability exists at all.</text>
+  </g>
+
+  <g fill="none" stroke="#1a1a1a" stroke-width="1.5">
+    <path d="M184 112H216" marker-end="url(#a)"/>
+    <path d="M392 112H424" marker-end="url(#a)"/>
+    <path d="M576 112H608" marker-end="url(#a)"/>
+    <!-- still failing: back to the start -->
+    <path d="M695 70V36H102V68" marker-end="url(#a)"/>
+    <!-- cause does not hold: back to reproduce -->
+    <path d="M305 154V190H102V156" stroke-dasharray="5 4" marker-end="url(#a)"/>
+  </g>
+  <path d="M695 154V234" fill="none" stroke="#c2410c" stroke-width="2.5" stroke-dasharray="7 4" marker-end="url(#b)"/>
+
+  <g font-size="13" fill="#555555">
+    <text x="400" y="28" text-anchor="middle">still failing: measure again before the next edit</text>
+    <text x="204" y="208" text-anchor="middle">it does not explain the survivor: not the cause yet</text>
+  </g>
+</svg>

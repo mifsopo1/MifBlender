@@ -600,6 +600,12 @@ def op_save_file(params):
     dirty_before_native = bool(bpy.data.is_dirty)
     was_filepath = bpy.data.filepath or ""
     repoint = repoint_asked if repoint_asked is not None else copy_asked is False
+    # A SAVE TO THE SESSION'S OWN PATH IS NOT A COPY (FOUND 2026-12-06): with copy and repointSession both left out it
+    # replied copy true and dirtyAfterNative true though the file it wrote IS the session's file. Asked for nothing,
+    # a save to the path the session is already on saves the session (copy false); an explicit copy true still copies.
+    own_path = bool(was_filepath) and os.path.normcase(os.path.abspath(was_filepath)) == os.path.normcase(path)
+    if own_path and repoint_asked is None and copy_asked is None:
+        repoint = True
 
     try:
         bpy.ops.wm.save_as_mainfile(filepath=path,
@@ -664,6 +670,7 @@ def op_save_file(params):
         "compressedOnDisk": compressed_on_disk,
         "overwrote": existed,
         "repointedSession": repoint,
+        "savedToSessionPath": own_path,
         "copy": not repoint,
         "sessionFilepath": bpy.data.filepath or "",
         "sessionFilepathBefore": was_filepath,

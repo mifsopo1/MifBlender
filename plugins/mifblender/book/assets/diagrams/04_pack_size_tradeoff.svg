@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="380" viewBox="0 0 800 380" font-family="Arial, Helvetica, sans-serif" font-size="15" fill="#1a1a1a">
+  <title>Too few tools and too many tools both cost more</title>
+  <desc>A U-shaped curve, not to scale. With too few tools the cost is paid in extra turns; with too many it is paid in definitions on every turn. The low point is a tiny always-loaded set plus the packs the task needs.</desc>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#1a1a1a"/></marker>
+  </defs>
+  <rect width="800" height="380" fill="#ffffff"/>
+
+  <!-- axes -->
+  <g fill="none" stroke="#1a1a1a" stroke-width="1.5">
+    <path d="M70 300V32" marker-end="url(#a)"/>
+    <path d="M70 300H768" marker-end="url(#a)"/>
+  </g>
+  <text x="46" y="170" text-anchor="middle" font-size="13" fill="#555555" transform="rotate(-90 46 170)">total tokens for the task</text>
+  <g font-size="13" fill="#555555">
+    <text x="80" y="322">fewer tools loaded</text>
+    <text x="760" y="322" text-anchor="end">more tools loaded</text>
+  </g>
+
+  <!-- the curve: shape only -->
+  <path d="M100 110C190 250 290 270 400 270C520 270 640 220 740 60" fill="none" stroke="#1a1a1a" stroke-width="2.5"/>
+
+  <!-- the low point -->
+  <circle cx="400" cy="270" r="8" fill="#c2410c"/>
+  <path d="M400 258V206" stroke="#c2410c" stroke-width="2"/>
+  <g text-anchor="middle">
+    <text x="400" y="160" font-weight="bold" fill="#c2410c">The low point</text>
+    <text x="400" y="180" font-size="13">three tools always loaded,</text>
+    <text x="400" y="198" font-size="13">plus the packs this task needs</text>
+  </g>
+
+  <!-- left end -->
+  <g font-size="13">
+    <text x="118" y="60" font-weight="bold" font-size="15">Starved</text>
+    <text x="118" y="80">smallest core pack only:</text>
+    <text x="118" y="98">almost twice the cost of</text>
+    <text x="118" y="116">the task's own packs</text>
+    <text x="84" y="264" fill="#555555">paid in turns:</text>
+    <text x="84" y="282" fill="#555555">every lookup is one</text>
+  </g>
+
+  <!-- right end -->
+  <g font-size="13" text-anchor="end">
+    <text x="712" y="42" font-weight="bold" font-size="15">Overloaded</text>
+    <text x="700" y="62">94 typed tools up front:</text>
+    <text x="688" y="80">21 to 31 thousand tokens a turn,</text>
+    <text x="676" y="98">against 2.6 to 4 thousand for one;</text>
+    <text x="664" y="116">total bill almost 18 times</text>
+    <text x="760" y="264" fill="#555555">paid in definitions</text>
+    <text x="760" y="282" fill="#555555">on every turn</text>
+  </g>
+
+  <text x="400" y="356" text-anchor="middle" font-size="13" fill="#555555">Shape only, not to scale. The three figures are from separate benchmark comparisons.</text>
+</svg>

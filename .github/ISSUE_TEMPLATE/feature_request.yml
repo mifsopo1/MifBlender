@@ -1,0 +1,26 @@
+name: Feature request
+description: Ask for a tool, a Blender operation or a setup improvement
+labels: [enhancement]
+body:
+  - type: textarea
+    id: want
+    attributes:
+      label: What do you want the AI to be able to do in Blender?
+      description: Describe the task, not the tool name. "Bake a normal map from a high-poly mesh" is easier to act on than "add bake_normal".
+    validations:
+      required: true
+  - type: textarea
+    id: today
+    attributes:
+      label: What happens today
+      description: Which tool or workaround you use now, and where it falls short. Please leave out tokens and anything private.
+  - type: input
+    id: blender
+    attributes:
+      label: Blender version and operating system
+      placeholder: Blender 5.3, Windows 11
+  - type: input
+    id: client
+    attributes:
+      label: AI app
+      placeholder: Claude Code, Claude Desktop, Cursor, Windsurf, VS Code, Codex, or another

@@ -76,7 +76,7 @@ That gives you something a pasted script never does: a record, in order, of what
 
 ## The lean tool set: search, call, script
 
-MifBlender 1.5.3 has 737 tools. Loading all of them into a session costs tokens on every turn. Chapter 2 measures how much. So the default set is three:
+MifBlender 1.5.4 has 741 tools. Loading all of them into a session costs tokens on every turn. Chapter 2 measures how much. So the default set is three:
 
 - **A search (`find_tools`).** "Find me the tool that does X."
 - **A caller (`mif_call`).** "Call tool X with these arguments."

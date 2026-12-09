@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="270" viewBox="0 0 800 270" font-family="Arial, Helvetica, sans-serif" font-size="15" fill="#1a1a1a">
+  <title>The EEVEE engine identifier on five tested builds</title>
+  <desc>Five boxes in a row, one per tested Blender build. On 3.6.23 the EEVEE identifier is BLENDER_EEVEE. On 4.2.17 and 4.4.0 it is BLENDER_EEVEE_NEXT. On 5.0.1 and 5.2.1 it is BLENDER_EEVEE again. A check on only the oldest and newest builds passes while the two middle builds are broken.</desc>
+  <rect width="800" height="270" fill="#ffffff"/>
+
+  <g fill="#ffffff" stroke="#1a1a1a" stroke-width="1.5">
+    <rect x="20" y="60" width="140" height="80" rx="6"/>
+    <rect x="490" y="60" width="140" height="80" rx="6"/>
+    <rect x="645" y="60" width="140" height="80" rx="6"/>
+  </g>
+  <g fill="#efefef" stroke="#c2410c" stroke-width="2.5">
+    <rect x="178" y="60" width="140" height="80" rx="6"/>
+    <rect x="334" y="60" width="140" height="80" rx="6"/>
+  </g>
+  <g text-anchor="middle" font-weight="bold">
+    <text x="90" y="44">3.6.23</text>
+    <text x="248" y="44">4.2.17</text>
+    <text x="404" y="44">4.4.0</text>
+    <text x="560" y="44">5.0.1</text>
+    <text x="715" y="44">5.2.1</text>
+  </g>
+  <g text-anchor="middle" font-size="12" font-family="Courier New, monospace">
+    <text x="90" y="105">BLENDER_EEVEE</text>
+    <text x="248" y="96" font-weight="bold" fill="#c2410c">BLENDER_EEVEE</text>
+    <text x="248" y="114" font-weight="bold" fill="#c2410c">_NEXT</text>
+    <text x="404" y="96" font-weight="bold" fill="#c2410c">BLENDER_EEVEE</text>
+    <text x="404" y="114" font-weight="bold" fill="#c2410c">_NEXT</text>
+    <text x="560" y="105">BLENDER_EEVEE</text>
+    <text x="715" y="105">BLENDER_EEVEE</text>
+  </g>
+
+  <path d="M90 150V185H715V150" fill="none" stroke="#777777" stroke-width="1.5" stroke-dasharray="6 4"/>
+  <text x="400" y="206" text-anchor="middle" font-size="13">A check on the oldest and the newest build passes.</text>
+  <text x="400" y="226" text-anchor="middle" font-size="13" font-weight="bold" fill="#c2410c">The two builds in the middle are the ones it breaks.</text>
+  <text x="400" y="254" text-anchor="middle" font-size="13" fill="#555555">Ask for "EEVEE" and let the tool resolve the name on the running build.</text>
+</svg>

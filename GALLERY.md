@@ -105,34 +105,34 @@ stay, and the lava cracks are baked into the emissive map.
 Each strip below shows the final render, the wireframe and the clay view.
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.3/assets/jam/jam_tank_strip.jpg" alt="A fictional battle tank in final, wireframe and clay views" width="100%">
+  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.4/assets/jam/jam_tank_strip.jpg" alt="A fictional battle tank in final, wireframe and clay views" width="100%">
 </p>
 
 **A fictional tank:** 10,500 triangles, 4 materials, a turret and barrel on named sockets, a breakable version and a
 wreck. The camouflage, chipped edges, rain runs and mud are one 4K bake.
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.3/assets/jam/jam_taxi_strip.jpg" alt="A brand-free taxi in final, wireframe and clay views" width="100%">
+  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.4/assets/jam/jam_taxi_strip.jpg" alt="A brand-free taxi in final, wireframe and clay views" width="100%">
 </p>
 
 **A brand-free taxi:** 13,900 triangles, 6 materials. A body lofted through smooth profile curves with real wheel arches,
 three baked paint variants and a burnt-out wreck.
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.3/assets/jam/jam_donutshop_strip.jpg" alt="A donut shop with a giant donut on the roof, in final, wireframe and clay views" width="100%">
+  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.4/assets/jam/jam_donutshop_strip.jpg" alt="A donut shop with a giant donut on the roof, in final, wireframe and clay views" width="100%">
 </p>
 
 **A donut shop:** 18,024 triangles in 86 breakable pieces. The 8 m sprinkled donut on the roof is its own rolling prop.
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.3/assets/jam/jam_banktower_strip.jpg" alt="A 160 m art deco bank tower in final, wireframe and clay views" width="100%">
+  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.4/assets/jam/jam_banktower_strip.jpg" alt="A 160 m art deco bank tower in final, wireframe and clay views" width="100%">
 </p>
 
 **A bank tower:** 160 m tall, 119,044 triangles in 1,863 separate pieces so it can come down piece by piece: a stone
 podium with a colonnade, stone piers between glass bays, two setbacks and a stepped crown.
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.3/assets/jam/jam_streettree_strip.jpg" alt="A London plane street tree in final, wireframe and clay views" width="100%">
+  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.4/assets/jam/jam_streettree_strip.jpg" alt="A London plane street tree in final, wireframe and clay views" width="100%">
 </p>
 
 **A street tree:** a London plane grown with MifBlender's own `build_tree`, 30,199 triangles with three lower LODs down to
@@ -142,21 +142,21 @@ cards are drawn from each species' leaf outline.
 ## The crab walker
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.3/assets/crab_walk.gif" alt="The crab walker's walk cycle" width="100%">
+  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.4/assets/crab_walk.gif" alt="The crab walker's walk cycle" width="100%">
 </p>
 
 The crab walker: 515 pieces, an interior, a rig and a walk cycle, built with these tools in a long, guided session.
 
 | The form, in clay | The topology |
 |:---:|:---:|
-| <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.3/assets/crab_clay.jpg" alt="Clay render of the crab walker"> | <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.3/assets/crab_wire.jpg" alt="Wireframe close-up of a crab walker leg"> |
+| <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.4/assets/crab_clay.jpg" alt="Clay render of the crab walker"> | <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.4/assets/crab_wire.jpg" alt="Wireframe close-up of a crab walker leg"> |
 
 | The cabin | Every angle |
 |:---:|:---:|
-| <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.3/assets/crab_interior.jpg" alt="The crab walker's lit wooden cabin"> | <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.3/assets/crab_turntable.jpg" alt="Eight views around the crab walker"> |
+| <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.4/assets/crab_interior.jpg" alt="The crab walker's lit wooden cabin"> | <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.4/assets/crab_turntable.jpg" alt="Eight views around the crab walker"> |
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.3/assets/crab_rig.jpg" alt="The crab walker's game rig in wireframe through one walk cycle" width="100%">
+  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.4/assets/crab_rig.jpg" alt="The crab walker's game rig in wireframe through one walk cycle" width="100%">
 </p>
 
 **What it cost: $58.35** for one long session that built the model, rig, walk, bakes, video and packaging, run by Claude Opus
@@ -175,7 +175,7 @@ session started fresh, with only the saved file and a running journal to go on, 
 with `bl_compare_to_reference`.
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.3/assets/creature_walk.gif" alt="The creature's walk cycle from a three-quarter camera and from the side" width="100%">
+  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.4/assets/creature_walk.gif" alt="The creature's walk cycle from a three-quarter camera and from the side" width="100%">
 </p>
 
 The finished model: 910,104 vertices with a painted tone on each vertex, and a 77-bone rig with IK on the arms and legs. In the
@@ -184,10 +184,10 @@ claws stay within 0.008 mm of the fingers.
 
 | Reference and model | The face |
 |:---:|:---:|
-| <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.3/assets/creature_pair.jpg" alt="The creature from the front, beside its reference sheet"> | <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.3/assets/creature_head.jpg" alt="Close-up of the creature's head beside its reference"> |
+| <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.4/assets/creature_pair.jpg" alt="The creature from the front, beside its reference sheet"> | <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.4/assets/creature_head.jpg" alt="Close-up of the creature's head beside its reference"> |
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.3/assets/creature_views.jpg" alt="The finished creature from eight angles" width="100%">
+  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.4/assets/creature_views.jpg" alt="The finished creature from eight angles" width="100%">
 </p>
 
 **What it cost: $91.72** for eight staged sessions that built the model, paint, 77-bone rig and walk, run by Claude Opus 5.5
@@ -219,10 +219,10 @@ subscription plan, the same work uses the plan's allowance instead of extra mone
 ## An anime character from a turnaround sheet
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.3/assets/kyouki_vs_ai3d.gif" alt="Kyouki built with MifBlender on the left, an AI image-to-3D model from the same reference on the right, both turning" width="100%">
+  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.4/assets/kyouki_vs_ai3d.gif" alt="Kyouki built with MifBlender on the left, an AI image-to-3D model from the same reference on the right, both turning" width="100%">
 </p>
 <p align="center">
-  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.3/assets/kyouki_vs_ai3d_wire.gif" alt="The same comparison with each model's wireframe drawn over it" width="100%">
+  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.4/assets/kyouki_vs_ai3d_wire.gif" alt="The same comparison with each model's wireframe drawn over it" width="100%">
 </p>
 <p align="center"><sub>Left: built in Blender by an AI driving MifBlender, in staged passes from a turnaround sheet, with every garment its
 own piece and real strand hair (the head and hands start from a licensed base mesh). Right: a one-shot AI image-to-3D model
@@ -234,12 +234,12 @@ refitted to it (the eye sockets reshaped and filled), an outfit measured from th
 own piece, 78,460 hair strands, and a simple rig for a looping wave with the coat and hair swaying.
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.3/assets/kyouki_wave.gif" alt="Kyouki waving as she turns, over a landscape" width="60%">
+  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.4/assets/kyouki_wave.gif" alt="Kyouki waving as she turns, over a landscape" width="60%">
 </p>
 
 | Reference and model | The face |
 |:---:|:---:|
-| <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.3/assets/kyouki_pair.jpg" alt="Kyouki from four sides, under the reference sheet's four views"> | <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.3/assets/kyouki_face.jpg" alt="Kyouki's face beside the reference portrait"> |
+| <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.4/assets/kyouki_pair.jpg" alt="Kyouki from four sides, under the reference sheet's four views"> | <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.4/assets/kyouki_face.jpg" alt="Kyouki's face beside the reference portrait"> |
 
 **Beside an AI image-to-3D service.** The same four reference views went to an image-to-3D service, and both models were
 turned in the same studio, with the same camera and light. From a distance the service reads the outfit well. Up close its
@@ -262,7 +262,7 @@ shaded and wireframe, are just above.
 ## One prompt, one model
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.3/assets/robot_one_prompt.gif" alt="A boxy robot on tank treads, shown as wireframe, then clay, then the final Cycles render" width="75%">
+  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.4/assets/robot_one_prompt.gif" alt="A boxy robot on tank treads, shown as wireframe, then clay, then the final Cycles render" width="75%">
 </p>
 <p align="center"><sub>One prompt, "Model a cute boxy robot with antenna, round eyes and tank treads, lit for a nice render.":
 39 tool calls in under five minutes, ending in a Cycles render. Shown here as wireframe, clay and final.</sub></p>
@@ -271,9 +271,9 @@ Each of these was built from the one prompt under it:
 
 | | |
 |:---:|:---:|
-| <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.3/assets/prompt_robot.jpg" alt="A boxy robot on tank treads"><br><sub>"Model a cute boxy robot with antenna, round eyes and tank treads, lit for a nice render."</sub> | <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.3/assets/prompt_bonsai.jpg" alt="A bonsai tree in a shallow pot"><br><sub>"Model a bonsai tree in a shallow ceramic pot with a few small rocks, lit for a nice render."</sub> |
-| <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.3/assets/prompt_lowpoly_car.jpg" alt="A low-poly cartoon car"><br><sub>"Model a low-poly cartoon car with round wheels, headlights and a little spoiler, lit for a nice render."</sub> | <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.3/assets/prompt_teapot.jpg" alt="A teapot and cup on a wooden tray"><br><sub>"Model a cute ceramic teapot with a cup and saucer on a small wooden tray, lit for a nice render."</sub> |
-| <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.3/assets/prompt_castle_tower.jpg" alt="A stone castle tower with a flag"><br><sub>"Model a stone castle tower with battlements, arrow slits and a flag on top, lit for a nice render."</sub> | <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.3/assets/prompt_chest.jpg" alt="An open treasure chest spilling gold coins"><br><sub>"Model a wooden treasure chest with iron bands, its lid open, and gold coins spilling out, lit for a nice render."</sub> |
+| <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.4/assets/prompt_robot.jpg" alt="A boxy robot on tank treads"><br><sub>"Model a cute boxy robot with antenna, round eyes and tank treads, lit for a nice render."</sub> | <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.4/assets/prompt_bonsai.jpg" alt="A bonsai tree in a shallow pot"><br><sub>"Model a bonsai tree in a shallow ceramic pot with a few small rocks, lit for a nice render."</sub> |
+| <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.4/assets/prompt_lowpoly_car.jpg" alt="A low-poly cartoon car"><br><sub>"Model a low-poly cartoon car with round wheels, headlights and a little spoiler, lit for a nice render."</sub> | <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.4/assets/prompt_teapot.jpg" alt="A teapot and cup on a wooden tray"><br><sub>"Model a cute ceramic teapot with a cup and saucer on a small wooden tray, lit for a nice render."</sub> |
+| <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.4/assets/prompt_castle_tower.jpg" alt="A stone castle tower with a flag"><br><sub>"Model a stone castle tower with battlements, arrow slits and a flag on top, lit for a nice render."</sub> | <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.4/assets/prompt_chest.jpg" alt="An open treasure chest spilling gold coins"><br><sub>"Model a wooden treasure chest with iron bands, its lid open, and gold coins spilling out, lit for a nice render."</sub> |
 
 ## Simulation, shading and scale
 
@@ -281,12 +281,12 @@ Scripted scenes, each built entirely from typed calls:
 
 | | | |
 |:---:|:---:|:---:|
-| <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.3/assets/scene_newyork.jpg" alt="Manhattan as a scale model"><br><sub>Manhattan as a scale model</sub> | <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.3/assets/scene_liquid.jpg" alt="Liquid poured over a head"><br><sub>A baked liquid sim</sub> | <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.3/assets/scene_pile.jpg" alt="125 toys poured into a crate"><br><sub>125 rigid bodies</sub> |
-| <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.3/assets/scene_robotarm.jpg" alt="A robot arm carrying a block"><br><sub>IK with a baked carry</sub> | <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.3/assets/scene_facepaint.jpg" alt="27 cubies painted face by face"><br><sub>27 cubies, painted face by face</sub> | <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.3/assets/scene_staircase.jpg" alt="A spiral stair"><br><sub>A spiral stair from one tread</sub> |
-| <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.3/assets/scene_geodesic.jpg" alt="A geodesic lit from inside"><br><sub>A geodesic lit from inside</sub> | <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.3/assets/scene_fur.jpg" alt="A furred sphere"><br><sub>30,000 hairs from one call</sub> | <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.3/assets/scene_passes.jpg" alt="One render shown as beauty, normals and mist"><br><sub>Render passes</sub> |
+| <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.4/assets/scene_newyork.jpg" alt="Manhattan as a scale model"><br><sub>Manhattan as a scale model</sub> | <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.4/assets/scene_liquid.jpg" alt="Liquid poured over a head"><br><sub>A baked liquid sim</sub> | <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.4/assets/scene_pile.jpg" alt="125 toys poured into a crate"><br><sub>125 rigid bodies</sub> |
+| <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.4/assets/scene_robotarm.jpg" alt="A robot arm carrying a block"><br><sub>IK with a baked carry</sub> | <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.4/assets/scene_facepaint.jpg" alt="27 cubies painted face by face"><br><sub>27 cubies, painted face by face</sub> | <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.4/assets/scene_staircase.jpg" alt="A spiral stair"><br><sub>A spiral stair from one tread</sub> |
+| <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.4/assets/scene_geodesic.jpg" alt="A geodesic lit from inside"><br><sub>A geodesic lit from inside</sub> | <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.4/assets/scene_fur.jpg" alt="A furred sphere"><br><sub>30,000 hairs from one call</sub> | <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.4/assets/scene_passes.jpg" alt="One render shown as beauty, normals and mist"><br><sub>Render passes</sub> |
 
 ## Game props
 
 | Clean to worn, from one setting | Topology you can check |
 |:---:|:---:|
-| <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.3/assets/props_wear.jpg" alt="A table, crate, chair and barrel, clean and worn"> | <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.3/assets/props_wire.jpg" alt="Five game props in clay and wireframe"> |
+| <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.4/assets/props_wear.jpg" alt="A table, crate, chair and barrel, clean and worn"> | <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.4/assets/props_wire.jpg" alt="Five game props in clay and wireframe"> |

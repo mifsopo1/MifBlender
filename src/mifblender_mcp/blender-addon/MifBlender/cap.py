@@ -94,7 +94,7 @@ def record(cap):
 # ------------------------------------------------------------------------------------------------------------ counting
 _READ_PREFIXES = ("list_", "describe_")
 _READ_OPS = frozenset((
-    "artifact_inventory", "ping", "scene_info", "object_info", "file_info", "mesh_stats", "inspect_node_output", "image_stats", "ray_cast", "closest_point_on_mesh", "face_info",
+    "artifact_inventory", "book", "ping", "scene_info", "object_info", "file_info", "mesh_stats", "inspect_node_output", "image_stats", "ray_cast", "closest_point_on_mesh", "face_info",
     "vertex_info", "objects_overlap", "mesh_crossing_report", "audit_placement", "points_inside", "compare_to_reference", "evaluate_at_frame", "mesh_quality",
     "undo_history", "call_log", "render_status", "render_info", "uv_info", "physics_info", "compositor_info",
     "world_info", "select_edges", "select_faces", "project_mode", "gen_status", "save_file", "export_mesh",

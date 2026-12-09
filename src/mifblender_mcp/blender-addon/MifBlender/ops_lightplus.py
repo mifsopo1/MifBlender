@@ -1856,7 +1856,7 @@ def op_camera_shake(params):
                 removed += 1
         return {"camera": cam.name, "cleared": True, "modifiersRemoved": removed}
     if cam.rotation_mode not in ("XYZ", "XZY", "YXZ", "YZX", "ZXY", "ZYX"):
-        raise MifOpError("'%s' rotates by %s - the shake writes Euler rotation. set_transform rotationMode XYZ "
+        raise MifOpError("'%s' rotates by %s - the shake writes Euler rotation. set_object_properties settings {rotation_mode: XYZ} "
                          "first. %s" % (cam.name, cam.rotation_mode, tail))
     rot = take_float(params, "rotationDeg", default=1.0)
     loc = take_float(params, "location", default=0.0)

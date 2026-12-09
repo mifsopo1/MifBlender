@@ -54,6 +54,7 @@ dead defensive code, this paragraph is the evidence for deleting it.
 """
 import ast
 import inspect
+import os
 import re
 import sys
 
@@ -358,6 +359,7 @@ def op_describe_op(params):
         # calls. A key the block does not document is NAMED (paramsUndocumented) rather than given an invented type.
         rows, missing = _param_rows(doc or "", out["acceptedKeys"])
         rows, missing = _code_rows(tree, fn.__name__, rows, missing)
+        rows = _split_false_aliases(tree, fn.__name__, rows)
         out["params"] = rows
         out["paramsUndocumented"] = missing or None
         out["paramsNote"] = ("type, unit and default as the handler's docstring states them; null where it does not say. "
@@ -526,6 +528,64 @@ _TAKE_TYPES = {"take_float": "number", "take_int": "integer", "take_bool": "bool
 _KIND_TYPES = {"str": "string", "int": "integer", "float": "number", "bool": "boolean", "list": "list", "dict": "object"}
 
 
+def _same_read_groups(tree, fn_name):
+    """Sets of keys the handler reads as ONE value: the string args of one take*() call, or the `or` chain of
+    params.get("a") or params.get("b"). Two keys in such a set are spellings of one parameter; two keys that are not
+    are separate parameters, whatever slash joins them in the docstring."""
+    fn = next((n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == fn_name), None)
+    groups = []
+    if fn is None:
+        return groups
+    for node in ast.walk(fn):
+        if isinstance(node, ast.Call):
+            name = getattr(node.func, "id", None) or getattr(node.func, "attr", None)
+            if name in ("take", "take_float", "take_int", "take_bool"):
+                keys = {a.value for a in node.args[1:] if isinstance(a, ast.Constant) and isinstance(a.value, str)}
+                if len(keys) > 1:
+                    groups.append(keys)
+        elif isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or):
+            keys = set()
+            for v in node.values:
+                if isinstance(v, ast.Call) and getattr(v.func, "attr", None) == "get" and v.args                         and isinstance(v.args[0], ast.Constant) and isinstance(v.args[0].value, str):
+                    keys.add(v.args[0].value)
+            if len(keys) > 1:
+                groups.append(keys)
+    return groups
+
+
+def _split_false_aliases(tree, fn_name, rows):
+    """A docstring line "location / rotation: ..." names TWO keys, and the first row took the second as an alias
+    (1.5.4, found 2026-12-06: create_camera listed rotation as an alias of location, with location in radians). A key is
+    kept as an alias only when the handler reads it together with the row's key; otherwise it becomes its own row, and the
+    unit is the one the clause that names that key states, or none."""
+    groups = _same_read_groups(tree, fn_name)
+    out = []
+    for r in rows:
+        aliases = r.get("aliases") or []
+        if not aliases:
+            out.append(r)
+            continue
+        real = [a for a in aliases if any({r["key"], a} <= g for g in groups)]
+        apart = [a for a in aliases if a not in real]
+        if not apart:
+            out.append(r)
+            continue
+        meaning = r.get("meaning") or ""
+        clauses = [c for c in re.split(r"[.;]", meaning) if c.strip()]
+
+        def unit_for(key):
+            for c in clauses:
+                if re.search(r"(?<![\w.])" + re.escape(key) + r"(?![\w.])", c):
+                    return _param_unit(c)
+            return None
+
+        first = dict(r, aliases=real or None, unit=unit_for(r["key"]) if len(apart) else r.get("unit"))
+        out.append(first)
+        for a in apart:
+            out.append(dict(r, key=a, aliases=None, unit=unit_for(a), required=False))
+    return out
+
+
 def _code_rows(tree, fn_name, rows, missing):
     """The handler's own reads: take_float / take_int / take_bool / take(kind=...) of a key, with a literal default -
     the type and default the CODE uses, filled in where the docstring did not say, and a row (source code) for a key
@@ -598,6 +658,50 @@ def _describe_node_type(node_type, op=None):
                     "set_node_property and add_procedural_texture's properties take."}
 
 
+# ---------------------------------------------------------------------------
+# book - the Blender book that ships in this add-on, searched (book_index.py)
+# ---------------------------------------------------------------------------
+# The book is the add-on's own copy, MifBlender/book/, found beside this package the way ping finds the add-on
+# (PACKAGE_DIR). Two switches turn the lookup off: the preference "Use the book" and MIF_BOOK=off in this Blender's
+# environment (the MCP server's bl_book reads its own environment first). Off is an answer with an error, never an
+# empty success.
+
+
+def _book_pref_on():
+    import bpy                                                       # noqa: PLC0415 - describe_op itself needs no bpy
+    addon = bpy.context.preferences.addons.get(__package__)
+    prefs = addon.preferences if addon else None
+    return bool(getattr(prefs, "use_book", True)) if prefs is not None else True
+
+
+def op_book(params):
+    """The sections of the Blender book that best match a query, as short excerpts - read-only.
+
+    query (str, required)   a topic or a few words: 'booleans and bevels', 'bake a normal map', 'bl_add_modifier'.
+    chapter (int or str)    only this chapter: its number (5) or words of its title ('geometry nodes').
+    maxChars (int)          the excerpt budget over all results, 500-40000 (default 6000, about 1,500 tokens).
+    limit (int)             how many sections, 1-8 (default 3); `more` names the next best.
+    Each result gives chapter, section, path (inside book/), line, score and excerpt. A missing book, a query that
+    matches nothing (with the nearest headings) and a chapter the book does not have are errors.
+    """
+    reject_unknown(params, {"query", "chapter", "maxChars", "limit"}, "book",
+                   {"max_chars": "spell it maxChars", "topic": "spell it query", "q": "spell it query"})
+    from . import PACKAGE_DIR, book_index                            # noqa: PLC0415 - avoids an import cycle
+    if not _book_pref_on():
+        return book_index.off_answer("the add-on preference 'Use the book' is unticked")
+    if book_index.off_by_env():
+        return book_index.off_answer("MIF_BOOK=%s in this Blender's environment" % os.environ.get(book_index.OFF_ENV))
+    book_dir = os.path.join(PACKAGE_DIR, "book")
+    try:
+        out = book_index.search(book_dir, params.get("query"), params.get("chapter"), params.get("maxChars"),
+                                params.get("limit"))
+    except book_index.BookError as exc:
+        return dict({"ok": False, "error": str(exc)}, **exc.extra)
+    out["source"] = "addon"
+    return out
+
+
 OPS = {
     "describe_op": op_describe_op,
+    "book": op_book,
 }

@@ -787,6 +787,38 @@ _SMV_KEYS = {"object", "vertices", "vertexGroup", "minWeight", "iterations", "fa
              "laplacian", "preserveVolume"}
 
 
+def _laplacian_pass(bm, verts, factor, axes, hc):
+    """One Laplacian pass over `verts` (1.5.4): each moves `factor` of the way to the mean of its edge neighbours, on the
+    axes named. hc true adds the HC correction (Vollmer, alpha and beta 0.5) that pulls back the shrinkage a plain pass
+    causes. Written here because bmesh.ops.smooth_laplacian_vert moved 0 of 1,106 vertices on a noisy closed sphere (quads
+    or triangulated, 5.0.1, 2026-12-07) and threw others metres on another mesh; this is a convex blend, so at a factor of
+    1 or less no vertex leaves the hull of its neighbours."""
+    from mathutils import Vector                # noqa: PLC0415 - Blender's own
+    mask = Vector((1.0 if "X" in axes else 0.0, 1.0 if "Y" in axes else 0.0, 1.0 if "Z" in axes else 0.0))
+    chosen = {v.index: v for v in verts}
+    orig = {v.index: v.co.copy() for v in bm.verts}
+
+    def ring_mean(v, pos):
+        ring = [e.other_vert(v).index for e in v.link_edges]
+        return sum((pos[i] for i in ring), Vector()) / len(ring) if ring else pos[v.index]
+
+    smoothed = {}
+    for i, v in chosen.items():
+        step = (ring_mean(v, orig) - orig[i]) * factor
+        smoothed[i] = orig[i] + Vector((step.x * mask.x, step.y * mask.y, step.z * mask.z))
+    if hc:
+        now = dict(orig)
+        now.update(smoothed)
+        back = {i: smoothed[i] - (0.5 * orig[i] + 0.5 * orig[i]) for i in smoothed}
+        for i, v in chosen.items():
+            ring = [e.other_vert(v).index for e in v.link_edges if e.other_vert(v).index in back]
+            avg = sum((back[k] for k in ring), Vector()) / len(ring) if ring else back[i]
+            fix = (back[i] * 0.5 + avg * 0.5)
+            smoothed[i] = smoothed[i] - Vector((fix.x * mask.x, fix.y * mask.y, fix.z * mask.z))
+    for i, v in chosen.items():
+        v.co = smoothed[i]
+
+
 def op_smooth_vertices(params):
     """Smooth a region of a mesh's vertices - a list, a vertex group, or all - with bmesh's smooth or Laplacian smooth.
 
@@ -800,7 +832,7 @@ def op_smooth_vertices(params):
       iterations (1-500, default 1), factor (0-1, default 0.5)
       axes                  'XYZ' (default) or any of its letters - the axes the smoothing moves along
       keepBoundary (bool)   default true: open-boundary vertices stay put
-      laplacian (bool)      default false: smooth_laplacian_vert, with preserveVolume (default true)
+      laplacian (bool)      default false: a Laplacian pass (own code since 1.5.4), with preserveVolume (default true: HC correction)
     Reply: verticesMoved, maxDisplacement (world units), boundaryKept.
     """
     reject_unknown(params, _SMV_KEYS, "smooth_vertices")
@@ -855,9 +887,7 @@ def op_smooth_vertices(params):
             raise MifOpError("no vertex is left to smooth (all on the open boundary, and keepBoundary is on). %s" % tail)
         for _ in range(its):
             if lap:
-                bmesh.ops.smooth_laplacian_vert(bm, verts=verts, lambda_factor=factor, lambda_border=0.0,
-                                                use_x="X" in axes, use_y="Y" in axes, use_z="Z" in axes,
-                                                preserve_volume=take_bool(params, "preserveVolume", default=True))
+                _laplacian_pass(bm, verts, factor, axes, take_bool(params, "preserveVolume", default=True))
             else:
                 bmesh.ops.smooth_vert(bm, verts=verts, factor=factor, use_axis_x="X" in axes, use_axis_y="Y" in axes,
                                       use_axis_z="Z" in axes)

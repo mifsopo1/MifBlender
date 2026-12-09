@@ -444,7 +444,16 @@ def op_sculpt_brush_settings(params):
     tail = "NOTHING was changed."
     obj = None
     if params.get("object") is not None:
-        obj = get_object(take(params, "object", required=True, kind=str), want_mesh=True)
+        obj = get_object(take(params, "object", required=True, kind=str))
+        if obj.type != "MESH":
+            raise MifOpError("object '%s' is a %s, not a MESH. %s" % (obj.name, obj.type, tail))
+        # an object ALREADY in sculpt mode is the point of set_object_mode: it is used as it is, and left in it
+        if obj.mode not in ("OBJECT", "SCULPT"):
+            raise MifOpError("object '%s' is in %s mode - the brush settings are made in OBJECT or SCULPT mode. "
+                             "Leave it with set_object_mode first. %s" % (obj.name, obj.mode, tail))
+        if obj.mode == "SCULPT" and bpy.context.view_layer.objects.active is not obj:
+            raise MifOpError("object '%s' is in SCULPT mode but is not the active object, so Blender's brush is the "
+                             "active object's. Make it active with set_object_mode (mode SCULPT). %s" % (obj.name, tail))
     api = _brush_api()
     ts = bpy.context.scene.tool_settings
     want = {}

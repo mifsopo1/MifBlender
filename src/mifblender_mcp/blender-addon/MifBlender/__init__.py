@@ -23,7 +23,7 @@ controls live in the 3D viewport N-panel under the "MifBridge" tab.
 bl_info = {
     "name": "MifBlender (MifBridge backend)",
     "author": "Mifsopo",
-    "version": (1, 5, 3),
+    "version": (1, 5, 4),
     "blender": (3, 6, 0),
     "location": "View3D > Sidebar (N) > MifBridge",
     "description": "Framed-JSON socket backend so the MifBridge MCP server can drive "
@@ -289,6 +289,16 @@ class MifBlenderPreferences(AddonPreferences):
                     "an error, and nothing waits on it",
         default=True,
     )
+    # THE BOOK LOOKUP (book_index.py, ops_describe.op_book, server.py bl_book; 1.5.4). The add-on carries the Blender book
+    # in book/, and the assistant reads the matching chapter before a kind of build it has not done this session.
+    # Unticked, the lookup answers "off by setting" instead; MIF_BOOK=off in the environment is the other switch.
+    use_book: BoolProperty(
+        name="Use the book",
+        description="Let the assistant read the Blender book that ships with this add-on before a kind of work it "
+                    "has not done this session. The book is on this computer, so reading it costs nothing and sends "
+                    "nothing anywhere",
+        default=True,
+    )
 
     # THE VIEWPORT HUD (ui_hud.py). Off by default: an overlay nobody asked for is clutter. The sidebar's HUD button
     # and the Overlays popover both flip hud_enabled; the rest are how it looks.
@@ -352,6 +362,7 @@ class MifBlenderPreferences(AddonPreferences):
             layout.label(text="Call journal: %s" % mif_journal.journal_path())
         layout.prop(self, "record_artifacts")
         layout.prop(self, "mention_mifbridge")
+        layout.prop(self, "use_book")
 
         box = layout.box()
         box.prop(self, "allow_run_python")

@@ -3612,7 +3612,7 @@ def _read_pixels_of(ref, tail):
 # (cavity from AO, edge from curvature, height from position, value noise in UV space, any image) and what it does
 # where the mask is - a blend into the base color, a roughness and a metallic it pulls toward - written to new files
 # under the bake's own names, and measured: the base color's luminance detail at three scales before and after.
-_CM_KEYS = {"object", "folder", "pattern", "maps", "layers", "outFolder", "overwrite", "seed"}
+_CM_KEYS = {"object", "folder", "pattern", "maps", "layers", "outFolder", "overwrite", "seed", "format", "quality"}
 _CM_MAPS = {"baseColor": "BC", "roughness": "R", "metallic": "M", "ao": "AO", "curvature": "Curv", "position": "Pos"}
 _CM_TYPES = ("cavity", "edge", "height", "noise", "image")
 _CM_BLENDS = ("multiply", "mix", "overlay", "screen", "add")
@@ -3769,6 +3769,9 @@ def op_compose_maps(params):
         blend  how the base color takes it: multiply (by color, default a dark warm gray) | mix (toward color) |
                overlay (the mask as light and dark, for noise) | screen (lighter toward color) | add
         roughness, metallic   pulled toward that value where the mask is
+      format  PNG | JPEG: the file type written (1.5.4). Default: each file keeps its source's type, so a .jpg set comes back
+              as .jpg (a 4096 PNG colour map pushes an embedded FBX past an upload limit); roughness and metallic made from
+              layers alone follow the base color. quality (1-100, default 90) is for JPEG. The reply's formats says what was written.
       outFolder (default <folder>/composed) - the files go there under the SAME names, so material_from_maps or
       import_pbr_texture_set read them as they read the bake; overwrite (default false) to write over existing files
     Answers each file written, the layers as resolved, and detail - the base color's luminance stddev in the fine
@@ -3823,11 +3826,25 @@ def op_compose_maps(params):
     out_dir = os.path.abspath(bpy.path.abspath(out_folder)) if out_folder else \
         os.path.join(os.path.dirname(paths["baseColor"]), "composed")
     overwrite = take_bool(params, "overwrite", default=False)
+    fmt_in = take(params, "format", default=None, kind=str)
+    if fmt_in is not None and fmt_in.upper() not in ("PNG", "JPEG", "JPG"):
+        raise MifOpError("format is PNG or JPEG, got %r. %s" % (fmt_in, tail))
+    quality = take_int(params, "quality", default=90)
+    if not 1 <= quality <= 100:
+        raise MifOpError("quality is 1-100, got %d. %s" % (quality, tail))
     writes = [k for k in ("baseColor", "roughness", "metallic") if k in paths
               or (k != "baseColor" and any(ly[k] is not None for ly in layers))]
-    targets = {k: os.path.join(out_dir, os.path.splitext(os.path.basename(paths[k]))[0] + ".png") if k in paths else
+
+    def _kind(k):
+        if fmt_in is not None:
+            return "JPEG" if fmt_in.upper() in ("JPEG", "JPG") else "PNG"
+        src = paths.get(k) or paths["baseColor"]
+        return "JPEG" if os.path.splitext(src)[1].lower() in (".jpg", ".jpeg") else "PNG"
+    kinds = {k: _kind(k) for k in writes}
+    ext_of = {"PNG": ".png", "JPEG": ".jpg"}
+    targets = {k: os.path.join(out_dir, os.path.splitext(os.path.basename(paths[k]))[0] + ext_of[kinds[k]]) if k in paths else
                os.path.join(out_dir, pattern.replace("{object}", str(obj_name or "Composed"))
-                            .replace("{suffix}", _CM_MAPS[k]) + ".png") for k in writes}
+                            .replace("{suffix}", _CM_MAPS[k]) + ext_of[kinds[k]]) for k in writes}
     taken = [t for t in targets.values() if os.path.isfile(t)]
     if taken and not overwrite:
         raise MifOpError("%s already exist(s); pass overwrite true, or another outFolder. %s" % (", ".join(taken), tail))
@@ -3930,13 +3947,22 @@ def op_compose_maps(params):
             im.pixels.foreach_set(rgba.ravel())
             path = os.path.abspath(targets[key])
             im.filepath_raw = path
-            im.file_format = "PNG"
-            im.save()
+            im.file_format = kinds[key]
+            if kinds[key] == "JPEG":
+                sc = bpy.context.scene
+                was = (sc.render.image_settings.file_format, sc.render.image_settings.quality)
+                sc.render.image_settings.file_format, sc.render.image_settings.quality = "JPEG", quality
+                try:
+                    im.save_render(path, scene=sc)
+                finally:
+                    sc.render.image_settings.file_format, sc.render.image_settings.quality = was
+            else:
+                im.save()
         finally:
             bpy.data.images.remove(im)
         out_files[key] = path
     return {"ok": True, "object": obj_name, "read": paths, "written": out_files, "outFolder": out_dir,
-            "size": [w, h], "layers": resolved, "detail": {"before": before, "after": after,
+            "formats": kinds, "size": [w, h], "layers": resolved, "detail": {"before": before, "after": after,
                                                           "over": "the object's UV islands" if cover is not None
                                                           else "the whole image"},
             "note": "the files keep the bake's names, so material_from_maps / import_pbr_texture_set read them as they "

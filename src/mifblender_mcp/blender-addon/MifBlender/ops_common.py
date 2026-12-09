@@ -2209,6 +2209,34 @@ def rotation_mode_note(obj, written):
             "writing that would have turned nothing." % (mode, written))
 
 
+def outside_view_layer_note(objs):
+    """{notInViewLayer: [names], viewLayerNote: text} for objects the active view layer does not hold - their collection is
+    excluded, or not linked under the scene - else {}. The depsgraph never evaluates them: they do not draw or render, and
+    their world matrix is not updated by a write (1.5.4). Syncs the layer first."""
+    layer = bpy.context.view_layer
+    try:
+        layer.update()
+    except SystemError as exc:      # a Mantaflow script error left pending by an earlier depsgraph update (ops_physics run_fluid_op)
+        if "exception set" not in str(exc):   # raising it clears it, and the same call made again works
+            raise
+        layer.update()
+    held = layer.objects
+    out = [o.name for o in objs if o.name not in held]
+    if not out:
+        return {}
+    colls = sorted({c.name for o in objs if o.name in out for c in o.users_collection})
+    return {"notInViewLayer": out,
+            "viewLayerNote": ("%s %s in %s, which this view layer does not show (the collection is excluded, or not linked "
+                              "under the scene), so %s exist%s but never evaluate: they do not draw or render here, and a "
+                              "transform's world matrix is not updated. Link the collection under the scene "
+                              "(link_collection mode LINK), include it (set_collection_visibility exclude false), or "
+                              "link_objects move true %s into one the scene shows."
+                              % ("'%s'" % out[0] if len(out) == 1 else "%d objects" % len(out),
+                                 "sits" if len(out) == 1 else "sit", ", ".join("'%s'" % c for c in colls) or "no collection",
+                                 "it" if len(out) == 1 else "they", "s" if len(out) == 1 else "",
+                                 "it" if len(out) == 1 else "them"))}
+
+
 def object_info(obj, with_counts=True, children=None):
     """The pre-image/post-image record. Every number a round-trip assertion
     might need, in both Blender units and Unreal units."""
@@ -3095,3 +3123,7 @@ def guard_stepping(name, fn):
             return fn(*args, **kwargs)
     guarded._mif_b653_guarded = True
     return guarded
+
+
+# Set by the load_post handler (server.py), cleared by the first render_still after it: see ops_render._settle_first_render.
+FILE_FRESH = [False]

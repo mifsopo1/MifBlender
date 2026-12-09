@@ -42,8 +42,20 @@ The server reads these from the environment Claude Code starts in: `MIF_BLENDER_
 `MIF_TOOL_PACKS` (`lean`, `blender` for all tools, or a list of packs), `MIF_BLENDER_TIMEOUT` (seconds, default 180).
 `run_python` can be switched off in the add-on's preferences (untick Allow run_python).
 
+## One skill per kind of work
+
+For a kind of work, open its skill before the first step: `blender-modeling`, `blender-materials-and-baking`,
+`blender-rigging`, `blender-animation`, `blender-lighting-and-rendering`, `blender-physics` or
+`blender-export-and-hand-off`. Each one lists that area's tools and the book chapter to read first, by section; the
+traps the server knows for its packs are in a `TRAPS.md` beside it. A client without skills reads the same skill text
+with `mif_help('blender-modeling')`, and the traps with `mif_help('<pack>')`.
+
 ## The book
 
 The free book, *Building Games With AI Agents: The MifBridge Field Manual*, covers MifBlender. It is at
 https://github.com/mifsopo1/MifBridge-Field-Manual/releases/latest and https://mifshowcase.store/docs#books.
-A copy of its text ships inside the add-on: `book/README.md` in the installed MifBlender add-on folder.
+A copy of its text ships inside the add-on (`book/README.md` in the installed MifBlender add-on folder) and in
+this plugin (`book/manuscript/`, two folders up from this skill's own folder).
+`bl_book` searches that copy: call it (through `mif_call`) before the first step of a kind of work new to the
+session, without asking the user - it is local and free. *Use the book* in the add-on preferences, or `MIF_BOOK=off`,
+turns it off.

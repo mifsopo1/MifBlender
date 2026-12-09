@@ -1545,8 +1545,10 @@ _FILL_KEYS = ("object", "name", "vertices", "edges", "loopNear", "mode", "span",
 
 
 def op_fill_mesh_loop(params):
-    """Make a face from chosen vertices, or fill an open loop: one n-gon (NGON), triangles (TRIANGLES, beauty-shaped) or
-    a grid of quads (GRID - a subdivision-surface model stays quads).
+    """Make a face from chosen vertices, or fill an open loop: one n-gon (NGON), triangles (TRIANGLES, beauty-shaped),
+    a grid of quads (GRID - a subdivision-surface model stays quads) or a fan of triangles to a new centre vertex
+    (CENTER - any vertex count, no existing edge reused; offset pushes the centre along the loop's normal, outward from
+    the mesh's own centre, in mesh units).
 
     Name what to fill by vertices (indices: NGON makes one face through them, in the order the mesh connects them),
     edges (the loop's edge indices) or loopNear [x,y,z] (world: the open boundary loop nearest). GRID splits a closed
@@ -1563,19 +1565,23 @@ def op_fill_mesh_loop(params):
     reject_unknown(params, _FILL_KEYS, "fill_mesh_loop")
     obj = _target(params, "fill_mesh_loop")
     mode = str(take(params, "mode", default="NGON", kind=str)).upper()
-    if mode not in ("NGON", "TRIANGLES", "GRID"):
-        raise MifOpError("mode must be NGON, TRIANGLES or GRID, got %r. NOTHING was changed." % mode)
+    if mode not in ("NGON", "TRIANGLES", "GRID", "CENTER"):
+        raise MifOpError("mode must be NGON, TRIANGLES, GRID or CENTER, got %r. NOTHING was changed." % mode)
     given = [k for k in ("vertices", "edges", "loopNear") if params.get(k) is not None]
     if len(given) != 1:
         raise MifOpError("pass exactly one of vertices, edges or loopNear (got %s). NOTHING was changed."
                          % (", ".join(given) or "none"))
     if given[0] == "vertices" and mode != "NGON":
-        raise MifOpError("vertices make one NGON face; TRIANGLES and GRID fill a loop (edges or loopNear). NOTHING was "
-                         "changed.")
+        raise MifOpError("vertices make one NGON face; TRIANGLES, GRID and CENTER fill a loop (edges or loopNear). "
+                         "NOTHING was changed.")
     span = take_int(params, "span", default=None)
-    offset = take_int(params, "offset", default=0)
-    if mode != "GRID" and (params.get("span") is not None or params.get("offset") is not None):
-        raise MifOpError("span and offset are for GRID. NOTHING was changed.")
+    # offset: GRID's whole-number start along the loop, or CENTER's distance (mesh units) the new centre vertex is pushed
+    # along the loop's normal - outward from the mesh's own centre
+    offset = take_float(params, "offset", default=0.0) if mode == "CENTER" else take_int(params, "offset", default=0)
+    if mode not in ("GRID", "CENTER") and (params.get("span") is not None or params.get("offset") is not None):
+        raise MifOpError("span and offset are for GRID, and offset for CENTER. NOTHING was changed.")
+    if mode == "CENTER" and params.get("span") is not None:
+        raise MifOpError("span is for GRID; CENTER takes only offset. NOTHING was changed.")
     before = mesh_counts(obj)
     bm = _open(obj)
     try:
@@ -1603,6 +1609,29 @@ def op_fill_mesh_loop(params):
             geom = verts if edges is None else edges
             r = bmesh.ops.contextual_create(bm, geom=list(geom))
             made = list(r["faces"])
+        elif mode == "CENTER":
+            # A FAN TO A NEW CENTRE VERTEX (2026-12-07): any vertex count, never reuses an existing edge. Each new
+            # triangle runs against its boundary edge's own face, so the winding follows the mesh.
+            ring = _ordered((edges, list(dict.fromkeys(v for e in edges for v in e.verts))))
+            if ring is None:
+                raise MifOpError("CENTER needs one closed loop. NOTHING was changed.")
+            centre = sum((v.co for v in ring), Vector()) / len(ring)
+            nrm = Vector()
+            for i, a in enumerate(ring):
+                b = ring[(i + 1) % len(ring)]
+                nrm += Vector(((a.co.y - b.co.y) * (a.co.z + b.co.z), (a.co.z - b.co.z) * (a.co.x + b.co.x),
+                               (a.co.x - b.co.x) * (a.co.y + b.co.y)))
+            if nrm.length > 0:
+                nrm.normalize()
+                mesh_centre = sum((v.co for v in bm.verts), Vector()) / max(len(bm.verts), 1)
+                if nrm.dot(centre - mesh_centre) < 0:
+                    nrm.negate()
+            cv = bm.verts.new(centre + nrm * offset)
+            made = []
+            for e in edges:
+                lp = e.link_loops[0]
+                made.append(bm.faces.new((lp.link_loop_next.vert, lp.vert, cv)))
+            bm.verts.index_update()
         elif mode == "TRIANGLES":
             r = bmesh.ops.triangle_fill(bm, use_beauty=True, use_dissolve=False, edges=edges)
             made = [g for g in r["geom"] if isinstance(g, bmesh.types.BMFace)]
@@ -1652,6 +1681,9 @@ def op_fill_mesh_loop(params):
     if mode == "GRID":
         out["span"] = span
         out["offset"] = offset
+    if mode == "CENTER":
+        out["offset"] = offset
+        out["centreVertex"] = len(obj.data.vertices) - 1
     out.update(shared_data_note(obj))
     return out
 

@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="340" viewBox="0 0 800 340" font-family="Arial, Helvetica, sans-serif" font-size="15" fill="#1a1a1a">
+  <title>Rigid body bounce fades as the step rate rises</title>
+  <desc>A bar chart of how high a sphere rebounds after a 3 meter drop, against simulation steps per second, which is frames per second times substeps per frame. At 240 steps a second the rebound is about 1.4 to 1.6 meters. At 300 it is 0.91, at 360 it is 0.43, at 420 it is 0.13, and from 480 it is zero. Sixty frames a second at the default 10 substeps is 600 steps a second.</desc>
+  <rect width="800" height="340" fill="#ffffff"/>
+
+  <text x="20" y="28" font-weight="bold" font-size="17">Rebound after a 3 m drop</text>
+  <text x="20" y="48" font-size="13" fill="#555555">bounciness 0.95 on both bodies, baked; steps a second = frames a second x substeps a frame</text>
+
+  <path d="M90 70V260H760" fill="none" stroke="#777777" stroke-width="1.5"/>
+  <g stroke="#777777" stroke-width="1"><path d="M84 260H90"/><path d="M84 165H90"/><path d="M84 70H90"/></g>
+  <g font-size="13" fill="#555555" text-anchor="end">
+    <text x="78" y="264">0</text><text x="78" y="169">1 m</text><text x="78" y="74">2 m</text>
+  </g>
+
+  <g fill="#efefef" stroke="#1a1a1a" stroke-width="1.5">
+    <rect x="120" y="118" width="70" height="142"/>
+    <rect x="230" y="174" width="70" height="86"/>
+    <rect x="340" y="219" width="70" height="41"/>
+    <rect x="450" y="248" width="70" height="12"/>
+  </g>
+  <path d="M120 111H190" stroke="#1a1a1a" stroke-width="1.5" stroke-dasharray="4 3"/>
+  <path d="M560 260H630M670 260H740" stroke="#c2410c" stroke-width="4"/>
+
+  <g text-anchor="middle" font-size="13">
+    <text x="155" y="102">1.41 to 1.57 m</text>
+    <text x="265" y="166">0.91 m</text>
+    <text x="375" y="211">0.43 m</text>
+    <text x="485" y="240">0.13 m</text>
+    <text x="595" y="250" font-weight="bold" fill="#c2410c">0</text>
+    <text x="705" y="250" font-weight="bold" fill="#c2410c">0</text>
+  </g>
+  <g text-anchor="middle" font-weight="bold">
+    <text x="155" y="282">240</text><text x="265" y="282">300</text><text x="375" y="282">360</text>
+    <text x="485" y="282">420</text><text x="595" y="282">480</text><text x="705" y="282">600</text>
+  </g>
+  <text x="425" y="304" text-anchor="middle" font-size="13" fill="#555555">simulation steps a second</text>
+  <text x="705" y="304" text-anchor="middle" font-size="13" fill="#c2410c" font-weight="bold">60 fps x 10</text>
+  <text x="20" y="330" font-size="13" fill="#555555">Measured on Blender 4.4.0 and 5.2.1. At 60 frames a second, lower the substeps before you bake a bounce.</text>
+</svg>

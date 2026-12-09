@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="330" viewBox="0 0 800 330" font-family="Arial, Helvetica, sans-serif" font-size="15" fill="#1a1a1a">
+  <title>Bake, then save, then render</title>
+  <desc>Three boxes. Your session holds the scene and any simulation cache in memory. The saved file holds only what was saved. A second Blender renders the animation from the saved file. So the order is bake the physics, save the file, start the render, then read the frames back from disk.</desc>
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#1a1a1a"/></marker>
+  </defs>
+  <rect width="800" height="330" fill="#ffffff"/>
+
+  <g fill="#ffffff" stroke="#1a1a1a" stroke-width="1.5">
+    <rect x="30" y="50" width="210" height="110" rx="6"/>
+    <rect x="295" y="50" width="210" height="110" rx="6" fill="#efefef"/>
+    <rect x="560" y="50" width="210" height="110" rx="6"/>
+  </g>
+  <g text-anchor="middle">
+    <text x="135" y="80" font-weight="bold" font-size="17">Your session</text>
+    <text x="135" y="104" font-size="13">the Blender the agent drives;</text>
+    <text x="135" y="122" font-size="13">an unbaked cache lives</text>
+    <text x="135" y="140" font-size="13">here, in memory only</text>
+    <text x="400" y="80" font-weight="bold" font-size="17">The saved file</text>
+    <text x="400" y="104" font-size="13">holds what was there at</text>
+    <text x="400" y="122" font-size="13">the last save, and nothing</text>
+    <text x="400" y="140" font-size="13">changed since</text>
+    <text x="665" y="80" font-weight="bold" font-size="17">A second Blender</text>
+    <text x="665" y="104" font-size="13">renders the animation</text>
+    <text x="665" y="122" font-size="13">from the saved file,</text>
+    <text x="665" y="140" font-size="13">not from your session</text>
+  </g>
+  <g fill="none" stroke="#1a1a1a" stroke-width="1.5">
+    <path d="M240 105H293" marker-end="url(#a)"/>
+    <path d="M505 105H558" marker-end="url(#a)"/>
+  </g>
+  <text x="267" y="42" text-anchor="middle" font-size="13" font-weight="bold">save</text>
+  <text x="532" y="42" text-anchor="middle" font-size="13" font-weight="bold">render</text>
+
+  <g font-size="14">
+    <text x="30" y="204" font-weight="bold">The order</text>
+    <text x="30" y="228">1  Bake the physics.</text>
+    <text x="230" y="228">2  Save the file.</text>
+    <text x="400" y="228">3  Start the render.</text>
+    <text x="590" y="228">4  Read frames from disk.</text>
+  </g>
+  <text x="30" y="268" font-size="13" font-weight="bold" fill="#c2410c">Skip step 1: rigid and soft bodies render frozen. Skip step 2: the render shows the old scene.</text>
+  <text x="30" y="290" font-size="13" fill="#555555">A check that steps the simulation inside your session proves nothing about the second Blender.</text>
+  <text x="30" y="308" font-size="13" fill="#555555">Step 4 compares two frames far apart. A still can't show that nothing moves.</text>
+</svg>

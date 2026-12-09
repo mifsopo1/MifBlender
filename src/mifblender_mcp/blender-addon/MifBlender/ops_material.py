@@ -2943,10 +2943,14 @@ def bake_visibility_problems(obj, role, scene=None, selects=True):
     # THE VIEW LAYER SYNCS LAZILY (measured 2026-11-26 on 3.6, 4.2, 5.0, 5.2): an object linked a moment ago in the
     # same call - an op that makes a mesh and bakes it - is missing from view_layer.objects until the layer updates,
     # so it was refused as excluded. Synced once before an absence is believed.
-    if vl.objects.get(obj.name) is None:
+    # The exclude flags are read as well: view_layer.objects is rebuilt lazily in BOTH directions, and an object whose
+    # collection was excluded a moment ago can still be listed there, so a bake went ahead into an excluded collection.
+    chains = _layer_chains(obj, vl)
+    excluded = bool(chains) and all(any(lc.exclude for lc in ch) for ch in chains)
+    if vl.objects.get(obj.name) is None and not excluded:
         vl.update()
-    if vl.objects.get(obj.name) is None:
-        excl = [lc.name for ch in _layer_chains(obj, vl) for lc in ch if lc.exclude]
+    if vl.objects.get(obj.name) is None or excluded:
+        excl = [lc.name for ch in chains for lc in ch if lc.exclude]
         probs.append("%s '%s' is not in the view layer (its collection is excluded) - include the collection%s"
                      % (role, obj.name, " (set_collection_visibility exclude false on %s)" % _quoted(excl)
                                         if excl else ""))
@@ -6484,6 +6488,32 @@ def op_add_procedural_texture(params):
             "readback": node_readback(tex, values=True),
             "uvMapNote": _uv_map_note(mat, uv_map),
         }
+        # HOW MANY FEATURES ACROSS THE PART (2026-12-08). The tool's scale and the pattern node's own Scale multiply, so a
+        # cold model asking for "fine worn metal" with scale 40 and settings {Scale: 40} drew 1,600 noise cells per metre,
+        # 3,600 on its bump: on a gun the size of a forearm that is speckle, and it was the look an outside comparison
+        # ruled out. Counted across the largest local dimension of the meshes using the material (Object and World space
+        # are per metre; Generated and UV span the part once), and warned past 150.
+        node_scale = tex.inputs.get("Scale")
+        node_scale = float(node_scale.default_value) if node_scale is not None and not node_scale.is_linked else 1.0
+        map_scale = (max(abs(float(v)) for v in mapping_node.inputs["Scale"].default_value)
+                     if mapping_node is not None else 1.0)
+        sp = str(box_space or space or ("UV" if uv_map else "Generated")).strip().lower()
+        sizes = [max(o.dimensions[i] / max(abs(o.scale[i]), 1e-9) for i in range(3))
+                 for o in bpy.data.objects if o.type == "MESH" and mat.name in [s.material.name for s in o.material_slots
+                                                                               if s.material]]
+        size = max(sizes) if sizes else None
+        across = node_scale * map_scale * ((size or 1.0) if sp in ("object", "world") else 1.0)
+        out["featuresAcross"] = {"perUnit": round(node_scale * map_scale, 4), "space": sp,
+                                 "partSize": round(size, 4) if size is not None else None,
+                                 "acrossPart": round(across, 1)}
+        ntkey = "".join(c for c in str(ntype).lower() if c.isalnum())        # "noise" or "ShaderNodeTexNoise" alike
+        if any(k in ntkey for k in ("noise", "voronoi", "musgrave", "gabor")) and across > 150:
+            out["warnings"] = ["about %d %s features across the part (node Scale %g x mapping %g%s): at that density a "
+                               "pattern reads as all-over speckle, not wear. Machined or painted metal is flat colour, "
+                               "metallic and roughness per part, with wear along its edges (bl_compose_maps edges on a "
+                               "bake); keep a grain or grime pattern to a few dozen features across the part."
+                               % (across, ntype, node_scale, map_scale,
+                                  " x %.3g m" % size if sp in ("object", "world") and size else "")]
         if ramp_node is not None:
             out["colorRamp"] = color_ramp_stops(ramp_node)
         if target is None:

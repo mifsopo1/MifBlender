@@ -49,7 +49,7 @@ import bmesh
 import bpy
 
 from .ops_common import (colorspace_set, remove_objects, data_name_report, write_rna_property, MifOpError, assign_id_name, check_axis_dict, finite_float, finite_floats,
-                         finite_int, get_object, mesh_counts, mesh_shape, object_info,
+                         finite_int, get_object, mesh_counts, mesh_shape, object_info, outside_view_layer_note,
                          reject_unknown, require_editable, rnd, selection_restore,
                          selection_snapshot, select_only, take, take_bool, take_float, take_int, drawn_instances,
                          rotation_mode_note,
@@ -80,6 +80,12 @@ PRIMITIVES = {
     # NO enter_editmode on this operator - passing one is a TypeError, hence the opt-out flag.
     "torus":     {"fn": "primitive_torus_add",      "size": None, "noEnterEditmode": True,
                   "extras": ("major_radius", "minor_radius", "major_segments", "minor_segments")},
+    # A HOLLOW TUBE OPEN AT BOTH ENDS (2026-12-08): a gun barrel, a pipe, a sleeve. Blender has no such primitive, and
+    # a small model asked for "six hollow barrels" made closed cylinders (a cylinder with a cylinder cut short of the
+    # muzzle, or a Solidify that left the ends capped), which read solid from the front. Built here with bmesh: one
+    # closed, watertight part with a through bore (Euler characteristic 0), the reply measuring that the bore is open.
+    "pipe":      {"fn": None,                       "size": "radius",
+                  "extras": ("vertices", "depth", "inner_radius")},
 }
 
 # Accepted request key -> the Blender kwarg it maps to. Only these are ever forwarded.
@@ -91,6 +97,7 @@ EXTRA_KEYS = {
     # A DONUT'S SEGMENTS (2026-10-05): primitive_torus_add's own major_segments / minor_segments (48 x 12 by default;
     # the donut case wanted 48 x 18) - the other torus kwargs were reachable and these two were not.
     "majorSegments": "major_segments", "minorSegments": "minor_segments",
+    "innerRadius": "inner_radius",
 }
 INT_KWARGS = ("segments", "ring_count", "subdivisions", "vertices",
               "x_subdivisions", "y_subdivisions", "major_segments", "minor_segments")
@@ -104,7 +111,65 @@ CREATE_PRIMITIVE_PARAMS = (
     "segments", "ringCount", "subdivisions", "vertices", "depth",
     "radius1", "radius2", "xSubdivisions", "ySubdivisions", "fillType",
     "majorRadius", "minorRadius", "majorSegments", "minorSegments", "collection", "alignZ", "alignUp",
+    "innerRadius",
 )
+
+
+def _pipe_mesh(name, radius, inner, depth, sides):
+    """A watertight tube along local Z, centred on the origin: outer wall, bore wall and an annulus at each end, quads
+    only, normals out of the material. UVs: outer wall on v 0-0.5, bore on 0.5-0.9, the two annuli below, so nothing
+    is collapsed."""
+    bm = bmesh.new()
+    h = depth / 2.0
+    def ring(r, z):
+        return [bm.verts.new((r * math.cos(2 * math.pi * i / sides), r * math.sin(2 * math.pi * i / sides), z))
+                for i in range(sides)]
+    ob, ot, ib, it = ring(radius, -h), ring(radius, h), ring(inner, -h), ring(inner, h)
+    bm.verts.ensure_lookup_table()
+    uv_of = {}
+    for i in range(sides):
+        j = (i + 1) % sides
+        u0, u1 = i / sides, (i + 1) / sides
+        f = bm.faces.new((ob[i], ob[j], ot[j], ot[i]))           # outer wall, facing out
+        uv_of[f] = [(u0, 0.0), (u1, 0.0), (u1, 0.5), (u0, 0.5)]
+        f = bm.faces.new((ib[j], ib[i], it[i], it[j]))           # bore wall, facing the axis
+        uv_of[f] = [(u1, 0.5), (u0, 0.5), (u0, 0.9), (u1, 0.9)]
+        f = bm.faces.new((ot[i], ot[j], it[j], it[i]))           # muzzle (+Z) annulus, facing +Z
+        uv_of[f] = [(u0 * 0.5, 0.95), (u1 * 0.5, 0.95), (u1 * 0.5, 0.91), (u0 * 0.5, 0.91)]
+        f = bm.faces.new((ob[j], ob[i], ib[i], ib[j]))           # breech (-Z) annulus, facing -Z
+        uv_of[f] = [(0.5 + u1 * 0.5, 0.95), (0.5 + u0 * 0.5, 0.95), (0.5 + u0 * 0.5, 0.91), (0.5 + u1 * 0.5, 0.91)]
+    uvl = bm.loops.layers.uv.new("UVMap")
+    for f, uvs in uv_of.items():
+        for loop, uv in zip(f.loops, uvs):
+            loop[uvl].uv = uv
+    me = bpy.data.meshes.new(name or "Pipe")
+    bm.to_mesh(me)
+    bm.free()
+    return me
+
+
+def pipe_bore_report(obj, radius, inner, depth):
+    """Measured off the object, never the request: is the bore open at both ends (rays along the axis, started outside
+    one end, reach past the other without a hit), and is the part closed with a through hole (Euler characteristic 0).
+    In the object's own space, where the tube runs along Z."""
+    from mathutils import Vector                      # noqa: PLC0415
+    me = obj.data
+    edges = {}
+    for p in me.polygons:
+        for k in p.edge_keys:
+            edges[k] = edges.get(k, 0) + 1
+    chi = len(me.vertices) - len(me.edges) + len(me.polygons)
+    bpy.context.view_layer.update()
+    blocked = []
+    for ox, oy in ((0.0, 0.0), (inner * 0.6, 0.0), (0.0, -inner * 0.6)):
+        hit = obj.ray_cast(Vector((ox, oy, -depth)), Vector((0.0, 0.0, 1.0)), distance=2.0 * depth)
+        if hit[0]:
+            blocked.append([round(ox, 6), round(oy, 6), round(hit[1].z, 6)])
+    out = {"innerRadius": round(inner, 6), "wall": round(radius - inner, 6), "eulerCharacteristic": chi,
+           "watertight": all(n == 2 for n in edges.values()), "openAtBothEnds": not blocked}
+    if blocked:
+        out["blockedAt"] = blocked
+    return out
 
 
 def _align_z_euler(z_raw, up_raw, tail):
@@ -279,13 +344,38 @@ def op_create_primitive(params):
     if not spec.get("noEnterEditmode"):
         kwargs["enter_editmode"] = False
 
+    pipe = None
+    if kind == "pipe":
+        p_r = kwargs.get("radius", 1.0)
+        p_in = kwargs.get("inner_radius", 0.6 * p_r)
+        p_d = kwargs.get("depth", 2.0)
+        p_n = kwargs.get("vertices", 32)
+        if not (p_r > 0 and p_d > 0):
+            raise MifOpError("a pipe needs radius > 0 and depth > 0, got radius %s depth %s. NOTHING was created."
+                             % (p_r, p_d))
+        if not (0 < p_in < p_r):
+            raise MifOpError("innerRadius is the bore and must lie between 0 and radius (%s), got %s - a bore at or "
+                             "past the outside leaves no wall. NOTHING was created." % (p_r, p_in))
+        if not (3 <= p_n <= 1024):
+            raise MifOpError("vertices (sides round the tube) is 3 to 1024, got %s. NOTHING was created." % p_n)
+        if align not in (None, "WORLD"):
+            raise MifOpError("a pipe is placed by location and rotation or alignZ; align %s is not supported for it. "
+                             "NOTHING was created." % align)
+        pipe = (p_r, p_in, p_d, int(p_n))
+
     _require_object_mode("create_primitive")
     coll = _resolve_collection(params) if params.get("collection") is not None else None
 
     snapshot = selection_snapshot()
     before = set(bpy.data.objects.keys())
     try:
-        getattr(bpy.ops.mesh, spec["fn"])(**kwargs)
+        if pipe is not None:
+            obj = bpy.data.objects.new(name or "Pipe", _pipe_mesh(name, pipe[0], pipe[1], pipe[2], pipe[3]))
+            (coll or bpy.context.collection).objects.link(obj)
+            obj.location = kwargs["location"]
+            obj.rotation_euler = kwargs["rotation"]
+        else:
+            getattr(bpy.ops.mesh, spec["fn"])(**kwargs)
         made = [n for n in bpy.data.objects.keys() if n not in before]
         if len(made) != 1:
             raise MifOpError("expected exactly one new object, got %d (%s). NOTHING usable was "
@@ -318,6 +408,10 @@ def op_create_primitive(params):
     # here and nested there would be two shapes for one thing, and an agent that creates a
     # primitive and then re-reads it would get different keys for identical data.
     out = {"object": object_info(obj), "created": True, "kind": kind, "rotationUnit": "radians"}
+    if pipe is not None:
+        out["bore"] = pipe_bore_report(obj, pipe[0], pipe[1], pipe[2])
+        if not out["bore"]["openAtBothEnds"] or out["bore"]["eulerCharacteristic"] != 0:
+            out["warnings"] = ["the pipe's bore did not measure open at both ends: %s" % out["bore"]]
     if align_z is not None:
         from mathutils import Vector                  # noqa: PLC0415
         bpy.context.view_layer.update()
@@ -431,6 +525,9 @@ def op_transform_object(params):
             pivot_held = round((obj.matrix_world @ pivot_local - pivot_world).length, 6)
 
     out = {"object": object_info(obj), "name": obj.name, "before": before, "relative": relative}
+    # OUTSIDE THE VIEW LAYER NOTHING EVALUATES (1.5.4, found 2026-12-06): an object in a collection the scene does not hold took
+    # the write and answered ok, with its world matrix still at the origin - 96 objects stayed there, unsaid. It is named.
+    stale = outside_view_layer_note([obj])
     if pivot_world is not None:
         out["pivot"] = pivot_shown
         out["pivotWorld"] = rnd(list(pivot_world))
@@ -446,6 +543,20 @@ def op_transform_object(params):
     }
     out["after"]["rotationInForce"] = _rotation_in_force(obj)
     out["rotationUnit"] = "radians"
+    if stale:
+        # `after` read the world matrix, which was not evaluated: say what the properties hold instead.
+        out["after"]["notEvaluated"] = True
+        out["after"]["propertiesNow"] = {"location": rnd(list(obj.location)), "scale": rnd(list(obj.scale)),
+                                         "rotationInForce": out["after"]["rotationInForce"]}
+        out.update(stale)
+        out["warnings"] = ["the object's properties were written, but its world matrix was NOT evaluated and `after` is "
+                           "stale: " + stale["viewLayerNote"]]
+    elif want_loc is not None and not relative and pivot_world is None and obj.parent is None:
+        wl = out["after"]["location"]
+        if any(abs(a - b) > 1e-3 for a, b in zip(wl, want_loc)):
+            out["warnings"] = ["asked for location %s and the world matrix reads %s: something else moves '%s' (a "
+                               "constraint, a driver, or an animation) or the write did not take"
+                               % (rnd(list(want_loc)), wl, obj.name)]
     if want_rot is not None:
         big = [axis for axis, v in zip("xyz", want_rot) if abs(v) > 2 * math.pi + 1e-9]
         if big:
@@ -3366,11 +3477,18 @@ def _created(obj, coll, want_type, verb, requested=None):
                list(bpy.data.collections) + [bpy.context.scene.collection]):
         raise MifOpError("%s made '%s' and it is in NO collection, so it is in no scene - "
                          "invisible, unrendered and absent from the outliner." % (verb, obj.name))
-    return {"ok": True, "name": obj.name, "type": obj.type, "collection": coll.name,
-            "requestedName": requested,
-            "nameWasSuffixed": bool(requested is not None and obj.name != requested),
-            "location": rnd(list(obj.location)), "rotation": rnd(list(obj.rotation_euler)),
-            **(data_name_report(obj.data, requested) if requested and obj.type != "MESH" else {})}
+    out = {"ok": True, "name": obj.name, "type": obj.type, "collection": coll.name,
+           "requestedName": requested,
+           "nameWasSuffixed": bool(requested is not None and obj.name != requested),
+           "location": rnd(list(obj.location)), "rotation": rnd(list(obj.rotation_euler)),
+           **(data_name_report(obj.data, requested) if requested and obj.type != "MESH" else {})}
+    # A COLLECTION OUTSIDE THE VIEW LAYER (1.5.4, found 2026-12-06): an object made there exists and is in a scene's data, but
+    # the depsgraph never evaluates it - it does not draw or render, and transform_object's world matrix stayed at the origin
+    # for 96 of them with nothing said. Same keys duplicate_object has used since its own report.
+    note = outside_view_layer_note([obj])
+    if note:
+        out.update(note)
+    return out
 
 
 def op_create_empty(params):
@@ -3686,6 +3804,10 @@ def _curve_pointer(params, key, targets, tail):
     return ob
 
 
+_FILL_MODES_3D = ("FULL", "BACK", "FRONT", "HALF")
+_FILL_MODES_2D = ("BOTH", "BACK", "FRONT", "NONE")
+
+
 def _curve_plan(params, targets, tail):
     """[(attribute, value)] for every curve data key given, all checked before any is written."""
     plan = []
@@ -3694,7 +3816,21 @@ def _curve_plan(params, targets, tail):
             continue
         if attr not in bpy.types.Curve.bl_rna.properties:
             raise MifOpError("this Blender's curves have no %s, so %s would be ignored. %s" % (attr, key, tail))
-        if kind == "enum":
+        if key == "fillMode":
+            # THE LIST DEPENDS ON THE CURVE'S DIMENSIONS (2026-12-07; measured on 4.2.17 and 5.0.1 by setting each value
+            # on a 2D and a 3D curve): a 3D curve takes FULL, BACK, FRONT, HALF; a 2D one BOTH, BACK, FRONT, NONE. The
+            # type-level enum_items always lists the 3D set, which refused every 2D value.
+            val = str(params.get(key) or "").upper()
+            for tname in targets:
+                ob = bpy.data.objects.get(tname)
+                dims = getattr(getattr(ob, "data", None), "dimensions", "3D")
+                allowed = _FILL_MODES_2D if dims == "2D" else _FILL_MODES_3D
+                if val not in allowed:
+                    raise MifOpError("fillMode must be one of %s for '%s', a %s curve (a 2D curve takes %s; a 3D curve "
+                                     "%s), got %r. %s"
+                                     % (", ".join(allowed), tname, dims, ", ".join(_FILL_MODES_2D),
+                                        ", ".join(_FILL_MODES_3D), params.get(key), tail))
+        elif kind == "enum":
             items = [e.identifier for e in bpy.types.Curve.bl_rna.properties[attr].enum_items]
             val = str(params.get(key) or "").upper()
             if val not in items:
@@ -3748,7 +3884,7 @@ def op_set_curve(params):
 
     The curve counterpart of set_camera and set_light. One of object, objects [...] or collection (every CURVE object
     in it). bevelMode ROUND | OBJECT | PROFILE, bevelObject and taperObject (a CURVE object's name; null clears it),
-    taperRadiusMode, fillMode (enum names from this Blender's own lists), resolutionU and bevelResolution (1-64),
+    taperRadiusMode (enum names from this Blender's own list), fillMode (by the curve's dimensions: 3D FULL, BACK, FRONT, HALF; 2D BOTH, BACK, FRONT, NONE), resolutionU and bevelResolution (1-64),
     bevelDepth, extrude, offset; and the path settings a Follow Path constraint or a Curve modifier reads: usePath,
     pathDuration (frames the path takes), evalTime (the position along it, in those frames - key it to animate),
     usePathFollow, usePathClamp, useStretch, useDeformBounds, useRadius. Every value is checked before anything is written, and a pointer to an object that
@@ -6540,7 +6676,9 @@ def op_create_mesh(params):
                                          keep the object - its modifiers, parent, children, constraints, collections and
                                          transform - and swap in the new mesh. Vertex-group weights and shape keys carry
                                          over by vertex index when the count is unchanged (keys as offsets from the
-                                         basis), and are dropped and listed otherwise; material slots carry over unless
+                                         basis), and are dropped and listed otherwise; custom attributes (a colour a
+                                         material reads) carry over when their domain's element count is unchanged -
+                                         attributesCarried and attributesDropped {name, reason} say which; material slots carry over unless
                                          materials or materialIndices are given; the old mesh is removed when nothing
                                          else uses it. With no such object the mesh is created as usual (replaced false)
 
@@ -6710,6 +6848,62 @@ def op_create_mesh(params):
     return out
 
 
+# CUSTOM ATTRIBUTES THROUGH replaceData (2026-12-07): a colour or weight attribute a material reads lives in the mesh,
+# so swapping the mesh dropped it without a word and the part rendered grey. Carried when the domain's element count
+# still matches, listed either way. Built-in layers (shape, smoothing, material index, creases, bevel weights) belong to
+# the new geometry and are never carried; UV maps have their own handling.
+_FIELD_OF = {"FLOAT": "value", "INT": "value", "BOOLEAN": "value", "INT8": "value", "FLOAT_VECTOR": "vector",
+             "FLOAT2": "vector", "FLOAT_COLOR": "color", "BYTE_COLOR": "color"}
+_FLAT_WIDTH = {"FLOAT": 1, "INT": 1, "BOOLEAN": 1, "INT8": 1, "FLOAT_VECTOR": 3, "FLOAT2": 2, "FLOAT_COLOR": 4,
+               "BYTE_COLOR": 4}
+_BUILTIN_ATTRS = {"position", "sharp_face", "sharp_edge", "material_index", "crease_vert", "crease_edge",
+                  "bevel_weight_vert", "bevel_weight_edge", "id"}
+
+
+def _domain_size(mesh, domain):
+    return {"POINT": len(mesh.vertices), "EDGE": len(mesh.edges), "FACE": len(mesh.polygons),
+            "CORNER": len(mesh.loops)}.get(domain)
+
+
+def _snapshot_custom_attributes(mesh):
+    """[(name, domain, data_type, flat values | None, size)] for each custom attribute, read before the mesh is swapped."""
+    rows = []
+    uv_names = {u.name for u in mesh.uv_layers}
+    for a in mesh.attributes:
+        if a.name.startswith(".") or a.name in _BUILTIN_ATTRS or a.name in uv_names or getattr(a, "is_internal", False):
+            continue
+        size = _domain_size(mesh, a.domain)
+        field, width = _FIELD_OF.get(a.data_type), _FLAT_WIDTH.get(a.data_type)
+        flat = None
+        if field is not None and size:
+            kind = float if a.data_type in ("FLOAT", "FLOAT_VECTOR", "FLOAT2", "FLOAT_COLOR", "BYTE_COLOR") else int
+            flat = [kind(0)] * (size * width)
+            a.data.foreach_get(field, flat)
+        rows.append((a.name, a.domain, a.data_type, flat, size))
+    return rows
+
+
+def _restore_custom_attributes(mesh, rows):
+    """(carried names, [{name, reason}]) after the new mesh is in place."""
+    carried, dropped = [], []
+    for name, domain, dtype, flat, size in rows:
+        if name in mesh.attributes:
+            dropped.append({"name": name, "reason": "the new mesh already has an attribute of this name"})
+            continue
+        if flat is None:
+            dropped.append({"name": name, "reason": "its type %s is not carried" % dtype})
+            continue
+        now = _domain_size(mesh, domain)
+        if now != size:
+            dropped.append({"name": name, "reason": "its %s domain had %d elements and the new mesh has %d"
+                                                    % (domain, size, now)})
+            continue
+        new = mesh.attributes.new(name=name, type=dtype, domain=domain)
+        new.data.foreach_set(_FIELD_OF[dtype], flat)
+        carried.append(name)
+    return carried, dropped
+
+
 def _replace_mesh_data(obj, mesh, groups, slots_given, params, placed, want_scale):
     """Swap `mesh` in as `obj`'s data, keeping the object and what hangs off it; say what carried over."""
     old = obj.data
@@ -6731,6 +6925,7 @@ def _replace_mesh_data(obj, mesh, groups, slots_given, params, placed, want_scal
         for kb in keys.key_blocks:
             key_rows.append((kb.name, kb.value, kb.relative_key.name, kb.mute, kb.slider_min, kb.slider_max,
                              [tuple(c - o for c, o in zip(d.co, b[i])) for i, d in enumerate(kb.data)]))
+    old_attrs = _snapshot_custom_attributes(old)
     old_mats = list(old.materials)
     old_name = old.name
     # THE GROUP NAMES ARE THE MESH'S TOO since Blender 3.0 (Mesh.vertex_group_names): swapping the data empties
@@ -6782,6 +6977,7 @@ def _replace_mesh_data(obj, mesh, groups, slots_given, params, placed, want_scal
                 kb.relative_key = made[rel][0]
     elif key_rows:
         dropped_keys = [r[0] for r in key_rows]
+    attrs_carried, attrs_dropped = _restore_custom_attributes(mesh, old_attrs)
     old_removed = False
     old_left = old.users
     if old.users == 0:
@@ -6813,6 +7009,7 @@ def _replace_mesh_data(obj, mesh, groups, slots_given, params, placed, want_scal
                  "collections": sorted(c.name for c in obj.users_collection)},
         "vertexGroupWeightsCarried": kept_weights, "vertexGroupWeightsDropped": dropped_weights,
         "shapeKeysCarried": kept_keys, "shapeKeysDropped": dropped_keys,
+        "attributesCarried": attrs_carried, "attributesDropped": attrs_dropped,
         "carryNote": (None if same_count or not (dropped_weights or dropped_keys) else
                       "the vertex count changed (%d -> %d), so weights and shape keys could not be carried by index: "
                       "the group names stay on the object, empty" % (n_old, n_new)),

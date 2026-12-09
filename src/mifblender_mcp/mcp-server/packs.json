@@ -42,6 +42,7 @@
     "bl_artifact_inventory",
     "bl_batch",
     "bl_batch_rename",
+    "bl_book",
     "bl_call_log",
     "bl_call_operator",
     "bl_clear_scene",
@@ -1129,6 +1130,7 @@
     "bl_sdf_union",
     "bl_set_face_sets",
     "bl_set_metaball",
+    "bl_set_object_mode",
     "bl_smooth_vertices",
     "bl_split_plates",
     "bl_subdivide_multires",
@@ -2663,6 +2665,7 @@
     "bl_load_clip",
     "bl_look_studio",
     "bl_orient_clip",
+    "bl_pick_pixel",
     "bl_preview_garment",
     "bl_render_animation",
     "bl_render_batch",
@@ -2717,7 +2720,7 @@
      ]
     },
     {
-     "rule": "bl_render_still writes its resolution_x, resolution_y, percentage, samples, file_path and frame into the scene, and they stay after the render - a small test still leaves the scene small. samples goes to the engine active at that moment (samplesOn); set the engine first.",
+     "rule": "bl_render_still puts resolution, percentage, samples and file_path back after the render (settingsRestored lists them), so do not reset them; frame stays. samples goes to the active engine (samplesOn); set the engine first.",
      "tools": [
       "bl_render_still"
      ]
@@ -2895,6 +2898,7 @@
     "bl_export_mirrored_side",
     "bl_export_scene",
     "bl_export_vertex_positions",
+    "bl_game_ready_on_build",
     "bl_hair_to_cards",
     "bl_heightmap_from_mesh",
     "bl_kit_audit",

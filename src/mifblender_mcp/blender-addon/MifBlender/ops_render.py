@@ -35,6 +35,7 @@ import time
 import bpy
 from mathutils import Vector
 
+from . import ops_common
 from . import childproc                          # no window; one heavy job at a time under a memory ceiling
 
 from .ops_common import (set_data_colorspace, abs_output_path, MifOpError, get_object, simulation_guard, _is_id_struct, check_output_path, check_writable_dir, finite_float, finite_floats, finite_int,
@@ -2124,6 +2125,9 @@ def op_set_render_settings(params):
         sc.render.film_transparent = want_film
     if want_exposure is not None:
         sc.view_settings.exposure = want_exposure
+        # READ BACK off the scene (1.5.4): applied was empty after an exposure-only call, so a write that landed read as
+        # one that was dropped.
+        applied["exposure"] = round(float(sc.view_settings.exposure), 6)
     if want_denoise is not None:
         if hasattr(sc, "cycles") and "CYCLES" in sc.render.engine:
             sc.cycles.use_denoising = want_denoise
@@ -2218,8 +2222,14 @@ def _parse_region(params, sc, tail):
     if (not isinstance(raw, (list, tuple)) or len(raw) != 4
             or any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in raw)):
         raise MifOpError("%s is [x0, y0, x1, y1], got %r. %s" % ("region" if reg is not None else "regionPx", raw, tail))
-    w = sc.render.resolution_x * sc.render.resolution_percentage / 100.0
-    h = sc.render.resolution_y * sc.render.resolution_percentage / 100.0
+    # THE RESOLUTION THIS RENDER USES (1.5.4): resolutionX/resolutionY/percentage in the call are applied AFTER the region
+    # is parsed, so a box in pixels was converted against the scene's stored size. Read the call's own values first.
+    def _dim(key, stored):
+        v = params.get(key)
+        return stored if (v is None or isinstance(v, bool) or not isinstance(v, (int, float)) or v <= 0) else v
+    pct = _dim("percentage", sc.render.resolution_percentage)
+    w = _dim("resolutionX", sc.render.resolution_x) * pct / 100.0
+    h = _dim("resolutionY", sc.render.resolution_y) * pct / 100.0
     box = finite_floats(list(raw), "region" if reg is not None else "regionPx")
     if reg is not None:
         x0, y0, x1, y1 = box
@@ -2446,6 +2456,7 @@ def op_render_still(params):
     used_camera = sc.camera.name if sc.camera is not None else None
     render_engine = sc.render.engine
     device_state = cycles_device_state(sc) if "CYCLES" in render_engine else None
+    settled = _settle_first_render(sc, render_engine)
     t0 = time.time()
     try:
         bpy.ops.render.render(write_still=write_still)
@@ -2510,6 +2521,7 @@ def op_render_still(params):
         "camera": used_camera,
         "sequencer": sequencer_renders(sc),
         "elapsedSeconds": round(elapsed, 3),
+        "firstRenderSinceOpen": settled,
         "filePath": wrote or target,
         # FRESH, not merely present. `stale is False` means the file changed across the render;
         # a file that was already there and did not change is reported as NOT written, with
@@ -2574,6 +2586,32 @@ def op_render_still(params):
         changed = fingerprint_diff(fp_before, scene_fingerprint(sc))
         out["sceneReadBack"] = {"unchanged": not changed, "changed": changed[:20] or None}
     return out
+
+
+def _settle_first_render(sc, engine):
+    """THE FIRST RENDER AFTER A FILE LOAD (found 2026-12-06): EEVEE's shadow and light-probe caches are built by the first
+    render of a loaded file, and that render came out up to 4/255 darker over a quarter of a frame than the same camera
+    in a fresh process, so "save, re-open, render" proved a change that was not in the file. A throwaway 10 percent,
+    one-sample pass builds the caches first. Returns True when this render is the first since a file was opened (the
+    reply says so either way), None when it is not. The flag is set by the load_post handler in server.py."""
+    if not ops_common.FILE_FRESH[0]:
+        return None
+    ops_common.FILE_FRESH[0] = False
+    if "EEVEE" not in engine:
+        return True
+    pct, taa = sc.render.resolution_percentage, getattr(sc.eevee, "taa_render_samples", None)
+    try:
+        sc.render.resolution_percentage = 10
+        if taa is not None:
+            sc.eevee.taa_render_samples = 1
+        bpy.ops.render.render(write_still=False)
+    except Exception:
+        pass                                # a failed warm-up must never cost the real render
+    finally:
+        sc.render.resolution_percentage = pct
+        if taa is not None:
+            sc.eevee.taa_render_samples = taa
+    return True
 
 
 def _still_settings(sc):
@@ -4663,9 +4701,22 @@ _WR_VIEW_KEYS = ("name", "camera", "reference", "size")
 _WR_MAX_HANDLES = 512
 
 
-def _wr_frame(cam, sc):
-    """The camera's frame corners (camera space) as the scene's render settings make it: tr, br, bl, tl."""
-    return [Vector(c) for c in cam.data.view_frame(scene=sc)]
+def _wr_frame(cam, sc, size=None):
+    """The camera's frame corners (camera space): tr, br, bl, tl, on the plane z = -1.
+
+    With `size` [w, h] the frame is the one the camera has at THAT picture size - its sensor fit, shift, lens and orthographic
+    scale applied to that aspect (1.5.4: the camera's own projection matrix at w x h, square pixels), the scene's render
+    resolution never read or touched. Without it, the scene's render settings make it (view_frame)."""
+    if size is None:
+        return [Vector(c) for c in cam.data.view_frame(scene=sc)]
+    dg = bpy.context.evaluated_depsgraph_get()
+    inv = cam.evaluated_get(dg).calc_matrix_camera(dg, x=int(size[0]), y=int(size[1]), scale_x=1.0, scale_y=1.0).inverted()
+    out = []
+    for nx, ny in ((1.0, 1.0), (1.0, -1.0), (-1.0, -1.0), (-1.0, 1.0)):
+        v = inv @ Vector((nx, ny, -1.0, 1.0))
+        p = v.xyz / v.w
+        out.append(p * (1.0 / -p.z) if cam.data.type != "ORTHO" else Vector((p.x, p.y, -1.0)))
+    return out
 
 
 def _wr_ray(view, px):
@@ -4820,12 +4871,11 @@ def op_warp_to_reference(params):
         else:
             raise MifOpError("views[%d] needs reference (the picture its pixels count in) or size [w, h]. %s"
                              % (i, tail))
-        frame = _wr_frame(cam, sc)
-        fw, fh = (frame[1] - frame[2]).length, (frame[3] - frame[2]).length
-        if fh <= 0 or w <= 0 or h <= 0 or abs((fw / fh) / (w / float(h)) - 1.0) > 0.02:
-            raise MifOpError("view %s is %dx%d (aspect %.4f) and camera %s's frame %.4f - set the render resolution "
-                             "to the picture's aspect (solve_camera_from_reference setResolution), or its pixels land "
-                             "elsewhere. %s" % (name, w, h, w / float(h), cam.name, fw / fh if fh else 0, tail))
+        # EACH VIEW'S FRAME IS COMPUTED FROM ITS OWN PICTURE (1.5.4): a model sheet's views have different aspects (front
+        # 216x305, side 171x339) and the one scene resolution refused every pair of them. The scene is not read or touched.
+        if w <= 0 or h <= 0:
+            raise MifOpError("view %s is %dx%d - a picture has pixels. %s" % (name, w, h, tail))
+        frame = _wr_frame(cam, sc, (w, h))
         views[name] = {"name": name, "cam": cam, "size": (w, h), "frame": frame}
 
     def view_of(label, vname):

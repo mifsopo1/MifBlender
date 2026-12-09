@@ -1,6 +1,6 @@
 MifBlender - which license covers this plugin
 
-This folder (plugins/mifblender: the plugin manifest, the MCP server entry, the skill and this README) is part of the
+This folder (plugins/mifblender: the plugin manifest, the MCP server entry, the skills, the book and this README) is part of the
 packaging files of the MifBlender repository, https://github.com/mifsopo1/MifBlender. The plugin starts the MifBlender
 MCP server from the Python Package Index (mifblender-mcp).
 
@@ -8,6 +8,9 @@ MCP server from the Python Package Index (mifblender-mcp).
   src/mifblender_mcp/mcp-server/LICENSE in the repository: free for any use, including commercial work, and shareable
   only as that license says. It is not an open source license.
 - The Blender add-on (src/mifblender_mcp/blender-addon/MifBlender/) is MIT licensed, under its own LICENSE file there.
+- The Blender book in book/ is licensed under CC BY-NC-ND 4.0, by Mifsopo: free to read and to share unchanged with
+  credit, not for sale, and no edited versions. book/README.md says so in full. The skills in skills/ are plugin
+  files, under the server license above.
 
 LICENSE.txt at the top of the repository says which license covers which part:
 https://github.com/mifsopo1/MifBlender/blob/main/LICENSE.txt

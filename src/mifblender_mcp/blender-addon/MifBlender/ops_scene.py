@@ -197,7 +197,7 @@ def op_list_objects(params):
     case-sensitive substring, list_bones' rule); each row names its parent, and detail adds object_info's full record
     per object (its collections among them). A zero carries emptyResult (ops_common.empty_listing)."""
     reject_unknown(params, {"type", "objectType", "pattern", "detail", "limit", "nameExcludes", "near", "collection",
-                            "recursive", "nameContains"}, "list_objects")
+                            "recursive", "nameContains", "renderable"}, "list_objects")
     near = _near_filter(params.get("near"))
     # A COLLECTION FILTER (FOUND 2026-11-10): no key filtered by collection, so mapping objects to collections needed
     # raw Python. collection names one; recursive (default true) takes its child collections' objects too.
@@ -222,6 +222,9 @@ def op_list_objects(params):
     # case-sensitive substring - beside pattern's case-insensitive glob/substring, echoed in filteredBy.
     name_contains = take(params, "nameContains", default=None, kind=str)
     detail = take_bool(params, "detail", default=False)
+    # renderable (2026-12-07): true keeps the objects that are not hidden from the render, false the ones that are
+    # (Object.hide_render); each row now carries hideRender and hideViewport so "which of these renders" is one call
+    renderable = take_bool(params, "renderable") if params.get("renderable") is not None else None
 
     if want_type is not None:
         want_type = str(want_type).upper()
@@ -263,6 +266,8 @@ def op_list_objects(params):
             continue
         if name_contains and name_contains not in obj.name:
             continue
+        if renderable is not None and renderable == bool(obj.hide_render):
+            continue
         if in_coll is not None and obj.name not in in_coll:
             continue
         dist = _near_distance(obj, near) if near else None
@@ -277,7 +282,8 @@ def op_list_objects(params):
         # None for every row and read as "nothing parented" - while object_info had it all along.
         row = {"name": obj.name, "type": obj.type,
                "inViewLayer": obj.name in in_view_layer,
-               "parent": obj.parent.name if obj.parent is not None else None}
+               "parent": obj.parent.name if obj.parent is not None else None,
+               "hideRender": bool(obj.hide_render), "hideViewport": bool(obj.hide_viewport)}
         if near:
             row["distance"] = round(dist, 6)
         if obj.type == "MESH":
@@ -303,14 +309,14 @@ def op_list_objects(params):
     rows, extra = limit_rows(rows, params, "object(s)")
     from .ops_common import empty_listing        # noqa: PLC0415 - the list ops' empty-result rule
     extra.update(empty_listing("objects", matched, len(bpy.data.objects), present=bpy.data.objects.keys(), filters={
-        "type": want_type, "pattern": pattern, "nameContains": name_contains, "collection": coll_name,
+        "type": want_type, "pattern": pattern, "nameContains": name_contains, "collection": coll_name, "renderable": renderable,
         "near": near and dict(near, point=list(near["point"])), "nameExcludes": params.get("nameExcludes")}))
     return dict({"count": matched, "objects": rows,
                  "filteredBy": {"type": want_type, "pattern": pattern,
                                 "collection": coll_name,
                                 "recursive": recursive if coll_name is not None else None,
                                 "patternMode": ("glob" if glob_mode else "substring") if pattern else None,
-                                "nameContains": name_contains,
+                                "nameContains": name_contains, "renderable": renderable,
                                 "nameExcludes": params.get("nameExcludes"),
                                 "near": dict(near, point=list(near["point"])) if near else None}}, **extra)
 
@@ -1315,8 +1321,20 @@ def _names_from_earlier_calls(code, namespace):
         if name not in table or pos < table[name]:
             table[name] = pos
 
+    # A COMPREHENSION'S OWN TARGETS ARE ITS OWN SCOPE (1.5.4, found 2026-12-06: `[... for c in o.bound_box]` after a call that
+    # left `c` warned on every clean script): the target's store and every load of that name inside the comprehension are
+    # not reads of, or binds in, the shared namespace.
+    scoped = set()
+    for comp in ast.walk(tree):
+        if isinstance(comp, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            targets = {n.id for g in comp.generators for n in ast.walk(g.target) if isinstance(n, ast.Name)}
+            for n in ast.walk(comp):
+                if isinstance(n, ast.Name) and n.id in targets:
+                    scoped.add(id(n))
     for node in ast.walk(tree):
         if isinstance(node, ast.Name):
+            if id(node) in scoped:
+                continue
             note(first_load if isinstance(node.ctx, ast.Load) else first_bind, node.id, node)
         elif isinstance(node, ast.arg):
             params.add(node.arg)
@@ -1395,6 +1413,8 @@ _VISIBILITY_KEYS = {
     "holdout", "shadowCatcher",
     # DISPLAY (2026-10-04): how the object is drawn and whether it can be clicked - read by _display_plan
     "displayAs", "showWire", "showInFront", "showBounds", "boundsType", "hideSelect",
+    # SHADOW TERMINATOR (1.5.4): the smooth-shaded low-poly self-shadow patch - read by _display_plan
+    "shadowTerminatorNormalOffset", "shadowTerminatorGeometryOffset",
 }
 
 # (key, Object attribute, kind) - kind "enum" is checked against this build's own enum items.
@@ -1405,16 +1425,32 @@ _DISPLAY_FLAGS = (
     ("showBounds", "show_bounds", bool),
     ("boundsType", "display_bounds_type", "enum"),
     ("hideSelect", "hide_select", bool),
+    ("shadowTerminatorNormalOffset", "shadow_terminator_normal_offset", float),
+    ("shadowTerminatorGeometryOffset", "shadow_terminator_geometry_offset", float),
 )
+
+
+def _display_holder(obj, attr):
+    """(holder, attr) for a display attribute: on the object itself, or - for the shadow-terminator offsets before
+    Blender moved them (4.2 keeps them under Object.cycles) - on obj.cycles. (None, attr) when neither has it."""
+    if hasattr(obj, attr):
+        return obj, attr
+    cyc = getattr(obj, "cycles", None)
+    # 4.2 spells the normal offset shadow_terminator_offset, under Object.cycles (measured on 4.2.17)
+    for name in (attr, attr.replace("_normal_offset", "_offset")):
+        if cyc is not None and hasattr(cyc, name):
+            return cyc, name
+    return None, attr
 
 
 def _display_readback(obj):
     """The display settings this op writes, read off the object."""
     out = {}
-    for key, attr, _kind in _DISPLAY_FLAGS:
-        if hasattr(obj, attr):
-            v = getattr(obj, attr)
-            out[key] = v if isinstance(v, str) else bool(v)
+    for key, attr, kind in _DISPLAY_FLAGS:
+        holder, real = _display_holder(obj, attr)
+        if holder is not None:
+            v = getattr(holder, real)
+            out[key] = v if isinstance(v, str) else (round(float(v), 6) if kind is float else bool(v))
     return out
 
 
@@ -1424,7 +1460,7 @@ def _display_plan(obj, params):
     for key, attr, kind in _DISPLAY_FLAGS:
         if key not in params:
             continue
-        if not hasattr(obj, attr):
+        if _display_holder(obj, attr)[0] is None:
             raise MifOpError("this Blender has no Object.%s, so %s would have been ignored. NOTHING was changed."
                              % (attr, key))
         if kind == "enum":
@@ -1433,6 +1469,11 @@ def _display_plan(obj, params):
             if val not in items:
                 raise MifOpError("%s must be one of this Blender's %s, got %r. NOTHING was changed."
                                  % (key, ", ".join(items), params.get(key)))
+        elif kind is float:
+            val = take(params, key, kind=float)
+            if not math.isfinite(val) or val < 0.0 or val > 1.0:
+                raise MifOpError("%s must be a number from 0 to 1 (Cycles clamps it there), got %r. NOTHING was changed."
+                                 % (key, params.get(key)))
         else:
             val = take_bool(params, key)
         plan.append((attr, val))
@@ -1490,6 +1531,10 @@ def op_set_object_visibility(params):
       displayAs                      Object.display_type: BOUNDS | WIRE | SOLID | TEXTURED (this build's enum)
       showWire / showInFront / showBounds (bool)   the wireframe overlay, drawn in front, the bounds box
       boundsType                     Object.display_bounds_type: BOX | SPHERE | CYLINDER | CONE | CAPSULE
+      shadowTerminatorNormalOffset / shadowTerminatorGeometryOffset (float 0..1)   Object.shadow_terminator_normal_offset /
+                                     _geometry_offset: the fix for the hard stippled self-shadow patch on a smooth-shaded
+                                     low-poly mesh under a grazing light. they are Cycles settings, and the reply's
+                                     `renderEngine` names the engine in use
       hideSelect (bool)              Object.hide_select - the object cannot be clicked in the viewport
                                      (a Boolean cutter shown as WIRE, a backdrop made unselectable)
 
@@ -1518,7 +1563,8 @@ def op_set_object_visibility(params):
         for _key, (holder, attr), value in plan:
             setattr(holder, attr, value)
         for attr, value in display:
-            setattr(obj, attr, value)
+            holder, real = _display_holder(obj, attr)
+            setattr(holder, real, value)
         if layer_hide is not None:
             obj.hide_set(layer_hide)
         after = dict(_visibility_readback(obj), **_display_readback(obj))
@@ -1531,6 +1577,7 @@ def op_set_object_visibility(params):
             "changedAnything": bool(changed),
             # THE QUESTION PEOPLE ACTUALLY ASK. Two flags decide whether this object appears at all,
             # and they are easy to set and then forget about.
+            "renderEngine": bpy.context.scene.render.engine,
             "appearsInRender": not after.get("hideRender", False)
                                and after.get("visibleCamera", True),
         })
@@ -2833,6 +2880,71 @@ def op_set_scene_units(params):
     return out
 
 
+_MODE_KEYS = {"object", "mode"}
+
+
+def op_set_object_mode(params):
+    """Put an object into a mode (OBJECT, EDIT, SCULPT, WEIGHT_PAINT, ...) and read the mode back.
+
+    WHY (FOUND 2026-12-06). Handing a file to a person to sculpt took run_python and a 3D-view override: no typed tool
+    entered sculpt mode, and the brush tool wanted an object already in the mode it was asked to enter.
+
+    params:
+      object (str)    the object; it is made the active, selected one (the only one selected)
+      mode (str)      one of Object.mode's items on this build: OBJECT, EDIT, POSE, SCULPT, VERTEX_PAINT, WEIGHT_PAINT,
+                      TEXTURE_PAINT, PARTICLE_EDIT, ... - a mode this object type cannot enter is refused
+
+    A 3D view is used when a window has one; a background Blender runs the same operator with the object as context.
+    The reply carries before and after (the mode read back) and `changed`.
+    """
+    reject_unknown(params, _MODE_KEYS, "set_object_mode")
+    obj = get_object(take(params, "object", required=True, kind=str))
+    want = str(take(params, "mode", required=True, kind=str)).strip().upper()
+    items = [e.identifier for e in obj.bl_rna.properties["mode"].enum_items]
+    if want not in items:
+        raise MifOpError("mode %r is not one of this build's %s. NOTHING was changed." % (want, ", ".join(items)))
+    require_editable(obj, "change the mode of")
+    before = obj.mode
+    view = None
+    wm = getattr(bpy.context, "window_manager", None)
+    for win in (wm.windows if wm else []):
+        for area in win.screen.areas:
+            if area.type == "VIEW_3D":
+                view = (win, area)
+                break
+        if view:
+            break
+    vl = bpy.context.view_layer
+    if before != want:
+        # leaving another object's mode first: mode_set acts on the active object only
+        act = vl.objects.active
+        if act is not None and act is not obj and act.mode != "OBJECT":
+            with bpy.context.temp_override(object=act, active_object=act):
+                bpy.ops.object.mode_set(mode="OBJECT")
+        for o in bpy.data.objects:
+            if o.select_get():
+                o.select_set(False)
+        obj.select_set(True)
+        vl.objects.active = obj
+        kw = dict(object=obj, active_object=obj, selected_objects=[obj], selected_editable_objects=[obj])
+        if view:
+            kw.update(window=view[0], screen=view[0].screen, area=view[1])
+            reg = next((r for r in view[1].regions if r.type == "WINDOW"), None)
+            if reg is not None:
+                kw["region"] = reg
+        try:
+            with bpy.context.temp_override(**kw):
+                bpy.ops.object.mode_set(mode=want)
+        except RuntimeError as exc:
+            raise MifOpError("Blender refused mode %s on '%s' (%s): %s" % (want, obj.name, obj.type,
+                                                                          str(exc).strip()[:200]))
+    after = obj.mode
+    if after != want:
+        raise MifOpError("asked for %s on '%s' but it reads %s. Do not trust this state." % (want, obj.name, after))
+    return {"object": obj.name, "type": obj.type, "before": before, "after": after, "changed": before != after,
+            "readBack": {"mode": after}, "viaView3D": view is not None}
+
+
 OPS = {
     "list_scenes": op_list_scenes,
     "set_scene_units": op_set_scene_units,
@@ -2848,6 +2960,7 @@ OPS = {
     "delete_object": op_delete_object,
     "run_python": op_run_python,
     "set_object_visibility": op_set_object_visibility,
+    "set_object_mode": op_set_object_mode,
     "create_scene": op_create_scene,
     "delete_scene": op_delete_scene,
     "set_current_scene": op_set_current_scene,

@@ -57,10 +57,40 @@ _CAMERA_KEYS = {
     # BOTH WERE READ AND NOT WRITEABLE. object_info reports dofFocusObject and angle; nothing could
     # set either, so a camera could be DESCRIBED in more detail than it could be built.
     "focusObject", "fieldOfView",
+    # 1.5.4: the angles in degrees, converted here - a rotation that looks like degrees is warned about, not guessed at.
+    "rotationDegrees",
 }
 # A COLLECTION, as create_mesh takes (FOUND 2026-11-09: four sheet cameras landed in the scene root and needed a
 # link_objects move each). Resolved before anything exists. create_camera's alone, as for lights.
 _CREATE_CAMERA_KEYS = set(_CAMERA_KEYS) | {"collection"}
+
+
+def _rotation_degrees(params, verb):
+    """rotationDegrees {x,y,z} or [x,y,z] in DEGREES -> params["rotation"] in radians (1.5.4). Refused with rotation or
+    lookAt. Returns the warnings for a `rotation` that looks like degrees: a component past 2 pi, or whole numbers with one
+    above 3.2 - found 2026-12-06, [170, 0, 2.5] came back ok with the X angle wrapped and Z read as 2.5 rad."""
+    if "rotationDegrees" in params:
+        if "rotation" in params or "lookAt" in params:
+            raise MifOpError("rotationDegrees is a second way to say rotation: pass one of rotation, rotationDegrees, "
+                             "lookAt. NOTHING was %s." % verb)
+        deg = _vec3(params, "rotationDegrees", (0.0, 0.0, 0.0), verb)
+        params["rotation"] = [math.radians(v) for v in deg]
+        del params["rotationDegrees"]
+        return []
+    if "rotation" not in params:
+        return []
+    try:
+        vals = list(_vec3(params, "rotation", (0.0, 0.0, 0.0), verb))
+    except MifOpError:
+        return []
+    raw = params.get("rotation")
+    given = list(raw.values()) if isinstance(raw, dict) else list(raw) if isinstance(raw, (list, tuple)) else vals
+    big = [v for v in vals if abs(v) > 2 * math.pi]
+    whole = len(given) > 0 and all(isinstance(v, (int, float)) and math.isfinite(v) and v == math.floor(v) for v in given) and any(abs(v) > 3.2 for v in vals)
+    if not (big or whole):
+        return []
+    return ["rotation %s is read as RADIANS (%s degrees), and one component looks like degrees. If they were degrees, "
+            "send rotationDegrees: %s instead." % (rnd(vals), rnd([math.degrees(v) for v in vals]), rnd(vals))]
 
 
 def _vec3(params, key, default, verb="created"):
@@ -1083,6 +1113,7 @@ def op_create_camera(params):
       makeActive (bool)      also set scene.camera, default True
     """
     reject_unknown(params, _CREATE_CAMERA_KEYS, "create_camera")
+    rot_warnings = _rotation_degrees(params, "created")
     from .ops_create import _resolve_collection   # noqa: PLC0415 - the one resolver every create op uses
     coll = _resolve_collection(params)
     if "lookAt" in params and "rotation" in params:
@@ -1219,6 +1250,8 @@ def op_create_camera(params):
                               "-Z, which is the thing hand-written aiming gets wrong first.")
         out.setdefault("collection", coll.name)
         out.update(data_name_report(data, wanted))
+        if rot_warnings:
+            out["warnings"] = rot_warnings
         return out
     finally:
         selection_restore(snap)
@@ -1257,6 +1290,7 @@ def op_set_camera(params):
     changedFields. Every refusal fires before any write.
     """
     reject_unknown(params, _SET_CAMERA_KEYS | {"sensorHeight", "sensorFit"}, "set_camera", notes=_SET_IN_COLLECTION_NOTE)
+    rot_warnings = _rotation_degrees(params, "changed")
     want = take(params, "object", "camera", "name", default=None, kind=str)
     if not want:
         raise MifOpError("'object' is required - the name of the camera to change (list them with "
@@ -1391,6 +1425,7 @@ def op_set_camera(params):
         "rotationMode": obj.rotation_mode,
         "rotationWrittenTo": rot_written,
         "rotationModeNote": mode_note,
+        **({"warnings": rot_warnings} if rot_warnings else {}),
     }
 
 
@@ -2287,7 +2322,9 @@ _SHADOW_MAP = {
 
 _BOOL_SHADOW = {"enabled", "jitter", "contactShadow", "cyclesCastShadow", "cyclesMIS",
                 "isPortal", "isCausticsLight"}
-_INT_SHADOW = {"maxResolution", "cyclesMaxBounces"}
+# maxResolution is NOT here: Blender stores shadow_maximum_resolution as a FLOAT in metres (the smallest shadow-map pixel size;
+# default 0.001), so a whole-number rule refused every useful value (1.5.4, found 2026-12-06 on 5.0.1).
+_INT_SHADOW = {"cyclesMaxBounces"}
 
 
 def _shadow_holder(data, where):
@@ -2363,7 +2400,7 @@ def op_set_light_shadow(params):
       softSize (float)              shadow_soft_size, the radius that decides how soft the edge is
       bufferClipStart (float)
       color [r,g,b]                 shadow_color - 3.6 and 4.2 only
-      filterRadius (float) / jitter (bool) / jitterOverblur (float) / maxResolution (int)
+      filterRadius (float) / jitter (bool) / jitterOverblur (float) / maxResolution (float, metres)
                                     4.2 and later
       contactShadow (bool) / contactDistance / contactBias / contactThickness (float)
                                     3.6 and 4.2 only

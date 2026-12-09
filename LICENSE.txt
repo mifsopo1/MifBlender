@@ -1,4 +1,4 @@
-MifBlender 1.5.3 - which license covers which part
+MifBlender 1.5.4 - which license covers which part
 
 - The Blender add-on (src/mifblender_mcp/blender-addon/MifBlender/) is MIT licensed. Its license, and the notice for the
   third-party code it adapts, are in src/mifblender_mcp/blender-addon/MifBlender/LICENSE.
@@ -6,6 +6,11 @@ MifBlender 1.5.3 - which license covers which part
 - The MCP server (src/mifblender_mcp/mcp-server/), the launcher and setup files (src/mifblender_mcp/), the packaging files
   at the top of this repository and the Claude Code plugin files (.claude-plugin/ and plugins/) are covered by src/mifblender_mcp/mcp-server/LICENSE: free for any use, including
   commercial work, and shareable only as that license says. It is not an open source license.
+
+- The Blender book (src/mifblender_mcp/blender-addon/MifBlender/book/ and plugins/mifblender/book/) is licensed under
+  CC BY-NC-ND 4.0, by Mifsopo: free to read and to share unchanged with credit, not for sale, and no edited versions.
+  Its README.md says so in full, https://creativecommons.org/licenses/by-nc-nd/4.0/. The license lines above do not
+  cover it.
 
 - The images in assets/ are covered by assets/LICENSE.
 

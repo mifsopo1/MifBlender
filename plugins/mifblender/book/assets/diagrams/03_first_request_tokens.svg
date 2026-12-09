@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="290" viewBox="0 0 800 290" font-family="Arial, Helvetica, sans-serif" font-size="15" fill="#1a1a1a">
+  <title>Tokens on the first request, by how tools are loaded</title>
+  <desc>A horizontal bar chart. Three tools always loaded: about 4 thousand tokens. The full tool surface with deferred loading: about 19 thousand. The full surface loaded up front: 135 to 167 thousand, depending on the version and how many tools it carried.</desc>
+  <rect width="800" height="290" fill="#ffffff"/>
+
+  <text x="20" y="30" font-weight="bold" font-size="17">Tokens on the first request</text>
+
+  <!-- scale: 2.5 px per thousand tokens, zero at x = 300 -->
+  <g stroke="#cccccc" stroke-width="1">
+    <path d="M425 50V216"/>
+    <path d="M550 50V216"/>
+    <path d="M675 50V216"/>
+  </g>
+  <path d="M300 50V216" stroke="#1a1a1a" stroke-width="1.5"/>
+
+  <g text-anchor="end">
+    <text x="288" y="78" font-weight="bold">Three tools always loaded</text>
+    <text x="288" y="96" font-size="13" fill="#555555">search, call by name, script</text>
+    <text x="288" y="133">Full surface, deferred</text>
+    <text x="288" y="151" font-size="13" fill="#555555">names only until a tool is needed</text>
+    <text x="288" y="188">Full surface, loaded up front</text>
+    <text x="288" y="206" font-size="13" fill="#555555">hundreds of tool definitions</text>
+  </g>
+
+  <!-- bars -->
+  <rect x="300" y="64" width="10" height="30" fill="#c2410c"/>
+  <rect x="300" y="119" width="48" height="30" fill="#8a8a8a"/>
+  <rect x="300" y="174" width="338" height="30" fill="#4a4a4a"/>
+  <!-- the measured range, 135 to 167 thousand -->
+  <rect x="638" y="174" width="80" height="30" fill="#ffffff" stroke="#4a4a4a" stroke-width="1.5" stroke-dasharray="4 3"/>
+
+  <g font-size="14">
+    <text x="320" y="84" font-weight="bold">about 4 thousand</text>
+    <text x="358" y="139">about 19 thousand</text>
+    <text x="626" y="194" text-anchor="end" fill="#ffffff" font-weight="bold">135 to 167 thousand</text>
+  </g>
+
+  <g text-anchor="middle" font-size="13" fill="#555555">
+    <text x="300" y="234">0</text>
+    <text x="425" y="234">50</text>
+    <text x="550" y="234">100</text>
+    <text x="675" y="234">150</text>
+    <text x="488" y="254">thousand tokens</text>
+  </g>
+
+  <text x="20" y="278" font-size="13" fill="#555555">Measured on specific tool and model versions in late 2026. The dashed end is the spread between versions.</text>
+</svg>

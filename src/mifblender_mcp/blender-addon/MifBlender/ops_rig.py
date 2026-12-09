@@ -1834,6 +1834,61 @@ _BOUNDS_JUMP = 2.0
 _BOUNDS_GROW_BY_DESIGN = {"ARRAY", "SCREW", "MIRROR"}
 
 
+_SMOOTH_TYPES = frozenset({"SMOOTH", "LAPLACIANSMOOTH", "CORRECTIVE_SMOOTH"})
+_MOVE_VERT_CAP = 3_000_000
+
+
+def _evaluated_positions(obj):
+    """The evaluated mesh's vertex positions as a flat float array, or None (not a mesh, or over the cap)."""
+    try:
+        ev = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+        me = ev.to_mesh()
+    except Exception:
+        return None
+    try:
+        n = len(me.vertices)
+        if obj.type != "MESH" or not 0 < n <= _MOVE_VERT_CAP:
+            return None
+        buf = array.array("f", [0.0]) * (3 * n)
+        me.vertices.foreach_get("co", buf)
+        areas = array.array("f", [0.0]) * len(me.polygons)
+        me.polygons.foreach_get("area", areas)
+        mid = sorted(areas)[len(areas) // 2] if len(areas) else 0.0
+        return buf, mid
+    finally:
+        ev.to_mesh_clear()
+
+
+def _smooth_move_report(obj, mod_type, before):
+    """(1.5.4) How far a smoothing modifier moved the evaluated vertices, and a warning when it moved none.
+
+    FOUND 2026-12-06. A LAPLACIANSMOOTH on a closed 983k-quad mesh of 0.9 mm faces built in metres moved vertices at most
+    17 nm while a plain SMOOTH moved them 2.7 mm, and both calls reported the stack as changed because the shape hash
+    moved by float noise. Nothing said the modifier did nothing. before is _evaluated_positions' tuple."""
+    if mod_type not in _SMOOTH_TYPES or before is None:
+        return None
+    after = _evaluated_positions(obj)
+    if after is None or len(after[0]) != len(before[0]):
+        return None
+    big = 0.0
+    a, b = before[0], after[0]
+    for i in range(0, len(a), 3):
+        d = (a[i] - b[i]) ** 2 + (a[i + 1] - b[i + 1]) ** 2 + (a[i + 2] - b[i + 2]) ** 2
+        if d > big:
+            big = d
+    big = big ** 0.5
+    area = after[1]
+    out = {"largestVertexMoveM": float("%.4g" % big), "medianFaceAreaM2": float("%.4g" % area)}
+    scale = area ** 0.5 if area > 0 else 0.0
+    if big <= max(1e-6 * scale, 1e-9):
+        out["warning"] = ("this %s moved no vertex (largest move %.3g m on faces of median area %.3g m2): the stack reads "
+                          "changed, the shape did not. A smoothing weight that scales with face area can fall under "
+                          "Blender's floor on mm-sized faces built in metres - scale the mesh up, apply the scale, or "
+                          "use a plain SMOOTH, then compare largestVertexMoveM again."
+                          % (mod_type, big, area))
+    return out
+
+
 def _bounds_jump(before, after, mod_type):
     """(ratio, warning, note) for the evaluated bounds' diagonal across one add - Nones when either side is unknown. A
     growth by design (ARRAY, SCREW, MIRROR) is the note; any other jump past _BOUNDS_JUMP either way is the warning."""
@@ -2182,6 +2237,7 @@ def op_add_modifier(params):
                          "and it does nothing. NOTHING was changed." % (mod_type, obj.name, obj.type,
                                                                        bpy.app.version_string))
     evaluated_before = _evaluated_counts(obj)
+    positions_before = _evaluated_positions(obj) if mod_type in _SMOOTH_TYPES else None
     bounds_before = _evaluated_bounds(obj)
     overlap_before = _triangle_overlap(obj)
     mod = _stack(obj).new(name=mod_name, type=mod_type)
@@ -2263,6 +2319,7 @@ def op_add_modifier(params):
     overlap_after = _triangle_overlap(obj)
     bounds_after = _evaluated_bounds(obj)
     bounds_ratio, bounds_warning, bounds_note = _bounds_jump(bounds_before, bounds_after, mod_type)
+    smooth_move = _smooth_move_report(obj, mod_type, positions_before)
     # ONLY A FOLD THIS MODIFIER MADE. A mesh that already overlapped is not news about this call.
     folded = (overlap_after is not None and overlap_after > _FOLD_RATIO
               and (overlap_before is None or overlap_before <= _FOLD_RATIO))
@@ -2285,6 +2342,7 @@ def op_add_modifier(params):
         # THE FIELD THAT MATTERS. True means the object is GONE from every render and every export
         # while still sitting in the outliner looking normal.
         "evaluatesToEmpty": became_empty,
+        "smoothMove": smooth_move,
         "evaluatedUnchanged": inert,
         # 1.0 renders as modelled; above it, a face's triangles overlap. See _triangle_overlap.
         "triangleOverlapBefore": overlap_before,
@@ -2876,6 +2934,7 @@ def op_set_modifier(params):
     mtype = mod.type
     mod_name_now = mod.name
     evaluated_before = _evaluated_counts(obj)
+    positions_before = _evaluated_positions(obj) if mtype in _SMOOTH_TYPES else None
     if moving:
         declined = _move_modifier(obj, mod_name_now, target)
         if declined:
@@ -2902,10 +2961,12 @@ def op_set_modifier(params):
     adaptive_out = _adaptive_write(obj, mod, adaptive) if adaptive is not None else None
     evaluated_after = _evaluated_counts(obj)
     changed = (bool(evaluated_before) and bool(evaluated_after) and evaluated_before != evaluated_after)
+    smooth_move = _smooth_move_report(obj, mtype, positions_before)
     return {
         "object": obj.name,
         "modifier": mod.name,
         "type": mtype,
+        "smoothMove": smooth_move,
         "adaptive": adaptive_out,
         # READ BACK off the modifier, never echoed - a clamped value or a case-folded enum is reported as
         # what Blender kept.
@@ -4513,7 +4574,7 @@ def _shape_key_stack(obj, kb, params):
     return out
 
 
-_VGROUP_KEYS = {"object", "name", "group", "vertices", "weight", "weights", "mode", "create",
+_VGROUP_KEYS = {"object", "name", "group", "vertices", "weight", "weights", "mode", "create", "faces", "select",
                 "remove", "byAxis", "allVertices", "exclusive", "byRadius", "fromAttribute",
                 # modes MIRROR, SMOOTH and QUANTIZE (2026-10-04) - read by _mirror_or_smooth
                 "mirrorAxis", "mirrorPair", "tolerance", "factor", "repeat", "expand", "steps",
@@ -4642,6 +4703,49 @@ def _group_admin(params):
             "groups": [{"name": n, "locked": lk} for n, lk in after]}
 
 
+def _vertices_from_faces(params, src):
+    """`faces` [indices] or `select` {bl_select_faces keys}: put the union of those faces' vertices into params["vertices"] and
+    return {faces, vertices} for the reply, or None when neither was sent (1.5.4: bl_select_faces found "the faces facing -Y"
+    and nothing could weight their vertices without run_python). Refused with vertices or weights, before anything changes."""
+    faces, sel = params.get("faces"), params.get("select")
+    if faces is None and sel is None:
+        return None
+    if faces is not None and sel is not None:
+        raise MifOpError("pass faces OR select, not both. NOTHING was changed.")
+    if params.get("vertices") is not None or params.get("weights") is not None or params.get("allVertices"):
+        raise MifOpError("faces/select choose the vertices, so vertices, weights and allVertices are refused with them "
+                         "(use weight, or byAxis/byRadius to ramp). NOTHING was changed.")
+    obj = get_object(src, want_mesh=True)
+    if sel is not None:
+        if not isinstance(sel, dict) or not sel:
+            raise MifOpError("select is bl_select_faces' own keys as an object, e.g. {axis: '-Y', angle: 30}. NOTHING was "
+                             "changed.")
+        if any(k in sel for k in ("object", "name", "limit")):
+            raise MifOpError("select names no object and takes no limit: it is taken on `object`, and every face found is "
+                             "used. NOTHING was changed.")
+        from .ops_query import op_select_faces   # noqa: PLC0415 - the one face finder
+        found = op_select_faces(dict(sel, object=obj.name, limit=0))
+        faces = found.get("indices")
+        if not isinstance(faces, list):
+            raise MifOpError("select found no face list (%s). NOTHING was changed." % (found.get("error") or "no indices"))
+    if not isinstance(faces, (list, tuple)):
+        raise MifOpError("'faces' must be a list of face indices, got %s. NOTHING was changed." % type(faces).__name__)
+    polys = obj.data.polygons
+    verts, bad = set(), []
+    for f in faces:
+        if isinstance(f, bool) or not isinstance(f, int) or not 0 <= f < len(polys):
+            bad.append(f)
+            continue
+        verts.update(polys[f].vertices)
+    if bad:
+        raise MifOpError("face indices out of range or not integers: %s (the mesh has %d faces). NOTHING was changed."
+                         % (bad[:10], len(polys)))
+    if not verts:
+        raise MifOpError("no faces, so no vertices to weight. NOTHING was changed.")
+    params["vertices"] = sorted(verts)
+    return {"faces": len(faces), "vertices": len(verts)}
+
+
 def op_set_vertex_weights(params):
     """Create a vertex group and put weights in it - which nothing in this addon could do.
 
@@ -4666,6 +4770,11 @@ def op_set_vertex_weights(params):
       object (str)              required, must be a MESH
       group / name (str)        the vertex group. Created if absent unless create:false.
       vertices (list[int])      which vertices. Omit to create an empty group.
+      faces (list[int])         instead of vertices: the vertices of these faces (the union), weighted the same way. Excludes
+                                vertices and weights.
+      select (dict)             instead of vertices: bl_select_faces' own keys ({axis, direction, angle, material, slot,
+                                minArea, ...}) - the faces it finds, then their vertices. Excludes vertices, faces, weights.
+                                The reply's viaFaces says how many faces and vertices that came to.
       weight (float)            one weight for all of them. Default 1.0.
       weights (list[float])     a weight per vertex, parallel to `vertices`. Excludes `weight`.
       mode (str)                REPLACE (default) | ADD | SUBTRACT
@@ -4745,6 +4854,7 @@ def op_set_vertex_weights(params):
     all_vertices = take_bool(params, "allVertices", default=False)
     exclusive = take_bool(params, "exclusive", default=False)
 
+    via_faces = _vertices_from_faces(params, src)
     raw_verts = params.get("vertices")
     if raw_verts is not None and not isinstance(raw_verts, (list, tuple)):
         raise MifOpError("'vertices' must be a list of vertex indices, got %s. NOTHING was changed."
@@ -5046,6 +5156,7 @@ def op_set_vertex_weights(params):
         "byRadius": by_radius_report,
         "fromAttribute": from_attr_report,
         "verticesTouched": len(verts),
+        "viaFaces": via_faces,
         "allVertices": all_vertices,
         "exclusive": exclusive,
         # {group: vertices taken out of it}; null unless exclusive. verticesInOtherGroups is the read-back: 0.

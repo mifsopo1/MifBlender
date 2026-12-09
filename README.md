@@ -1,6 +1,6 @@
 <!-- mcp-name: io.github.mifsopo1/mifblender -->
 <p align="center">
-  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.3/assets/readme/banner.jpg" alt="MifBlender: your AI assistant, working inside a running Blender. Every call checked and read back; every change one undo step. Beside it, a floating island rendered in Blender." width="100%">
+  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.4/assets/readme/banner.jpg" alt="MifBlender: your AI assistant, working inside a running Blender. Every call checked and read back; every change one undo step. Beside it, a floating island rendered in Blender." width="100%">
 </p>
 
 <p align="center">
@@ -8,7 +8,7 @@
   <img alt="Blender 3.6 to 5.3" src="https://img.shields.io/badge/Blender-3.6%20to%205.3-7C4DEB?style=flat-square&labelColor=1a1038">
   <a href="https://registry.modelcontextprotocol.io/v0/servers?search=io.github.mifsopo1/mifblender"><img alt="Listed on the MCP Registry" src="https://img.shields.io/badge/MCP%20Registry-listed-7C4DEB?style=flat-square&labelColor=1a1038"></a>
   <img alt="Free" src="https://img.shields.io/badge/price-free-7C4DEB?style=flat-square&labelColor=1a1038">
-  <img alt="737 tools" src="https://img.shields.io/badge/tools-737-7C4DEB?style=flat-square&labelColor=1a1038">
+  <img alt="741 tools" src="https://img.shields.io/badge/tools-741-7C4DEB?style=flat-square&labelColor=1a1038">
   <img alt="Tested on Windows" src="https://img.shields.io/badge/tested%20on-Windows-7C4DEB?style=flat-square&labelColor=1a1038">
   <img alt="macOS: contributor-tested" src="https://img.shields.io/badge/macOS-contributor%20tested-7C4DEB?style=flat-square&labelColor=1a1038">
   <a href="https://ccgather.com/leaderboard?u=mifsopo1"><img alt="CCgather: #9 worldwide, December 2026" src="https://img.shields.io/badge/CCgather-%239%20worldwide%20%C2%B7%20Dec%202026-7C4DEB?style=flat-square&labelColor=1a1038"></a>
@@ -22,6 +22,7 @@
   <a href="https://mcprush.com/mifsopo1/mifblender-mcp"><img alt="Listed on mcprush" src="https://img.shields.io/badge/mcprush-listed-7C4DEB?style=flat-square&labelColor=1a1038"></a>
   <a href="https://lobehub.com/mcp/mifsopo1-mifblender"><img alt="LobeHub: A Premium" src="https://img.shields.io/badge/LobeHub-A%20Premium-7C4DEB?style=flat-square&labelColor=1a1038"></a>
   <a href="https://allmcps.com/mcp/mifblender?verify=28ee448f-232f-4cb8-8958-60a1aa1416da"><img alt="AllMCPs Verified" src="https://allmcps.com/api/badge/mifblender"></a>
+  <a href="https://hookmcp.com"><img alt="Listed on HookMCP" src="https://hookmcp.com/badge.svg"></a>
 </p>
 
 <p align="center">
@@ -46,7 +47,7 @@
 </p>
 <p align="center"><sub>A game jam monster made game-ready through MifBlender: 248,728 triangles in 1,660 shells down to 34,000 in one, with the detail baked into its maps.</sub></p>
 
-**MifBlender lets your AI assistant work inside a running Blender**, through 737 typed, checked tools. Free for any use,
+**MifBlender lets your AI assistant work inside a running Blender**, through 741 typed, checked tools. Free for any use,
 including commercial work. No account. Everything runs on your computer.
 
 ## Install
@@ -60,7 +61,7 @@ uvx mifblender-mcp setup
 Or `pip install mifblender-mcp`, then `mifblender-mcp setup`. It finds your Blender installs and AI apps, shows its plan and
 asks first, then installs and enables the add-on and connects the apps you pick.
 
-<p align="center"><img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.3/assets/readme/step_setup.png" alt="A Windows command prompt running uvx mifblender-mcp setup: it lists the Blender install it found, asks which to use, shows the plan (four AI apps and Blender 5.2), asks to continue, then reports the add-on 1.5.0 enabled and verified and each app connected" width="100%"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.4/assets/readme/step_setup.png" alt="A Windows command prompt running uvx mifblender-mcp setup: it lists the Blender install it found, asks which to use, shows the plan (four AI apps and Blender 5.2), asks to continue, then reports the add-on 1.5.0 enabled and verified and each app connected" width="100%"></p>
 
 Fully quit and reopen your AI app (MCP servers load at start; on Windows also quit from the tray icon, on a Mac use
 **Cmd+Q**), open Blender, and ask:
@@ -75,7 +76,7 @@ Blender connector.
 - **macOS:** needs Python 3.10+, so let uv bring its own (`brew install uv`). `setup` looks in `/Applications`,
   `~/Applications` and Steam; elsewhere, use `uvx mifblender-mcp setup --blender /path/to/Blender.app`. For GIF and WebP
   previews, `brew install ffmpeg`.
-- **By hand:** download `MifBlender-1.5.3.zip` from the [latest release](https://github.com/mifsopo1/MifBlender/releases/latest)
+- **By hand:** download `MifBlender-1.5.4.zip` from the [latest release](https://github.com/mifsopo1/MifBlender/releases/latest)
   (leave it zipped). In Blender: **Edit > Preferences > Add-ons**, the **⌄** menu, **Install from Disk...**, pick the zip and
   tick **MifBlender**. Press **N** in the 3D viewport; the **MifBridge** tab says **Listening** with the port. Then connect
   your AI app with `uvx mifblender-mcp setup --no-addon`, or as below.
@@ -122,7 +123,7 @@ The entry holds no token: the server reads it from `~/.mifbridge/blender_token`,
 
 ## What it does
 
-<p align="center"><img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.3/assets/readme/cards_checks.png" alt="How it checks its work: 1, checked before it runs. 2, read back after it runs. 3, one call, one undo step. 4, looks at the result." width="100%"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.4/assets/readme/cards_checks.png" alt="How it checks its work: 1, checked before it runs. 2, read back after it runs. 3, one call, one undo step. 4, looks at the result." width="100%"></p>
 
 - **Checked before it runs.** Unknown keys and bad values are refused with the reason.
 - **Read back after it runs.** Each tool answers with what it reads from the scene, so a miss shows.
@@ -131,7 +132,7 @@ The entry holds no token: the server reads it from `~/.mifbridge/blender_token`,
 
 Modeling, materials and UVs, rigging and animation, simulation, rendering and compositing, and mesh quality checks. A lean
 default loads only `find_tools`, `mif_call` and `run_python` and finds the rest on demand; set `MIF_TOOL_PACKS=blender` to
-load all 737 tools, or name the packs you want (there are 33).
+load all 741 tools, or name the packs you want (there are 33).
 
 ## Settings and safety
 
@@ -159,7 +160,9 @@ Set these in the client's `env` block when you need them:
 
 **Platforms:** tested on Windows with Blender 3.6.23, 4.2.17, 4.4.0, 5.0.1, 5.2.1 and 5.3.0. macOS (from 1.5.1) was checked by
 a contributor on Apple Silicon with Blender 5.3: the add-on answers an authenticated ping and the memory watchdog stops a runaway
-job; the full suites have not been run there. Linux is untested; reports are welcome.
+job; the full suites have not been run there. Linux is community-tested: a user ran the add-on headless on a Linux
+distribution (issue #3). Official Linux support is coming in the next release. If your distribution's package manager installs
+`mcp` 2.x, install MifBlender with pip or uvx into its own environment for now.
 
 **Known issue on Blender 5.3.0:** one long session running every operation in turn crashed Blender inside its own rigid-body
 code on a frame change. Each operation passes on its own and the suites pass on 5.3.0. It is being looked into.

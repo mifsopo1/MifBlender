@@ -1336,6 +1336,45 @@ def op_delete_keyframe(params):
     }
 
 
+def _deep_rnd(v, places=6):
+    """Round a property value to plain JSON, one level or many (1.5.4). rnd() flattened one level, so a Matrix (rows of
+    Vectors) reached float() as 'Vector((...))' and crashed the op; a Matrix now comes back as a list of rows.
+    TypeError for a scalar stays the caller's cue to read it as a number."""
+    if isinstance(v, (str, bytes)):
+        raise TypeError("a string is not a sequence of numbers")
+    out = []
+    for item in list(v):
+        if isinstance(item, bool):
+            out.append(item)
+        elif isinstance(item, (int, float)):
+            out.append(round(item + 0.0, places))
+        else:
+            out.append(_deep_rnd(item, places))
+    return out
+
+
+_TRAILING_INDEX = re.compile(r"^(.*?)((?:\[\d+\])+)$")
+
+
+def _resolve_path_indexed(holder, path):
+    """holder.path_resolve(path), with a trailing [i] or [i][j] on a MATRIX read the way mathutils reads it: row i, then
+    column j (1.5.4). RNA's own [i][j] on a matrix property is column-first (matrix_local[1][2] is Python's [2][1]) and
+    its [i] alone does not resolve at all, so one path read three ways; here a row path and an element path agree with
+    the rows the op returns for the whole matrix."""
+    m = _TRAILING_INDEX.match(path)
+    if m and m.group(1):
+        try:
+            base = holder.path_resolve(m.group(1))
+        except (ValueError, AttributeError, TypeError):
+            base = None
+        if base is not None and type(base).__name__ == "Matrix":
+            value = base
+            for idx in re.findall(r"\[(\d+)\]", m.group(2)):
+                value = value[int(idx)]
+            return value
+    return holder.path_resolve(path)
+
+
 def op_evaluate_at_frame(params):
     """What an object ACTUALLY is at given frames, through the depsgraph.
 
@@ -1451,10 +1490,10 @@ def op_evaluate_at_frame(params):
                         if holder is None:
                             continue
                         try:
-                            v = holder.path_resolve(p)
+                            v = _resolve_path_indexed(holder, p)
                             came_from = tag
                             break
-                        except (ValueError, AttributeError, TypeError) as e:
+                        except (ValueError, AttributeError, TypeError, IndexError) as e:
                             exc = e
                     if came_from is None:
                         values[p] = {"error": "%s - tried the object and its %s datablock. "
@@ -1473,7 +1512,7 @@ def op_evaluate_at_frame(params):
                         out = sorted(v)
                     else:
                         try:
-                            out = rnd(list(v))
+                            out = _deep_rnd(v)
                         except TypeError:
                             out = round(float(v), 6) if isinstance(v, (int, float)) else str(v)
                     # WHICH DATABLOCK ANSWERED. A bare number leaves the caller unable to tell
@@ -2488,6 +2527,11 @@ def op_assign_action(params):
                          ('OBBall') or display name ('Ball'). Needed only when the action has
                          several object slots and none is named for this object.
       clear (bool)       unlink the current action instead of assigning one.
+      isolate (bool)     mute every other unmuted NLA track on the object while the action is assigned, so it poses ONLY
+                         from this action; the reply's isolated block names the tracks muted (unmute them to undo).
+                         WHY (1.5.4): with strips live under the active action, every channel the action does not key
+                         is evaluated from the strips - a clip with no root rotation keys previewed rolled 0.32 rad
+                         because another strip keys the root. Without isolate, such a leak is a warning.
       restPose (bool)    an armature's pose bones go back to rest (location 0, rotation identity, scale 1) before the
                          action is assigned. WHY (2026-10-25): a channel the new action does not key KEEPS whatever the
                          previous action left there - measured on 5.2.1 with two Unreal clips imported from FBX, the
@@ -2498,10 +2542,14 @@ def op_assign_action(params):
     zero users and is deleted on the next save. The response reports whether the action that was
     unlinked will survive.
     """
-    reject_unknown(params, {"object", "name", "action", "slot", "clear", "restPose"}, "assign_action")
+    reject_unknown(params, {"object", "name", "action", "slot", "clear", "restPose", "isolate"}, "assign_action")
     obj = get_object(take(params, "object", "name", required=True))
     require_editable(obj, "animate")
     clear = take_bool(params, "clear", default=False)
+    isolate = take_bool(params, "isolate", default=False)
+    if isolate and clear:
+        raise MifOpError("isolate mutes the other NLA tracks while an action is assigned; clear:true assigns none. "
+                         "NOTHING was changed.")
     rest_pose = take_bool(params, "restPose", default=False)
     if rest_pose and (clear or obj.type != "ARMATURE"):
         raise MifOpError("restPose puts an armature's pose bones back to rest before an action is assigned; '%s' is %s. "
@@ -2619,7 +2667,16 @@ def op_assign_action(params):
         if len(getattr(act, "slots", [])) and bound is None:
             raise MifOpError("assigned '%s' to '%s' but no slot is bound, so it animates nothing. Do "
                              "not trust this state." % (act.name, obj.name))
-    return {
+    # re-evaluate at the CURRENT frame: without this the depsgraph keeps the previous action's pose
+    # until the frame moves, and a render or pose read straight after the switch shows the old one
+    try:
+        bpy.context.view_layer.update()
+        sc = bpy.context.scene
+        sc.frame_set(sc.frame_current, subframe=sc.frame_subframe)
+    except Exception:
+        pass
+    nla_warn, isolated = _nla_leak(obj, act, bound, isolate)
+    out = {
         "object": obj.name,
         "action": act.name,
         # None on a build without slots, and on an action with no slots yet (nothing keyed).
@@ -2633,6 +2690,98 @@ def op_assign_action(params):
         "info": _action_row(act),
         "poseBonesReset": reset if rest_pose else None,
     }
+    if isolated is not None:
+        out["isolated"] = isolated
+    if nla_warn:
+        out["warnings"] = [nla_warn["text"]]
+        out["nlaLeak"] = nla_warn
+    return out
+
+
+def _strip_channels(strip):
+    """The (data_path, index) channels one NLA strip's action keys (the strip's own slot on a slotted action)."""
+    act = getattr(strip, "action", None)
+    if act is None:
+        return set()
+    slot = getattr(strip, "action_slot", None)
+    out = set()
+    for _owner, curves in _slot_curve_bags(act, slot):
+        for fc in curves:
+            out.add((fc.data_path, fc.array_index))
+    return out
+
+
+def _strip_live_at(strip, frame):
+    """True when the strip contributes at `frame`: inside its range, or held past its end / before its start."""
+    if strip.mute:
+        return False
+    if strip.frame_start <= frame <= strip.frame_end:
+        return True
+    ext = getattr(strip, "extrapolation", "HOLD")
+    return (ext in ("HOLD", "HOLD_FORWARD") and frame > strip.frame_end) or (ext == "HOLD" and frame < strip.frame_start)
+
+
+def _nla_leak(obj, act, slot, isolate):
+    """(leak, isolated) for assign_action (1.5.4). leak: {text, frame, channels, tracks} naming the channels the assigned
+    action does not key that an unmuted NLA strip still drives at the scene frame, or None. isolate true mutes those
+    tracks first (isolated = {mutedTracks}) and answers no leak."""
+    ad = obj.animation_data
+    tracks = [t for t in (getattr(ad, "nla_tracks", None) or []) if not t.mute]
+    if not tracks:
+        return None, ({"mutedTracks": []} if isolate else None)
+    frame = bpy.context.scene.frame_current
+    own = set()
+    for _owner, curves in _slot_curve_bags(act, slot):
+        for fc in curves:
+            own.add((fc.data_path, fc.array_index))
+    driven, names = {}, []
+    for tr in tracks:
+        live = [st for st in tr.strips if _strip_live_at(st, frame)]
+        chans = set()
+        for st in live:
+            chans |= _strip_channels(st)
+        loose = chans - own
+        if loose:
+            names.append(tr.name)
+            for c in loose:
+                driven.setdefault(c, []).append(tr.name)
+    if isolate:
+        muted = [t.name for t in tracks]
+        for t in tracks:
+            t.mute = True
+        # A MUTED STRIP LEAVES ITS LAST VALUE BEHIND (measured 5.0.1): the channel keeps whatever the stack evaluated into
+        # it, so the pose would still carry the strip's roll. Each channel only the strips drove goes back to its default.
+        reset = []
+        for (path, idx) in sorted(driven):
+            try:
+                owner_path, _dot, prop_name = path.rpartition(".")
+                owner = obj.path_resolve(owner_path) if owner_path else obj
+                prop = owner.bl_rna.properties[prop_name]
+                if getattr(prop, "is_array", False) or getattr(prop, "array_length", 0) > 1:
+                    arr = list(getattr(owner, prop_name))
+                    arr[idx] = list(prop.default_array)[idx]
+                    setattr(owner, prop_name, arr)
+                else:
+                    setattr(owner, prop_name, prop.default)
+                reset.append("%s[%d]" % (path, idx))
+            except (ValueError, AttributeError, KeyError, TypeError, IndexError):
+                continue
+        obj.update_tag()
+        return None, {"mutedTracks": muted, "channelsReset": reset[:40],
+                      "note": "the other NLA tracks are muted while this action is assigned, and the channels only they "
+                              "drove are back at their defaults; unmute the tracks to play the stack"}
+    if not driven:
+        return None, None
+    rows = sorted(driven)
+    shown = ["%s[%d]" % c for c in rows[:8]]
+    more = len(rows) - len(shown)
+    text = ("'%s' has %d unmuted NLA track(s) (%s) whose strips still drive %d channel(s) the action '%s' does not key at "
+            "frame %d: %s%s. Those channels pose from the strips, not from this action, so a preview of it is wrong there. "
+            "Mute the tracks (assign_action isolate true does it) or key those channels in the action."
+            % (obj.name, len(names), ", ".join(sorted(set(names))), len(rows), act.name, frame, ", ".join(shown),
+               " and %d more" % more if more > 0 else ""))
+    return {"text": text, "frame": frame, "tracks": sorted(set(names)),
+            "channels": ["%s[%d]" % c for c in rows[:40]]}, None
 
 
 def _sample_world(obj, frames):

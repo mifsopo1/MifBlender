@@ -607,6 +607,9 @@ class VIEW3D_PT_mifblender(Panel):
         op.path = os.path.dirname(jp) if jp else ""
         on = bool(settings and getattr(settings, "hud_enabled", False))
         row.operator("mifblender.toggle_hud", text="Viewport HUD", icon="HIDE_OFF" if on else "HIDE_ON", depress=on)
+        sub = layout.row(align=True)
+        sub.enabled = on
+        sub.operator("mifblender.expand_hud", text="Expand HUD", icon="FULLSCREEN_ENTER")
 
         # ---- the rest, folded
         body = _section(layout, "mifblender_session", "Session", default_closed=True, icon="FILE_BLEND")

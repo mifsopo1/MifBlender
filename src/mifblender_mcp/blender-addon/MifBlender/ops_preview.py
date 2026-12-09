@@ -111,6 +111,16 @@ def _ttl(params):
     return ttl
 
 
+def shown_cap(request):
+    """How many changes a preview or a commit lists inline: INLINE, or fewer when the request carries maxReported (1.5.4:
+    transform_selection's max_reported trimmed a plain call and was ignored by a dry run and by the commit of its preview,
+    two ~25k-character replies for one 132-vertex move). The totals and the summary stay exact; list_previews pages the rest."""
+    v = request.get("maxReported") if isinstance(request, dict) else None
+    if isinstance(v, int) and not isinstance(v, bool) and v >= 0:
+        return min(INLINE, v)
+    return INLINE
+
+
 def request_of(params):
     """The request a preview stores and a commit plans again: dryRun and the preview's own keys taken off."""
     return {k: v for k, v in params.items() if k not in PREVIEW_KEYS}
@@ -227,6 +237,7 @@ def preview_payload(op, params, plan_spec=None):
     plan_spec = plan_spec or spec(op)
     ttl = _ttl(params)
     request = request_of(params)
+    shown = shown_cap(request)
     plan = plan_spec["plan"](request)
     changes = plan["changes"]
     unchanged = plan.get("unchanged") or []
@@ -235,9 +246,9 @@ def preview_payload(op, params, plan_spec=None):
     op_note = out.pop("note", None)
     out.update(dryRun=True, nothingWritten=True, wouldCommit=bool(changes) and not refused,
                summary=_summary(changes, len(unchanged), len(refused)),
-               changes=[_public(c, i) for i, c in enumerate(changes[:INLINE])],
-               changesTotal=len(changes), changesShown=min(len(changes), INLINE),
-               unchanged=[_public(c, i) for i, c in enumerate(unchanged[:INLINE])], unchangedTotal=len(unchanged),
+               changes=[_public(c, i) for i, c in enumerate(changes[:shown])],
+               changesTotal=len(changes), changesShown=min(len(changes), shown),
+               unchanged=[_public(c, i) for i, c in enumerate(unchanged[:shown])], unchangedTotal=len(unchanged),
                context=list(plan.get("context") or []), refused=refused)
     if plan_spec.get("noRollback"):
         out["rollbackPossible"] = False
@@ -351,6 +362,7 @@ def _answer_commit(op, params, fn, plan_spec, holder):
     global FORCE_MISMATCH_AT
     force, FORCE_MISMATCH_AT = FORCE_MISMATCH_AT, None
     rows, mismatches = [], []
+    shown = shown_cap(request)
     for i, c in enumerate(fresh["changes"]):
         row = _public(c, i)
         try:
@@ -366,10 +378,11 @@ def _answer_commit(op, params, fn, plan_spec, holder):
         if not match:
             row["mismatch"] = why
             mismatches.append(row)
-        if len(rows) < INLINE:
+        if len(rows) < shown:
             rows.append(row)
 
     out = {"previewId": pid, "endpoint": op, "result": body, "changes": rows, "changesTotal": len(fresh["changes"]),
+           "changesShown": len(rows),
            "summary": _summary(fresh["changes"], len(fresh.get("unchanged") or []))}
     if failed is None and not mismatches:
         outcome("committed")

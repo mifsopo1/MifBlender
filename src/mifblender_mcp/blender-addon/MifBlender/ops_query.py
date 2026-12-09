@@ -49,7 +49,7 @@ from .ops_common import (MifOpError, bone_segment, edit_mode_stale, finite_float
                          take_float, take_int, drawn_instances, instances_note)
 
 _RAY_KEYS = {"origin", "direction", "target", "object", "name", "objects", "distance", "evaluated", "rays", "allHits",
-             "frame"}
+             "frame", "fromCamera", "targetObjects", "samples", "tolerance"}
 # EVERY HIT ALONG A RAY (allHits, 2026-10-08): at most this many per ray, each cast restarted just past the last hit.
 _MAX_HITS_PER_RAY = 256
 _HIT_STEP = 1e-5
@@ -174,6 +174,75 @@ def _base_bvh(obj):
         bm.free()
 
 
+def _sample_points(obj, n):
+    """World-space sample points on an object's bounding box: the centre and the eight corners, up to n of them."""
+    corners = [obj.matrix_world @ mathutils.Vector(c) for c in obj.bound_box]
+    centre = sum(corners, mathutils.Vector()) / 8.0
+    pts = [centre] + corners
+    return pts[:max(1, n)]
+
+
+def _visibility(params):
+    """(1.5.4) Is each target object SEEN from a camera, not merely inside its frame.
+
+    FOUND 2026-12-05. A signal inside the frame sat behind a parked vehicle, so each placement needed rays from the
+    camera to points on the object and a comparison of the hit with the target - a raw-Python loop. fromCamera is the
+    ray origin (its world position), targetObjects the objects to judge. Each target's bounding box is sampled (the
+    centre and corners, or samples n of them); a ray that meets another object more than tolerance short of the sample
+    is blocked by it, a ray that meets the target itself or nothing first counts as seen. Replies per target
+    visible / occluded / partly, the counts, and the first object that blocked it.
+    """
+    from .ops_common import take_int                                # noqa: PLC0415
+    bad = [k for k in ("origin", "direction", "target", "rays", "objects", "object", "name", "frame", "allHits") if k in params]
+    if bad:
+        raise MifOpError("fromCamera / targetObjects casts from the camera to each target, so it takes no %s. Nothing was cast."
+                         % ", ".join(bad))
+    cam_name = take(params, "fromCamera", kind=str)
+    if not cam_name or params.get("targetObjects") is None:
+        raise MifOpError("pass fromCamera (a camera or any object's name) together with targetObjects (a list of names). "
+                         "Nothing was cast.")
+    names = params["targetObjects"]
+    if not isinstance(names, (list, tuple)) or not names or any(not isinstance(n, str) or not n for n in names):
+        raise MifOpError("targetObjects must be a non-empty list of object names, got %r. Nothing was cast." % (names,))
+    n = take_int(params, "samples", default=9)
+    if not 1 <= n <= 9:
+        raise MifOpError("samples is 1-9 (the centre, then the box corners), got %d. Nothing was cast." % n)
+    tol = take_float(params, "tolerance", default=0.01)
+    if tol < 0.0:
+        raise MifOpError("tolerance is 0 or more world units, got %g. Nothing was cast." % tol)
+    cam = get_object(cam_name)
+    origin = cam.matrix_world.translation.copy()
+    targets = [get_object(nm) for nm in names]
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    out_rows = []
+    for tgt in targets:
+        seen = blocked = 0
+        blockers = {}
+        first = None
+        for pt in _sample_points(tgt, n):
+            vec = pt - origin
+            dist = vec.length
+            if dist <= 1e-9:
+                seen += 1
+                continue
+            hit, loc, _nrm, _idx, hit_obj, _m = bpy.context.scene.ray_cast(depsgraph, origin, vec.normalized(), distance=dist + tol)
+            if not hit or hit_obj is None or hit_obj.name == tgt.name or (loc - origin).length >= dist - tol:
+                seen += 1
+            else:
+                blocked += 1
+                blockers[hit_obj.name] = blockers.get(hit_obj.name, 0) + 1
+                if first is None:
+                    first = hit_obj.name
+        total = seen + blocked
+        verdict = "visible" if blocked == 0 else ("occluded" if seen == 0 else "partly")
+        out_rows.append({"object": tgt.name, "verdict": verdict, "samples": total, "seen": seen, "blocked": blocked,
+                         "firstOccluder": first, "occluders": blockers})
+    return {"ok": True, "camera": cam.name, "origin": [round(v, 6) for v in origin], "tolerance": tol,
+            "targets": out_rows,
+            "note": "samples are the target's bounding-box centre and corners (a corner can lie off the surface, so a "
+                    "thin or hollow target can read seen through a gap); a ray ending on the target counts as seen."}
+
+
 def op_ray_cast(params):
     """Fire a ray and report what it hits - in WORLD coordinates, both ways.
 
@@ -217,6 +286,10 @@ def op_ray_cast(params):
                           layers needed it (2026-10-08): a strand point under a lined hood crosses lining then
                           shell, and the first hit alone cannot tell under from in the wall. Each cast restarts
                           1e-5 past the last hit, at most 256 hits a ray; a ray that reaches 256 says so (truncated)
+      fromCamera + targetObjects  (1.5.4) a visibility verdict instead of a cast: from the named camera's world position
+                          to each target's bounding-box centre and corners (samples 1-9, tolerance world units,
+                          default 0.01). Replies per target visible | occluded | partly, the counts, and the first
+                          object that blocked it; takes no origin, direction, target, rays or object
       frame               the frame origin, direction and target (each ray's too) are given in (2026-11-26), as
                           object_info's bounds take it: an object's name (or "self", the cast object), {object},
                           {armature, bone}, {quaternion: [w,x,y,z]} or {euler: [x,y,z]} - its axes and origin, without
@@ -224,6 +297,11 @@ def op_ray_cast(params):
                           converting. The hits stay WORLD and gain frameLocation and frameNormal; frame names it
     """
     reject_unknown(params, _RAY_KEYS, "ray_cast")
+    if params.get("fromCamera") is not None or params.get("targetObjects") is not None:
+        return _visibility(params)
+    for k in ("samples", "tolerance"):
+        if params.get(k) is not None:
+            raise MifOpError("%s belongs to fromCamera + targetObjects, which were not given. Nothing was cast." % k)
     all_hits = take_bool(params, "allHits", default=False)
     batch = _ray_batch(params)
     if batch is None:
@@ -2083,6 +2161,38 @@ def _points_box(points):
     return ([min(p[i] for p in points) for i in range(3)], [max(p[i] for p in points) for i in range(3)])
 
 
+def _surface_trust(obj, depsgraph, use_eval):
+    """What the inside-by-ray-parity test can be trusted on for one mesh (1.5.4): {boundaryEdges, nonManifoldEdges,
+    inconsistentEdges, shells}. Parity needs a closed surface of one consistent winding; an open mesh has no inside, a mesh whose
+    neighbouring faces disagree on winding gives parity by accident, and several overlapping closed shells make a ray cross
+    an even or odd count by accident."""
+    mesh = obj.evaluated_get(depsgraph).data if use_eval else obj.data
+    bm = bmesh.new()
+    try:
+        bm.from_mesh(mesh)
+        bm.edges.ensure_lookup_table()
+        boundary = sum(1 for e in bm.edges if len(e.link_faces) == 1)
+        nonmanifold = sum(1 for e in bm.edges if len(e.link_faces) > 2)
+        inconsistent = sum(1 for e in bm.edges if len(e.link_faces) == 2 and not e.is_contiguous)
+        seen, shells = set(), 0
+        for f in bm.faces:
+            if f.index in seen:
+                continue
+            shells += 1
+            stack = [f]
+            seen.add(f.index)
+            while stack:
+                cur = stack.pop()
+                for e in cur.edges:
+                    for nb in e.link_faces:
+                        if nb.index not in seen:
+                            seen.add(nb.index)
+                            stack.append(nb)
+        return {"boundaryEdges": boundary, "nonManifoldEdges": nonmanifold, "inconsistentEdges": inconsistent, "shells": shells}
+    finally:
+        bm.free()
+
+
 def op_objects_overlap(params):
     """Do two objects actually intersect - asked of the GEOMETRY, not of their bounding boxes.
 
@@ -2194,6 +2304,8 @@ def op_objects_overlap(params):
 
     tree_a, pts_a = _tree(obj_a)
     tree_b, pts_b = _tree(obj_b)
+    trust = {o.name: (_surface_trust(o, depsgraph, use_eval) if o.name not in geo else None) for o in (obj_a, obj_b)}
+    open_meshes = {n: t["boundaryEdges"] for n, t in trust.items() if t and t["boundaryEdges"]}
 
     # SUBSAMPLED BY STRIDE, NOT BY TRUNCATION. Taking the first N points of a mesh samples one
     # corner of it, which on a large object is a different question from the one that was asked.
@@ -2247,18 +2359,41 @@ def op_objects_overlap(params):
                         p = mathutils.Vector([lo[k] + (hi[k] - lo[k]) * ((ix, iy, iz)[k] + 0.5) / n for k in range(3)])
                         if _inside_parity(tree_a, p, tol, box_a) and _inside_parity(tree_b, p, tol, box_b):
                             grid_both += 1
-    if pairs:
-        verdict = "INTERSECTING" if (a_in or b_in or grid_both) else "TOUCHING"
-    elif sam_b and b_in == len(sam_b):
-        verdict = "B_INSIDE_A"
-    elif sam_a and a_in == len(sam_a):
-        verdict = "A_INSIDE_B"
-    elif a_in or b_in:
-        # NO FACE PAIRS AND YET POINTS INSIDE. A shallow intersection whose faces cross outside the
-        # sampled set - reported as intersecting rather than forced into a cleaner-sounding answer.
-        verdict = "INTERSECTING"
-    else:
-        verdict = "DISJOINT"
+    def _decide(ai, bi, grid):
+        if pairs:
+            return "INTERSECTING" if (ai or bi or grid) else "TOUCHING"
+        if sam_b and bi == len(sam_b):
+            return "B_INSIDE_A"
+        if sam_a and ai == len(sam_a):
+            return "A_INSIDE_B"
+        if ai or bi:
+            # NO FACE PAIRS AND YET POINTS INSIDE. A shallow intersection whose faces cross outside the
+            # sampled set - reported as intersecting rather than forced into a cleaner-sounding answer.
+            return "INTERSECTING"
+        return "DISJOINT"
+    verdict = _decide(a_in, b_in, grid_both)
+    verdict_basis = "ray parity and face pairs"
+    ambiguous = None
+    if open_meshes:
+        # AN OPEN MESH HAS NO INSIDE (1.5.4, found 2026-12-04): a car inside a tunnel portal (an open shell, 56 boundary edges)
+        # read B_INSIDE_A with no face pair while the nearest vertex was 0.197 m away. The verdict rests on the surfaces:
+        # crossing face pairs, else the nearest distance.
+        verdict = "INTERSECTING" if pairs else "DISJOINT"
+        verdict_basis = "face pairs and nearest distance (inside/outside is undefined on an open mesh)"
+    elif winding:
+        # PARITY AND FACE NORMALS DISAGREE (1.5.4, found 2026-12-06): when the mesh claimed to contain the points has
+        # neighbouring faces of opposite winding, or several overlapping shells, parity is right by accident and the
+        # normals test no better. The pair answers AMBIGUOUS and names both answers. A mesh flipped as a WHOLE (one
+        # consistent winding, one shell) stays on parity: that is the case parity exists for.
+        untrusted = [w["object"] for w in winding
+                     if (trust.get(w["object"]) or {}).get("inconsistentEdges") or (trust.get(w["object"]) or {}).get("shells", 1) > 1
+                     or (trust.get(w["object"]) or {}).get("nonManifoldEdges")]
+        by_normals = _decide(a_in_n, b_in_n, grid_both)
+        if untrusted and by_normals != verdict:
+            ambiguous = {"byRayParity": verdict, "byFaceNormals": by_normals, "meshes": untrusted,
+                         "trust": {n: trust[n] for n in untrusted if trust.get(n)}}
+            verdict = "AMBIGUOUS"
+            verdict_basis = "neither test (they disagree)"
     # THE GAP, AND CONTACT WITHIN THE TOLERANCE (FOUND 2026-11-10): tolerance 0.02 answered DISJOINT for two parts
     # 0.0169 apart. A disjoint pair is measured - each sample of one to the nearest point of the other's surface, both
     # ways - and a gap at or under the tolerance is NEAR.
@@ -2287,7 +2422,7 @@ def op_objects_overlap(params):
     lo_a, hi_a = _aabb(obj_a)
     lo_b, hi_b = _aabb(obj_b)
     aabb_overlap = all(lo_a[i] <= hi_b[i] and lo_b[i] <= hi_a[i] for i in range(3))
-    truth = verdict not in ("DISJOINT", "NEAR")
+    truth = bool(pairs) if verdict == "AMBIGUOUS" else verdict not in ("DISJOINT", "NEAR")
 
     extra = {"insideTest": "ray parity (3 rays, majority), no inside answer outside the other's own box"}
     if gap is not None:
@@ -2296,6 +2431,22 @@ def op_objects_overlap(params):
                             "surface, world units; NEAR when it is at or under tolerance (%g)" % tol)
     if verdict == "NEAR":
         extra["withinTolerance"] = True
+    extra["verdictRestsOn"] = verdict_basis
+    if open_meshes:
+        extra["openMeshes"] = open_meshes
+        extra["openMeshNote"] = ("%s %s open (boundary edges %s), so ray parity has no inside to answer: the verdict rests on "
+                                 "face pairs and the nearest distance (gap), and A_INSIDE_B / B_INSIDE_A are not given. "
+                                 "samplesInsideOther is shown for reference only."
+                                 % (", ".join("'%s'" % n for n in open_meshes), "is" if len(open_meshes) == 1 else "are",
+                                    ", ".join(str(v) for v in open_meshes.values())))
+    if ambiguous:
+        extra["ambiguous"] = ambiguous
+        extra["ambiguousNote"] = ("ray parity says %s and face normals say %s: %s has inconsistent winding or several shells, "
+                                  "so neither inside test can be trusted. %s Fix the mesh (clean_mesh recalculate normals, "
+                                  "separate or merge shells) and ask again, or use gap and facePairs."
+                                  % (ambiguous["byRayParity"], ambiguous["byFaceNormals"],
+                                     ", ".join("'%s'" % n for n in ambiguous["meshes"]),
+                                     "facePairs is %d, so the surfaces %s." % (len(pairs), "do cross" if pairs else "do not cross")))
     if winding:
         extra["windingWarning"] = winding
         extra["windingNote"] = (
@@ -2935,11 +3086,19 @@ def op_coplanar_overlaps(params):
                  the same material), so both draw the same pixels
     `drop` names which of the three apply (default all); drop [] reports every overlap. The rest are ranked by area.
 
+    objects left out checks every visible mesh in the scene (the reply says sceneWide).
     The rays meet the checked objects and any `occluders` named. A mesh in the send to Unreal is checked alone; a kit
     placed together can be checked as one list, which also finds overlaps between pieces.
     """
     reject_unknown(params, _COPLANAR_KEYS, "coplanar_overlaps")
-    names = take(params, "objects", "object", required=True)
+    names = take(params, "objects", "object", default=None)
+    scene_wide = names is None
+    if scene_wide:
+        # NO objects MEANS EVERY VISIBLE MESH (1.5.4): a check after a build is scene-wide, and the caller had to list 172
+        # names first. The reply says so (sceneWide).
+        names = sorted(o.name for o in bpy.context.view_layer.objects if o.type == "MESH" and o.visible_get())
+        if not names:
+            raise MifOpError("objects was left out, which checks every visible mesh, and this scene has none.")
     if isinstance(names, str):
         names = [names]
     if not isinstance(names, list) or not names or not all(isinstance(n, str) and n for n in names):
@@ -3126,6 +3285,7 @@ def op_coplanar_overlaps(params):
         s["areaCm2"] = round(s["areaCm2"], 3)
     visible = round(sum(r[0] for r in kept) * 1e4, 3)
     return {
+        "sceneWide": scene_wide,
         "objects": [o.name for o in objs],
         "occluders": [o.name for o in occluders],
         "triangles": len(tris),
