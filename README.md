@@ -94,7 +94,7 @@ needs [uv](https://docs.astral.sh/uv/). Inside Claude Code:
 /plugin install mifblender@mifblender
 ```
 
-The plugin does not install the Blender add-on: with Blender closed, run `uvx mifblender-mcp==1.5.3 setup --no-clients`,
+The plugin does not install the Blender add-on: with Blender closed, run `uvx mifblender-mcp==1.5.4 setup --no-clients`,
 then quit Claude Code fully and start it again. If you already connected Claude Code with `setup` or `claude mcp add`, run
 `claude mcp remove --scope user mifblender` so the tools are not listed twice.
 
