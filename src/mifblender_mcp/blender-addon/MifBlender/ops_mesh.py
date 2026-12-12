@@ -96,7 +96,7 @@ from .ops_common import (remove_objects, MifOpError, UU_PER_BU, simulation_guard
                          rnd, rotation_is_identity, select_only, selection_restore, selection_snapshot,
                          shared_data_note, take, take_bool, take_float, take_int,
                          material_slot_names, instances_note, evaluated_mesh_bounds, drawn_instances,
-                         _FLT_MIN, _UV_OPEN_RADIUS, _f32, _open_collapsed_uvs, drop_doubled_and_fin_faces, open_collapsed_uvs_of,
+                         _FLT_MIN, _UV_OPEN_RADIUS, _open_collapsed_uvs, drop_doubled_and_fin_faces, open_collapsed_uvs_of,
                          triangulate_ngons, _TRUE_WORDS, _FALSE_WORDS)
 
 # Pinned, not defaulted. Anything that changes the geometry, the axes or the
@@ -9037,11 +9037,7 @@ def _convexity_violations(bm, span):
     face's vertices, not read from the single-precision normal."""
     eps = max(_CONVEX_SLACK * span, 1e-7)
     planes = _face_planes(([tuple(float(c) for c in v.co) for v in f.verts], f.normal) for f in bm.faces)
-    violations = 0
-    for v in bm.verts:
-        p = tuple(float(c) for c in v.co)
-        violations += sum(1 for pl in planes if _past_plane(p, pl, eps) is not None)
-    return violations
+    return sum(int((past > 0.0).sum()) for _s, past in _past_plane_chunks([v.co for v in bm.verts], planes, eps))
 
 
 def _face_planes(faces):
@@ -9080,6 +9076,54 @@ def _past_plane(p, plane, eps):
     if height > 0.0 and d <= eps * (1.0 + 2.0 * math.dist(p, centre) / height):
         return None
     return d
+
+
+# How many (point, face) cells _past_plane_chunks works on at once: 1M cells is about 8 MB per temporary array.
+_PAST_PLANE_CELLS = 1 << 20
+
+
+def _past_plane_chunks(points, planes, eps):
+    """_past_plane for every point against every plane, in numpy: yields (first point's index, array[points, planes])
+    holding how far each point stands past each plane, 0.0 where _past_plane answers None.
+
+    WHY (1.5.5, suggested on Discord, 2026-12-09): the hull audit and the hull's source check ran _past_plane
+    for every vertex against every face in Python, so create_collision_hull was quadratic in pure Python - 6.9 s on a
+    2,000-vertex sphere and 119 s on an 8,000-vertex one (Blender 5.2.1), and a 130,000-vertex sphere did not finish.
+    The same test, the same formula in the same order, in doubles; points go in chunks so no array passes
+    _PAST_PLANE_CELLS cells. The one difference from _past_plane: the distance to the face's centre is the plain
+    square root of the sum of squares, where math.dist scales first, so a pair within an ulp of the allowance may
+    fall either way."""
+    import numpy as np                                    # noqa: PLC0415 - Blender bundles numpy on every build
+    pts = np.array([(float(p[0]), float(p[1]), float(p[2])) for p in points], dtype=np.float64).reshape(-1, 3)
+    if not len(pts) or not planes:
+        if len(pts):
+            yield 0, np.zeros((len(pts), 0))
+        return
+    nrm = np.array([pl[0] for pl in planes], dtype=np.float64)
+    org = np.array([pl[1] for pl in planes], dtype=np.float64)
+    ctr = np.array([pl[2] for pl in planes], dtype=np.float64)
+    hgt = np.array([pl[3] for pl in planes], dtype=np.float64)
+    tall = hgt > 0.0
+    safe_h = np.where(tall, hgt, 1.0)
+    step = max(1, _PAST_PLANE_CELLS // len(planes))
+    for start in range(0, len(pts), step):
+        p = pts[start:start + step]
+        px, py, pz = p[:, 0:1], p[:, 1:2], p[:, 2:3]
+        d = nrm[:, 0] * (px - org[:, 0]) + nrm[:, 1] * (py - org[:, 1]) + nrm[:, 2] * (pz - org[:, 2])
+        past = d > eps
+        if past.any():
+            r = np.sqrt((px - ctr[:, 0]) ** 2 + (py - ctr[:, 1]) ** 2 + (pz - ctr[:, 2]) ** 2)
+            past &= ~(tall & (d <= eps * (1.0 + 2.0 * r / safe_h)))
+        yield start, np.where(past, d, 0.0)
+
+
+def _past_plane_worst(points, planes, eps):
+    """Per point, the farthest it stands past any of the planes (the largest _past_plane), 0.0 when past none: a numpy
+    array, one value per point (_past_plane_chunks)."""
+    import numpy as np                                    # noqa: PLC0415
+    rows = [past.max(axis=1) if past.shape[1] else np.zeros(len(past))
+            for _s, past in _past_plane_chunks(points, planes, eps)]
+    return np.concatenate(rows) if rows else np.zeros(0)
 
 
 def _build_hull(points, merge_dist):
@@ -9795,14 +9839,8 @@ def _source_outside(obj_points, hull_mesh):
     span = max((max(q[i] for q in verts) - min(q[i] for q in verts)) for i in range(3)) or 1.0
     eps = max(_CONVEX_SLACK * span, 1e-7)
     planes = _face_planes(([verts[i] for i in poly.vertices], poly.normal) for poly in hull_mesh.polygons)
-    worst = 0.0
-    for p in obj_points:
-        p = tuple(float(c) for c in p)
-        for pl in planes:
-            d = _past_plane(p, pl, eps)
-            if d is not None and d > worst:
-                worst = d
-    return worst
+    worst = _past_plane_worst(obj_points, planes, eps)
+    return float(worst.max()) if len(worst) else 0.0
 
 
 def _hull_failures(audit):
@@ -11424,12 +11462,9 @@ def uv_degeneracy(me, layer_name):
         if uv is None:
             out["notMeasured"] = "no UV layer named '%s'" % layer_name
             return out
-        near = []
-        for f in bm.faces:
-            if _uv_area(f, uv) <= NEAR_ZERO_UV_AREA:
-                near.append(f.index)
+        near = _uv_area_near_zero(me, layer_name)
         out["nearZeroUvAreaFaces"] = len(near)
-        out["nearZeroUvAreaFaceIndices"] = near[:50]
+        out["nearZeroUvAreaFaceIndices"] = [int(i) for i in near[:50]]
 
         orig = bm.faces.layers.int.new("mif_orig_face")
         for f in bm.faces:
@@ -11458,49 +11493,89 @@ def uv_degeneracy(me, layer_name):
         src = array.array("i", [0]) * len(tmp.polygons)
         tmp.attributes["mif_orig_face"].data.foreach_get("value", src)
 
+        # IN NUMPY SINCE 1.5.5 (suggested on Discord, 2026-12-09): these loops ran per face corner in Python, and
+        # this function was 8.4 s of mesh_quality's 13.8 s and uv_info's 15.7 s on a 130,000-vertex sphere (5.2.1). The
+        # float32 steps are float32 arithmetic here, which rounds exactly as _f32 of the double did (a difference or
+        # product of two float32 values is exact in a double), so the zero-area rule answers the same bit for bit.
+        import numpy as np                                    # noqa: PLC0415 - Blender bundles numpy on every build
         tol = UE_TANGENT_TOLERANCE
-        blender_zero = set()
-        for i in range(n_loops):
-            t, b = tan[3 * i:3 * i + 3], bit[3 * i:3 * i + 3]
-            if (all(abs(c) <= tol or c != c for c in t)) or (all(abs(c) <= tol or c != c for c in b)):
-                blender_zero.add(i)
+        tan_a = np.frombuffer(tan, dtype=np.float32).reshape(-1, 3)
+        bit_a = np.frombuffer(bit, dtype=np.float32).reshape(-1, 3)
+        blender_zero = (((np.abs(tan_a) <= tol) | np.isnan(tan_a)).all(axis=1)
+                        | ((np.abs(bit_a) <= tol) | np.isnan(bit_a)).all(axis=1))
 
         # mikktspace's rule: a welded vertex instance takes its tangent only from the triangles around it with UV area.
-        has_area = {}
-        loop_key = [None] * n_loops
-        loop_face = [0] * n_loops
-        for p in tmp.polygons:
-            ls = list(p.loop_indices)
-            (u0, v0), (u1, v1), (u2, v2) = [(uvs[2 * k], uvs[2 * k + 1]) for k in ls]
-            t21x, t21y, t31x, t31y = _f32(u1 - u0), _f32(v1 - v0), _f32(u2 - u0), _f32(v2 - v0)
-            area2 = _f32(_f32(t21x * t31y) - _f32(t21y * t31x))
-            alive = abs(area2) > _FLT_MIN
-            for k in ls:
-                vi = lv[k]
-                key = (tuple(pos[3 * vi:3 * vi + 3]), tuple(nor[3 * k:3 * k + 3]), (uvs[2 * k], uvs[2 * k + 1]))
-                loop_key[k] = key
-                loop_face[k] = src[p.index]
-                has_area[key] = has_area.get(key, False) or alive
-        zero_keys = {k for k, alive in has_area.items() if not alive}
-        bad_loops = [i for i in range(n_loops) if loop_key[i] in zero_keys or i in blender_zero]
+        # The copy is all triangles (triangulated above), three loops from each loop_start.
+        uv_a = np.frombuffer(uvs, dtype=np.float32).reshape(-1, 2)
+        lv_a = np.frombuffer(lv, dtype=np.int32)
+        starts = np.zeros(len(tmp.polygons), dtype=np.int32)
+        tmp.polygons.foreach_get("loop_start", starts)
+        corner = starts[:, None] + np.arange(3, dtype=np.int32)
+        u, v = uv_a[corner, 0], uv_a[corner, 1]
+        t21x, t21y, t31x, t31y = u[:, 1] - u[:, 0], v[:, 1] - v[:, 0], u[:, 2] - u[:, 0], v[:, 2] - v[:, 0]
+        alive_tri = np.abs(t21x * t31y - t21y * t31x) > _FLT_MIN
+        loop_face = np.zeros(n_loops, dtype=np.int64)
+        loop_alive = np.zeros(n_loops, dtype=bool)
+        loop_face[corner.ravel()] = np.repeat(np.frombuffer(src, dtype=np.int32), 3)
+        loop_alive[corner.ravel()] = np.repeat(alive_tri, 3)
+        # the weld key: position, normal and UV, as the float32 values they are. + 0.0 makes -0.0 the same key as 0.0, as
+        # it is for a Python float; a row holding a NaN equals no other row, as a tuple holding a fresh NaN equals none.
+        keys = np.ascontiguousarray(np.concatenate(
+            [np.frombuffer(pos, dtype=np.float32).reshape(-1, 3)[lv_a],
+             np.frombuffer(nor, dtype=np.float32).reshape(-1, 3), uv_a], axis=1) + np.float32(0.0))
+        _u, key_id = np.unique(keys.view(np.dtype((np.void, keys.dtype.itemsize * keys.shape[1]))).ravel(),
+                               return_inverse=True)
+        key_id = key_id.ravel().astype(np.int64)
+        nan_rows = np.isnan(keys).any(axis=1)
+        if nan_rows.any():
+            key_id[nan_rows] = key_id.max() + 1 + np.arange(int(nan_rows.sum()))
+        key_alive = np.bincount(key_id, weights=loop_alive, minlength=int(key_id.max()) + 1 if n_loops else 0) > 0
+        key_used = np.bincount(key_id, minlength=len(key_alive)) > 0
+        zero_key = key_used & ~key_alive
+        bad = zero_key[key_id] | blender_zero
         out["tangents"] = {
             "method": "MikkTSpace via mesh.calc_tangents on a triangulated copy, and mikktspace's zero-UV-area rule",
             "tolerance": tol,
-            "nearZeroVertexInstances": len(zero_keys | {loop_key[i] for i in blender_zero}),
-            "collapsedUvInstances": len(zero_keys),
-            "vertices": sorted({lv[i] for i in bad_loops})[:50],
-            "faces": sorted({loop_face[i] for i in bad_loops})[:50],
-            "blenderNearZero": len(blender_zero),
+            "nearZeroVertexInstances": int(np.union1d(np.flatnonzero(zero_key), key_id[blender_zero]).size),
+            "collapsedUvInstances": int(zero_key.sum()),
+            "vertices": [int(i) for i in np.unique(lv_a[bad])[:50]],
+            "faces": [int(i) for i in np.unique(loop_face[bad])[:50]],
+            "blenderNearZero": int(blender_zero.sum()),
             "note": ("Unreal computes tangents from UV channel 0 (index 0) and warns 'has some nearly zero tangents ... "
                      "(Tolerance of 1E-4)' for these; a face whose UVs collapse to a line or a point is the usual "
                      "cause. Blender's own calc_tangents substitutes a placeholder axis there instead of zero, so "
-                     "blenderNearZero alone would read clean.") if bad_loops else None,
+                     "blenderNearZero alone would read clean.") if bad.any() else None,
         }
         return out
     finally:
         bm.free()
         if tmp is not None:
             bpy.data.meshes.remove(tmp)
+
+
+def _uv_area_near_zero(me, layer_name):
+    """The indices of me's faces whose UV area on layer_name is at most NEAR_ZERO_UV_AREA - _uv_area's shoelace, in numpy
+    (1.5.5), from the mesh's own loops: a face's index and its loops' order are the ones bm.from_mesh gives. Summed in
+    doubles like _uv_area; numpy adds a face of more than 8 corners pairwise, so such a face's sum may differ in the last
+    bit from the loop's."""
+    import numpy as np                                    # noqa: PLC0415
+    n_poly = len(me.polygons)
+    if not n_poly:
+        return []
+    starts = np.zeros(n_poly, dtype=np.int64)
+    totals = np.zeros(n_poly, dtype=np.int64)
+    me.polygons.foreach_get("loop_start", starts)
+    me.polygons.foreach_get("loop_total", totals)
+    uv = np.zeros(len(me.loops) * 2, dtype=np.float32)
+    me.uv_layers[layer_name].data.foreach_get("uv", uv)
+    uv = uv.reshape(-1, 2).astype(np.float64)
+    first = np.repeat(starts, totals)                      # each corner's face's first loop, in face order
+    k = np.arange(int(totals.sum()), dtype=np.int64) - np.repeat(np.cumsum(totals) - totals, totals)
+    here = first + k
+    nxt = first + (k + 1) % np.repeat(totals, totals)
+    term = uv[here, 0] * uv[nxt, 1] - uv[nxt, 0] * uv[here, 1]
+    area = np.abs(np.add.reduceat(term, np.cumsum(totals) - totals)) * 0.5
+    return np.flatnonzero(area <= NEAR_ZERO_UV_AREA).tolist()
 
 
 def _uv_area(face, uv_layer):

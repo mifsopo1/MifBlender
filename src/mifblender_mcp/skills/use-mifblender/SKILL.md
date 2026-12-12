@@ -10,7 +10,7 @@ MifBlender's MCP server talks to the MifBlender add-on inside a running Blender,
 ## First run
 
 1. The add-on must be installed in Blender. If `bl_status` fails, tell the user to close Blender and run
-   `uvx mifblender-mcp==1.5.3 setup --no-clients` (it installs the add-on of the same version and keeps the token the server reads).
+   `uvx mifblender-mcp==1.5.5 setup --no-clients` (it installs the add-on of this release and keeps the token the server reads).
    The plugin already connects Claude Code, so the client step is not needed.
 2. After setup, the user must restart the AI app fully: quit it, not just close the window.
    MCP servers load only when the app starts.
@@ -35,6 +35,10 @@ remove the older entry with `claude mcp remove --scope user mifblender`.
 - When reviewing a render, look at close-ups as well as the full frame. Seams, gaps, intersections and
   stretched textures often show only up close.
 - A call can be taken back with Ctrl+Z in Blender or the `undo` tool. Files written to disk are not undone.
+- Batch the steps you already know. Several calls that do not wait on each other's answers (a run of modifiers,
+  materials or transforms) go in one `bl_batch`: one round trip instead of one per step, and one undo step for all of
+  them. It stops at the first failure and names what applied, failed and was skipped; read its `results` as you would
+  each call's reply. A step whose input is an earlier step's answer stays a call of its own.
 
 ## Settings
 

@@ -28,7 +28,7 @@ import time
 
 import bpy
 
-from .ops_common import (remove_objects, MifOpError, exclude_rows, finite_floats, get_object, limit_rows, reject_unknown, rnd,
+from .ops_common import (refuse_outside_write_roots, remove_objects, MifOpError, exclude_rows, finite_floats, get_object, limit_rows, reject_unknown, rnd,
                          tag_fluid_domain, take, take_bool, take_float, take_int, FLUID_FRAME,
                          fluid_frame_numbers)
 
@@ -3841,6 +3841,9 @@ def op_collect_vdb_frames(params):
                          % (len(keep), first_number, len(str(last_number)), digits))
 
     dest_abs = os.path.abspath(bpy.path.abspath(dest))
+    # THE DESTINATION IS INSIDE THE WRITE ROOTS (2026-12-10 audit A-06): it was the one folder this op writes, and the
+    # only check it skipped - every frame was copied wherever destination named.
+    refuse_outside_write_roots(os.path.join(dest_abs, ".mif_probe"), "copied")
     if os.path.normcase(dest_abs) == os.path.normcase(os.path.abspath(src_folder)):
         raise MifOpError("destination is the source folder itself - the point is a folder holding nothing but the "
                          "kept frames. NOTHING was copied.")

@@ -2095,6 +2095,8 @@ def op_open_for_review(params):
     status = os.path.join(work, "status.json")
     capture = take(params, "capture", default=None, kind=str) or os.path.join(work, "review_capture.png")
     capture = os.path.abspath(capture)
+    # THE CAPTURE IS AN OUTPUT LIKE ANY OTHER (2026-12-10 audit A-06): a caller's path was written unchecked.
+    check_output_path(capture, capture, "started")
     os.makedirs(os.path.dirname(capture), exist_ok=True)
     cfg = {"status": status, "capture": capture, "workspace": take(params, "workspace", default=None, kind=str),
            "object": obj_name, "action": action, "frame": frame, "frameRange": fr, "clipEndRadii": radii,
@@ -2102,8 +2104,11 @@ def op_open_for_review(params):
     script = os.path.join(work, "review_startup.py")
     with open(script, "w", encoding="utf-8") as fh:
         fh.write(_REVIEW_SCRIPT % json.dumps(cfg))
+    # THE FILE'S OWN SCRIPTS DO NOT RUN (2026-12-10 audit A-05): a caller-named .blend was opened with Blender's Auto Run
+    # left to the person's preference, so its registered text blocks and Python drivers could run - while open_file and
+    # file_diff both start theirs with --disable-autoexec. --python (this op's own startup script) still runs.
     args = [exe] + (["--factory-startup"] if take_bool(params, "factoryStartup", default=False) else []) + \
-        [path, "--python", script]
+        ["--disable-autoexec", path, "--python", script]
     log = open(os.path.join(work, "review_blender.log"), "w", encoding="utf-8", errors="replace")
     # the console stays hidden (CREATE_NO_WINDOW); Blender's own window opens for the person
     proc = subprocess.Popen(args, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,

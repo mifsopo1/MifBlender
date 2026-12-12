@@ -3,7 +3,7 @@
   "name": "io.github.mifsopo1/mifblender",
   "title": "MifBlender",
   "description": "AI in a running Blender: typed tools that read their result back, and each change is one undo step.",
-  "version": "1.5.4",
+  "version": "1.5.5",
   "repository": {
     "url": "https://github.com/mifsopo1/MifBlender",
     "source": "github"
@@ -12,7 +12,7 @@
     {
       "registryType": "pypi",
       "identifier": "mifblender-mcp",
-      "version": "1.5.4",
+      "version": "1.5.5",
       "runtimeHint": "uvx",
       "transport": {
         "type": "stdio"
@@ -27,9 +27,8 @@
         },
         {
           "name": "MIF_BLENDER_TOKEN",
-          "description": "Token shared with the add-on; written by 'uvx mifblender-mcp setup'",
-          "isRequired": false,
-          "isSecret": true
+          "description": "Leave unset: the server reads the token the add-on writes. Set it only for the add-on's Custom token",
+          "isRequired": false
         },
         {
           "name": "MIF_TOOL_PACKS",

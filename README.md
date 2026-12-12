@@ -1,6 +1,6 @@
 <!-- mcp-name: io.github.mifsopo1/mifblender -->
 <p align="center">
-  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.4/assets/readme/banner.jpg" alt="MifBlender: your AI assistant, working inside a running Blender. Every call checked and read back; every change one undo step. Beside it, a floating island rendered in Blender." width="100%">
+  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.5/assets/readme/banner.jpg" alt="MifBlender: your AI assistant, working inside a running Blender. Every call checked and read back; every change one undo step. Beside it, a floating island rendered in Blender." width="100%">
 </p>
 
 <p align="center">
@@ -35,15 +35,15 @@
 </p>
 
 <p align="center">
-  <img src="assets/readme/station_tunnel.jpg" alt="A subway station rendered in Blender: a train with MIFBLENDER on its destination sign arriving at the platform, the wall reading MifBlender Station" width="100%">
+  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.5/assets/readme/station_tunnel.jpg" alt="A subway station rendered in Blender: a train with MIFBLENDER on its destination sign arriving at the platform, the wall reading MifBlender Station" width="100%">
 </p>
 <p align="center">
-  <img src="assets/readme/station_interior.jpg" alt="Inside the subway car: rows of moulded single seats, grab handles and the station visible through the windows" width="100%">
+  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.5/assets/readme/station_interior.jpg" alt="Inside the subway car: rows of moulded single seats, grab handles and the station visible through the windows" width="100%">
 </p>
 <p align="center"><sub>A subway station and train built through MifBlender, rendered in Blender's EEVEE. <a href="https://github.com/mifsopo1/MifBlender/blob/main/GALLERY.md">More in the gallery.</a></sub></p>
 
 <p align="center">
-  <img src="assets/readme/pangoliath_before_after.jpg" alt="Pangoliath, a jam monster, before and after a game-ready remake from the same camera: on the left the 248,728-triangle jam mesh of 1,660 separate shells in wireframe and shaded, on the right a 34,000-triangle single shell with its detail baked into maps, shaded and in wireframe" width="100%">
+  <img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.5/assets/readme/pangoliath_before_after.jpg" alt="Pangoliath, a jam monster, before and after a game-ready remake from the same camera: on the left the 248,728-triangle jam mesh of 1,660 separate shells in wireframe and shaded, on the right a 34,000-triangle single shell with its detail baked into maps, shaded and in wireframe" width="100%">
 </p>
 <p align="center"><sub>A game jam monster made game-ready through MifBlender: 248,728 triangles in 1,660 shells down to 34,000 in one, with the detail baked into its maps.</sub></p>
 
@@ -61,7 +61,7 @@ uvx mifblender-mcp setup
 Or `pip install mifblender-mcp`, then `mifblender-mcp setup`. It finds your Blender installs and AI apps, shows its plan and
 asks first, then installs and enables the add-on and connects the apps you pick.
 
-<p align="center"><img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.4/assets/readme/step_setup.png" alt="A Windows command prompt running uvx mifblender-mcp setup: it lists the Blender install it found, asks which to use, shows the plan (four AI apps and Blender 5.2), asks to continue, then reports the add-on 1.5.0 enabled and verified and each app connected" width="100%"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.5/assets/readme/step_setup.png" alt="A Windows command prompt running uvx mifblender-mcp setup: it lists the Blender install it found, asks which to use, shows the plan (four AI apps and Blender 5.2), asks to continue, then reports the add-on 1.5.0 enabled and verified and each app connected" width="100%"></p>
 
 Fully quit and reopen your AI app (MCP servers load at start; on Windows also quit from the tray icon, on a Mac use
 **Cmd+Q**), open Blender, and ask:
@@ -76,7 +76,7 @@ Blender connector.
 - **macOS:** needs Python 3.10+, so let uv bring its own (`brew install uv`). `setup` looks in `/Applications`,
   `~/Applications` and Steam; elsewhere, use `uvx mifblender-mcp setup --blender /path/to/Blender.app`. For GIF and WebP
   previews, `brew install ffmpeg`.
-- **By hand:** download `MifBlender-1.5.4.zip` from the [latest release](https://github.com/mifsopo1/MifBlender/releases/latest)
+- **By hand:** download `MifBlender-1.5.5.zip` from the [latest release](https://github.com/mifsopo1/MifBlender/releases/latest)
   (leave it zipped). In Blender: **Edit > Preferences > Add-ons**, the **⌄** menu, **Install from Disk...**, pick the zip and
   tick **MifBlender**. Press **N** in the 3D viewport; the **MifBridge** tab says **Listening** with the port. Then connect
   your AI app with `uvx mifblender-mcp setup --no-addon`, or as below.
@@ -94,7 +94,7 @@ needs [uv](https://docs.astral.sh/uv/). Inside Claude Code:
 /plugin install mifblender@mifblender
 ```
 
-The plugin does not install the Blender add-on: with Blender closed, run `uvx mifblender-mcp==1.5.4 setup --no-clients`,
+The plugin does not install the Blender add-on: with Blender closed, run `uvx mifblender-mcp==1.5.5 setup --no-clients`,
 then quit Claude Code fully and start it again. If you already connected Claude Code with `setup` or `claude mcp add`, run
 `claude mcp remove --scope user mifblender` so the tools are not listed twice.
 
@@ -123,7 +123,7 @@ The entry holds no token: the server reads it from `~/.mifbridge/blender_token`,
 
 ## What it does
 
-<p align="center"><img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.4/assets/readme/cards_checks.png" alt="How it checks its work: 1, checked before it runs. 2, read back after it runs. 3, one call, one undo step. 4, looks at the result." width="100%"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/mifsopo1/MifBlender/v1.5.5/assets/readme/cards_checks.png" alt="How it checks its work: 1, checked before it runs. 2, read back after it runs. 3, one call, one undo step. 4, looks at the result." width="100%"></p>
 
 - **Checked before it runs.** Unknown keys and bad values are refused with the reason.
 - **Read back after it runs.** Each tool answers with what it reads from the scene, so a miss shows.
@@ -181,7 +181,7 @@ want to share it.
 
 **Free, source available.** The add-on is MIT. The server is free for any use, including commercial work, and you may share it
 unchanged through the channels its license names; you may not sell it or publish changed copies. It is not an open source
-license. See [LICENSE.txt](LICENSE.txt).
+license. See [LICENSE.txt](https://github.com/mifsopo1/MifBlender/blob/v1.5.5/LICENSE.txt).
 
 MifBlender is the Blender half of [MifBridge](https://mifshowcase.store/mifbridge), a paid product that adds Unreal Engine 5.3 to
 5.8 and the tools that move models between the two. MifBlender stands on its own and needs neither. Questions and bug reports:

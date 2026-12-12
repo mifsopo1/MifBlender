@@ -1001,7 +1001,8 @@ def op_collision_hull_check(params):
     })
     from .ops_handoff import _HULL_PREFIXES                                         # noqa: PLC0415
     from .ops_mesh import (_CONVEX_SLACK, _UE_HULL_VERT_LIMIT, _hull_audit,        # noqa: PLC0415 - one hull audit
-                           _hull_failures, _past_plane)
+                           _hull_failures, _past_plane_worst)
+    import numpy as np                                                              # noqa: PLC0415 - bundled on every build
     tail = _MEASURED
     objs, scope = _scope_objects(params, tail)
     max_v = take_int(params, "maxVertices", default=_UE_HULL_VERT_LIMIT)
@@ -1074,17 +1075,14 @@ def op_collision_hull_check(params):
             pts = [tuple(mw @ v.co) for v in me.vertices]
         finally:
             ev.to_mesh_clear()
-        outside, worst = 0, 0.0
-        for p in pts:
-            best = None
-            for _h, planes, span, _ok in hs:
-                eps = max(_CONVEX_SLACK * span, 1e-7)
-                d = max((_past_plane(p, pl, eps) or 0.0 for pl in planes), default=0.0)
-                best = d if best is None else min(best, d)
-            best = best or 0.0
-            if best > tol:
-                outside += 1
-            worst = max(worst, best)
+        # per vertex: how far past its nearest hull it stands - the least, over this source's hulls, of how far past
+        # that hull's farthest plane it is (_past_plane_worst; numpy since 1.5.5, it was every vertex x every face in Python)
+        best = None
+        for _h, planes, span, _ok in hs:
+            far = _past_plane_worst(pts, planes, max(_CONVEX_SLACK * span, 1e-7))
+            best = far if best is None else np.minimum(best, far)
+        outside = int((best > tol).sum()) if best is not None and len(best) else 0
+        worst = float(best.max()) if best is not None and len(best) else 0.0
         unsound = [h.name for h, _p, _s, ok in hs if not ok]
         covered = outside == 0
         if not covered:

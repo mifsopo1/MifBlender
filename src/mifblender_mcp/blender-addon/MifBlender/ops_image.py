@@ -3845,6 +3845,10 @@ def op_compose_maps(params):
     targets = {k: os.path.join(out_dir, os.path.splitext(os.path.basename(paths[k]))[0] + ext_of[kinds[k]]) if k in paths else
                os.path.join(out_dir, pattern.replace("{object}", str(obj_name or "Composed"))
                             .replace("{suffix}", _CM_MAPS[k]) + ext_of[kinds[k]]) for k in writes}
+    # EVERY TARGET IS CHECKED LIKE ANY OTHER OUTPUT (2026-12-10 audit A-06): outFolder was written without the write-root
+    # check every other writer makes, so a caller's folder anywhere on disk received the maps.
+    for t in targets.values():
+        check_output_path(t, t, "written")
     taken = [t for t in targets.values() if os.path.isfile(t)]
     if taken and not overwrite:
         raise MifOpError("%s already exist(s); pass overwrite true, or another outFolder. %s" % (", ".join(taken), tail))

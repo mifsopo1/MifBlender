@@ -1455,10 +1455,20 @@ def _blender(op: str, /, _timeout: float = None, _lock_timeout: float = None, _j
     # being told "timed out". An add-on that reads it refuses such a request and runs nothing; an older one ignores it.
     # Stamped AFTER the transport lock below, so a wait for the lock does not count against the op.
 
+    # THE PARAMS ARE SERIALISED ONCE (1.5.5, suggested on Discord 2026-12-09). The frame was dumped whole here
+    # for the cap check and again in the send loop below for its token and deadline, so a big create_mesh paid json twice:
+    # 0.65 s of a 37.7 MB frame's 1.35 s. The small
+    # head (endpoint, token, deadline, ...) is dumped per send and the params text is spliced in after it.
     try:
-        payload = json.dumps(frame).encode("utf-8")
+        params_json = json.dumps(body)
     except (TypeError, ValueError) as exc:
         return {"ok": False, "error": f"params for Blender op '{op}' are not JSON-serialisable: {exc}"}
+
+    def _encode(fr):
+        head = json.dumps({k: v for k, v in fr.items() if k != "params"})
+        return (head[:-1] + ', "params": ' + params_json + "}").encode("utf-8")
+
+    payload = _encode(frame)
     if len(payload) > _BL_MAX_FRAME:
         return {"ok": False, "error": (
             f"request for Blender op '{op}' is {len(payload)} bytes, over the {_BL_MAX_FRAME}-byte "
@@ -1481,7 +1491,7 @@ def _blender(op: str, /, _timeout: float = None, _lock_timeout: float = None, _j
         while True:
             frame["token"] = BLENDER_TOKEN
             frame["deadline"] = round(time.time() + read_timeout, 3)
-            payload = json.dumps(frame).encode("utf-8")
+            payload = _encode(frame)
             header = struct.pack(_BL_HDR_FMT, len(payload))
             # The retry covers the SEND phase only, and only on a socket we reused.
             # A send that fails on a keep-alive socket means the frame never landed
@@ -2123,7 +2133,13 @@ def _type_problems(tool_obj, args: dict) -> list:
         per_param = {}
         for err in errors:
             loc = err.get("loc") or ("?",)
-            per_param.setdefault(str(loc[0]), []).append(str(err.get("msg")))
+            msg = str(err.get("msg"))
+            if len(loc) > 1:
+                # A FIELD INSIDE A ROW IS NAMED WITH ITS ROW (2026-12-10, test MC_ROWS): keys.0.dataPath "Field required"
+                # was folded to "keys: Field required", which the refusal then read as the whole list missing
+                msg = "%s%s: %s" % (loc[0], "".join("[%s]" % p if isinstance(p, int) else ".%s" % p
+                                                    for p in loc[1:]), msg)
+            per_param.setdefault(str(loc[0]), []).append(msg)
         return ["%s: %s" % (param, " / ".join(dict.fromkeys(msgs))) for param, msgs in per_param.items()]
     return []
 
@@ -2159,11 +2175,46 @@ def _type_refusal_text(name: str, schema, problems) -> str:
             parts.append(row)
             continue
         took = _schema_type(prop) + (", required" if param in required else "")
-        if "Field required" in msg:
+        if msg.startswith("Field required"):
             parts.append("%s is missing (%s), e.g. %s=%s" % (param, took, param, _schema_example(name, param, prop)))
         else:
             parts.append("%s: %s - it takes %s, e.g. %s=%s" % (param, msg, took, param, _schema_example(name, param, prop)))
     return "%s's arguments do not fit: %s. Nothing was called." % (name, "; ".join(parts))
+
+
+def _rename_row_keys(schema, args: dict) -> dict:
+    """{"param[].snake_key": "camelKey"} for each row key of a list-of-rows parameter sent in snake_case where the row
+    type declares only the camelCase name (2026-12-10, test MC_ROWS): bl_anim_insert_keys_bulk rows written
+    {object, data_path, ...} - the spelling every top-level bl_* parameter takes - were refused, the row type being
+    {object, dataPath, ...}. Renamed in place only where the camelCase key is absent from that row; nothing is guessed
+    past the one-to-one spelling, and the reply's argsRenamed names each."""
+    defs = (schema or {}).get("$defs") or {}
+
+    def row_props(prop):
+        for branch in ((prop or {}).get("anyOf") or [prop or {}]):
+            items = branch.get("items") if isinstance(branch, dict) and branch.get("type") == "array" else None
+            if isinstance(items, dict) and "$ref" in items:
+                items = defs.get(items["$ref"].rsplit("/", 1)[-1])
+            if isinstance(items, dict) and isinstance(items.get("properties"), dict):
+                return items["properties"]
+        return None
+
+    renamed = {}
+    for key, prop in ((schema or {}).get("properties") or {}).items():
+        rows, props = args.get(key), None
+        if isinstance(rows, list) and rows:
+            props = row_props(prop)
+        if not props:
+            continue
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            for k in [k for k in row if isinstance(k, str) and "_" in k and k not in props]:
+                camel = _re.sub(r"_([a-z0-9])", lambda m: m.group(1).upper(), k)
+                if camel in props and camel not in row:
+                    row[camel] = row.pop(k)
+                    renamed["%s[].%s" % (key, k)] = camel
+    return renamed
 
 
 def _wrap_lone_strings(schema, args: dict) -> dict:
@@ -2887,8 +2938,9 @@ def find_tools(keyword: str = "", limit: int = 15, query: str = "") -> dict:
     # agents calling find_tools(query=...) by the deferred-tool habit. Unlike the refused `backend` parameter,
     # this one fixes a name clients really send. keyword wins when both are given; neither is refused by name.
     keyword = keyword or query
-    if not (keyword or "").strip():
-        return {"error": "find_tools needs keyword (or its alias query): a word or a few words to search for"}
+    index = _find_pack_index(keyword)
+    if index is not None:
+        return index
     out = _find_tools(keyword, limit, True)
     # UEFN (preview): Epic's 854 UEFN tools are reached through uefn_call, not registered one by one, so a search that
     # names UEFN, Fortnite or Verse also gets the catalog's best matches - and no other search pays for them.
@@ -2910,6 +2962,74 @@ def find_tools(keyword: str = "", limit: int = 15, query: str = "") -> dict:
                 _BOOK_POINTED.add(n)
                 out["book"] = line
                 break
+    return out
+
+
+# FIND_TOOLS WITH NO WORD LISTS THE PACKS (2026-12-10 audit D-01/D-02; spec "a broad backend word returns its packs"): an
+# empty keyword was refused, so nothing answered "what is here?" short of mif_list_packs (22k characters, not in the lean
+# set) or mif_help() (every name, 15.8k), and nothing pointed at either; and find_tools("blender"), a cold worker's first
+# call, answered 8.9k characters of hand-off tools. Now "", "*" and "packs" answer one line per pack - its id, the tools
+# this server has in it, its title - and a bare backend word ("blender", "unreal") the same for that backend's packs, in
+# about 1-2k characters. "pack:<id>" lists that pack's tool names. Counts are of the tools this server really has,
+# registered or held back by the pack selection, so they add up to what mif_call can reach.
+_FIND_INDEX_WORDS = ("", "*", "packs")
+
+
+def _find_present_tools():
+    """(every tool this server has - registered or held back by the selection, a generative tool switched off left
+    out - , the registered ones)."""
+    try:
+        registered = set(t.name for t in mcp._tool_manager.list_tools())
+    except Exception:  # noqa: BLE001 - an unreadable registry counts nothing rather than failing the answer
+        registered = set()
+    present = (registered | set(_UNLOADED)) - set(_gen_hidden_names())
+    return present, registered
+
+
+def _find_pack_index(keyword):
+    """find_tools' answer for a listing request, or None when keyword is an ordinary search."""
+    q = (keyword or "").strip().lower()
+    one_pack = _re.fullmatch(r"pack:(\S*)", q)
+    word = q if (q in _FIND_INDEX_WORDS or (q in _FIND_BACKENDS and q != "any")) else None
+    if word is None and not one_pack:
+        return None
+    packs = _packs() or {}
+    if packs.get("__error__"):
+        return {"error": "packs.json could not be read (%s), so the packs cannot be listed; search with a word instead"
+                % packs["__error__"]}
+    present, registered = _find_present_tools()
+    rows = [(pid, p) for pid, p in packs.items() if pid != "__error__" and isinstance(p, dict)]
+    if one_pack:
+        pid = one_pack.group(1)
+        hit = dict(rows).get(pid)
+        names = [t for t in (hit or {}).get("tools") or [] if t in present]
+        if not names:
+            have = [r for r, p in rows if any(t in present for t in p.get("tools") or [])]
+            return {"error": "no pack %r on this server. Packs: %s" % (pid, ", ".join(have))}
+        held = [t for t in names if t not in registered]
+        return {"ok": True, "pack": pid, "title": hit.get("title"), "tools": len(names), "names": ", ".join(names),
+                "next": ("%d of them are not loaded: call any by name with mif_call; find_tools('<words>') gives a "
+                         "tool's parameters" % len(held)) if held else "find_tools('<words>') gives a tool's parameters"}
+    code = _FIND_BACKENDS.get(word) if word not in _FIND_INDEX_WORDS else None
+    listed, seen = [], set()
+    for pid, p in rows:
+        if code and p.get("backend") != code:
+            continue
+        names = [t for t in p.get("tools") or [] if t in present and t not in seen]
+        if not names:
+            continue
+        seen.update(names)
+        title = _re.sub(r"^[A-Za-z]+: ", "", p.get("title") or "")
+        listed.append("%s(%d)%s" % (pid, len(names), (" " + title) if title else ""))
+    if not listed:
+        return None   # a backend this server has no pack for: an ordinary search answers it
+    out = {"ok": True, "tools": len(seen) if code else len(present), "packs": "; ".join(listed),
+           "next": "find_tools('<words>') to search, or find_tools('pack:<id>') for one pack's tool names; "
+                   "mif_call calls any tool by name, loaded or not"}
+    if not code and present - seen:
+        out["notInAPack"] = len(present - seen)
+    if code:
+        out["backend"] = word
     return out
 
 
@@ -15144,6 +15264,8 @@ async def mif_call(tool: str, args: dict | None = None) -> Any:
         required = set(args)
     args = {k: v for k, v in args.items() if v is not None or k in required}
     wrapped = {} if _DOCS_FIRST else _wrap_lone_strings(registry[name].parameters, args)
+    if not _DOCS_FIRST:
+        renamed.update(_rename_row_keys(registry[name].parameters, args))
     # A WRONG TYPE IS REFUSED BY NAME, before the call, in both modes - where it came back as a pydantic dump: five of round
     # eight's as-shipped failures in docs-first mode, and 140 of a user's error report's (2026-12-03) in the default one.
     problems = _type_problems(registry[name], args)

@@ -1,6 +1,6 @@
 # AI Agents in Blender With MifBridge: A Field Manual
 
-Edition for MifBlender 1.5.4, December 2026. By Mifsopo.
+Edition for MifBlender 1.5.5, December 2026. By Mifsopo.
 
 This folder is the book that teaches an AI agent, and the person working with it, to drive Blender through
 MifBlender's typed `bl_*` tools: modeling, materials, UVs, rigging, lighting, cameras, animation, geometry nodes,

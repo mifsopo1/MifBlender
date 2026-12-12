@@ -109,6 +109,15 @@ MAX_CLIENTS = 32
 # frame must then finish within this many seconds: one stalled half-frame must not freeze every other client.
 FRAME_SECONDS = 60.0
 
+# HOW OFTEN AN IDLE WINDOW BLENDER LOOKS FOR A JOB. A call waits on average half of this before the main thread picks it
+# up. It was 0.05 (20 Hz) until 1.5.5, on the reasoning that 20 Hz is imperceptible: to a person, yes, but an agent's
+# call to an idle Blender waited about 30 ms on average and 50 ms at worst before it started, on every call (suggested
+# on Discord, 2026-12-09; measured in the internal notes, "MifBlender: five suggestions from Discord, measured": 30.0 ->
+# 3.6 ms on 5.2, 30.2 -> 3.8 ms on 5.3, 32.0 -> 9.8 ms on 3.6, idle CPU 0.05-0.08 % of one core either way). Blender's
+# own window loop already wakes every few milliseconds when nothing happens, so 5 ms adds no wake-ups of its own.
+# NOT 0: a timer that returns 0 runs again on the same loop pass and spins a core.
+IDLE_POLL_SECONDS = 0.005
+
 _JOBS: "queue.Queue[_Job]" = queue.Queue()
 _TIMER_REGISTERED = False
 
@@ -147,7 +156,7 @@ def _drain_timer():
         try:
             job = _JOBS.get_nowait()
         except queue.Empty:
-            return 0.05  # idle poll -- 20 Hz is imperceptible and costs nothing
+            return IDLE_POLL_SECONDS      # idle: see IDLE_POLL_SECONDS
 
         with job.lock:
             skip = job.cancelled
@@ -169,7 +178,7 @@ def _drain_timer():
         job.done.set()
 
         # Come straight back if more work is waiting.
-        return 0.0 if not _JOBS.empty() else 0.05
+        return 0.0 if not _JOBS.empty() else IDLE_POLL_SECONDS
     except BaseException:  # noqa: BLE001
         traceback.print_exc()
         return 0.25
@@ -563,12 +572,20 @@ def _run_batch(params, table, started, committing=False):
         sub_seq = journal.call_start(name, sub_params, batch=parent_seq, index=i)
         try:
             res = fn(sub_params)
-            row["ok"] = True
             if isinstance(res, dict):
                 row["result"] = res
             elif res is not None:
                 row["result"] = {"result": res}
-            applied.append(name)
+            # A HANDLER THAT ANSWERS ok:false HAS FAILED, though it did not raise:
+            # run_python returns {"ok": false, "error": ...} for an exception in the caller's code, and this marked the
+            # row ok, counted the op applied and ran the next one, so a client reading rows for `error` saw success.
+            if isinstance(res, dict) and res.get("ok") is False:
+                row["ok"] = False
+                row["error"] = str(res.get("error") or "'%s' answered ok:false with no error text" % name)
+                failed.append(name)
+            else:
+                row["ok"] = True
+                applied.append(name)
         except MifOpError as exc:
             row["ok"] = False
             row["error"] = str(exc)

@@ -8,7 +8,7 @@ Book 1 in the series *Building With AI Agents*.
 
 Mifsopo
 
-Edition for MifBlender 1.5.4, December 2026.
+Edition for MifBlender 1.5.5, December 2026.
 
 ---
 

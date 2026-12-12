@@ -27,7 +27,7 @@ Windows and macOS. Free to use.
    /plugin install mifblender@mifblender
    ```
 
-2. With Blender closed, install the Blender add-on of the same version: `uvx mifblender-mcp==1.5.4 setup --no-clients`
+2. With Blender closed, install the Blender add-on of this release: `uvx mifblender-mcp==1.5.5 setup --no-clients`
 3. Quit Claude Code fully and start it again, open Blender, and ask Claude to call `bl_status`.
 
 The full guide is the [repository README](https://github.com/mifsopo1/MifBlender#readme).

@@ -25,6 +25,7 @@ Each chapter ends with a checklist and a prompt that works. Chapter 3, *The rule
 - Read back after every write. Each tool answers with what it read from the scene; compare that with what was asked (`bl_object_info` for an object), and report what Blender returned, not what you asked for.
 - Render to check before you say it looks right: `bl_render_still` (or `bl_render_viewport`, `bl_capture_views` for several angles), and look at close-ups as well as the whole frame.
 - Prefer these typed tools to `run_python`. A mistake is one undo step: `bl_undo`.
+- Batch the steps you already know. Several calls that do not wait on each other's answers (a run of modifiers, materials or transforms) go in one `bl_batch`: one round trip instead of one per step, and one undo step for all of them. It stops at the first failure and names what applied, failed and was skipped; read its `results` as you would each call's reply. A step whose input is an earlier step's answer stays a call of its own.
 
 ## Traps
 
