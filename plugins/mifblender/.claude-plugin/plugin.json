@@ -1,7 +1,7 @@
 {
   "name": "mifblender",
   "displayName": "MifBlender",
-  "version": "1.5.4",
+  "version": "1.5.5",
   "description": "Your AI assistant, working inside a running Blender: typed tools that check their parameters, read the result back, and make each change one undo step. Blender 3.6 to 5.3, Windows and macOS. Free to use.",
   "author": {
     "name": "Mifsopo",

@@ -7,7 +7,7 @@ Windows and macOS. Free to use.
 
 ## What this plugin adds
 
-- The `mifblender` MCP server: `mifblender-mcp` 1.5.4 from the Python Package Index, started with
+- The `mifblender` MCP server: `mifblender-mcp` 1.5.5 from the Python Package Index, started with
   `uv run --locked` from this folder's `pyproject.toml` and `uv.lock`. It needs [uv](https://docs.astral.sh/uv/).
 - The `use-mifblender` skill: how to check the connection and work with the tools.
 - Seven skills, one per kind of work, each with that area's tools, the checks that prove a step worked, the traps
@@ -37,7 +37,7 @@ The full guide is the [repository README](https://github.com/mifsopo1/MifBlender
 The server runs on your computer. It talks to the MifBlender add-on in your Blender on `127.0.0.1` (port 8792 by
 default), using a private token kept in `~/.mifbridge/blender_token`. The add-on listens on `127.0.0.1` only.
 
-- **Download, hash-pinned:** the first time the server starts, uv downloads `mifblender-mcp` 1.5.4 and its
+- **Download, hash-pinned:** the first time the server starts, uv downloads `mifblender-mcp` 1.5.5 and its
   dependencies from the Python Package Index (`pypi.org`, `files.pythonhosted.org`) into the plugin's data folder.
   `uv.lock` records the exact version and SHA-256 hash of every file, and `--locked` makes uv refuse any file whose
   hash differs. If uv finds no Python 3.10 or newer, it downloads one.

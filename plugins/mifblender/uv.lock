@@ -375,26 +375,26 @@ wheels = [
 
 [[package]]
 name = "mifblender-mcp"
-version = "1.5.4"
+version = "1.5.5"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "mcp" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/85/33/45049f1f8d28e9191d4e3b5cb37d60154c089e561f46ce68c7fe727a93e9/mifblender_mcp-1.5.4.tar.gz", hash = "sha256:e7a29cb89586ddf15703815a142483e15940f92a6579559e7449883ff937d868", size = 6226318, upload-time = "2026-12-09T06:04:48.611Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/19/12/83f4c15e6bc9af4a4728f0818aeb525ab444e0a672b70d59554a6cff2343/mifblender_mcp-1.5.5.tar.gz", hash = "sha256:b56904ec5f187cb56f655e30859df29a29ba5466440867ddbdbd9e62b150fb1a", size = 6231810, upload-time = "2026-12-12T04:36:52.588Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/da/a4/15a9b2bed5a659c9acf2c417ac873f95ff345616b72b16e4abe6aad44457/mifblender_mcp-1.5.4-py3-none-any.whl", hash = "sha256:4b6720da1f83fbe87ff3d383fd3df6de716b8da39e7474c690d2c1aef855c81e", size = 6481871, upload-time = "2026-12-09T06:04:46.395Z" },
+    { url = "https://files.pythonhosted.org/packages/7f/1e/fb879dfce79ddf336d72af6249fd7bc488d9a06453f693d25590e891ecf7/mifblender_mcp-1.5.5-py3-none-any.whl", hash = "sha256:1f037cbbc43d7d5cc71b008bf72a3bacc5ca20e4c18de27bd2e361e72f2d8963", size = 6488696, upload-time = "2026-12-12T04:36:51.029Z" },
 ]
 
 [[package]]
 name = "mifblender-plugin"
-version = "1.5.4"
+version = "1.5.5"
 source = { virtual = "." }
 dependencies = [
     { name = "mifblender-mcp" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "mifblender-mcp", specifier = "==1.5.4" }]
+requires-dist = [{ name = "mifblender-mcp", specifier = "==1.5.5" }]
 
 [[package]]
 name = "pycparser"
